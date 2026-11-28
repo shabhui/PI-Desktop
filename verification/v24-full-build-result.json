@@ -1,0 +1,54 @@
+{
+  "status": "passed",
+  "stage": "C:\\Users\\23881\\.pi-desktop\\scratch\\2148d604-3d57-4806-a689-361bcbed3ef2\\v24-full-stage",
+  "output": "C:\\Users\\23881\\.pi-desktop\\scratch\\2148d604-3d57-4806-a689-361bcbed3ef2\\v24-full-build-mGuRuV",
+  "startedAt": "2026-11-27T23:30:53.004Z",
+  "checks": [
+    {
+      "label": "packages",
+      "command": "C:\\Users\\23881\\.pi-desktop\\scratch\\2148d604-3d57-4806-a689-361bcbed3ef2\\v24-full-stage\\node_modules\\typescript\\bin\\tsc",
+      "args": [
+        "-b",
+        "--force",
+        "packages/shared",
+        "packages/i18n",
+        "packages/agent-runtime",
+        "packages/host-runtime"
+      ],
+      "log": "C:\\Users\\23881\\.pi-desktop\\scratch\\2148d604-3d57-4806-a689-361bcbed3ef2\\v24-full-build-mGuRuV\\packages.log",
+      "exitCode": 0,
+      "durationMs": 28192
+    },
+    {
+      "label": "desktop-typecheck",
+      "command": "C:\\Users\\23881\\.pi-desktop\\scratch\\2148d604-3d57-4806-a689-361bcbed3ef2\\v24-full-stage\\node_modules\\typescript\\bin\\tsc",
+      "args": [
+        "-p",
+        "apps/desktop/tsconfig.json",
+        "--noEmit"
+      ],
+      "log": "C:\\Users\\23881\\.pi-desktop\\scratch\\2148d604-3d57-4806-a689-361bcbed3ef2\\v24-full-build-mGuRuV\\desktop-typecheck.log",
+      "exitCode": 0,
+      "durationMs": 11658
+    },
+    {
+      "label": "desktop-production",
+      "command": "C:\\Users\\23881\\.pi-desktop\\scratch\\2148d604-3d57-4806-a689-361bcbed3ef2\\v24-full-stage\\apps\\desktop\\node_modules\\electron-vite\\bin\\electron-vite.js",
+      "args": [
+        "build"
+      ],
+      "log": "C:\\Users\\23881\\.pi-desktop\\scratch\\2148d604-3d57-4806-a689-361bcbed3ef2\\v24-full-build-mGuRuV\\desktop-production.log",
+      "exitCode": 0,
+      "durationMs": 51358
+    },
+    {
+      "label": "runtime-bundle",
+      "command": "C:\\Users\\23881\\.pi-desktop\\scratch\\2148d604-3d57-4806-a689-361bcbed3ef2\\v24-full-stage\\packages\\agent-runtime\\scripts\\bundle.mjs",
+      "args": [],
+      "log": "C:\\Users\\23881\\.pi-desktop\\scratch\\2148d604-3d57-4806-a689-361bcbed3ef2\\v24-full-build-mGuRuV\\runtime-bundle.log",
+      "exitCode": 0,
+      "durationMs": 3936
+    }
+  ],
+  "finishedAt": "2026-11-27T23:32:28.155Z"
+}

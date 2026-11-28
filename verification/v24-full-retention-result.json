@@ -1,0 +1,39 @@
+{
+  "status": "passed",
+  "isolated": "C:\\Users\\23881\\.pi-desktop\\scratch\\2148d604-3d57-4806-a689-361bcbed3ef2\\v24-full-retention-SwxOao",
+  "originalHost": "G:\\pi\\PI-Desktop-session-optimization\\apps\\desktop\\release\\candidate-provider-concurrency-c79b6ca5\\win-unpacked\\resources\\bin\\pi-desktop-host-core.exe",
+  "extractedCandidateHost": "C:\\Users\\23881\\.pi-desktop\\scratch\\2148d604-3d57-4806-a689-361bcbed3ef2\\v24-full-installer-payload-UauTo8\\resources\\bin\\pi-desktop-host-core.exe",
+  "sourceSchema": 34,
+  "candidateSchema": 34,
+  "sessions": [
+    "d8b5cfd4-78a5-4a0e-81ad-78a21fad0027",
+    "87400cfd-298f-4659-8d4c-2078a8a24a53",
+    "87b229ea-0e55-4017-984e-2c67d768b09c"
+  ],
+  "messages": 9,
+  "attachmentCount": 3,
+  "settingsPreserved": true,
+  "appendAndRestart": true,
+  "protocols": [
+    11,
+    11,
+    11
+  ],
+  "exits": [
+    {
+      "label": "source",
+      "code": 0,
+      "signal": null
+    },
+    {
+      "label": "candidate-first",
+      "code": 0,
+      "signal": null
+    },
+    {
+      "label": "candidate-restart",
+      "code": 0,
+      "signal": null
+    }
+  ]
+}

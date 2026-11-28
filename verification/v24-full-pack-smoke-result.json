@@ -1,0 +1,15 @@
+{
+  "status": "passed",
+  "executable": "C:\\Users\\23881\\.pi-desktop\\scratch\\2148d604-3d57-4806-a689-361bcbed3ef2\\v24-full-installer-payload-UauTo8\\PI-Desktop.exe",
+  "pid": 5540,
+  "exitCode": 0,
+  "isolated": "C:\\Users\\23881\\.pi-desktop\\scratch\\2148d604-3d57-4806-a689-361bcbed3ef2\\v24-full-boot-DP0O7f",
+  "version": "0.24.0-beta.1",
+  "hostProtocol": 11,
+  "sessions": 800,
+  "listRounds": 8,
+  "worstListMs": 801.6000000238419,
+  "heartbeatGapMs": 346.35120000000006,
+  "preload": true,
+  "ctrlRBlocked": true
+}

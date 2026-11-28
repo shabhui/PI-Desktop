@@ -1,0 +1,31 @@
+{
+  "status": "passed",
+  "output": "C:\\Users\\23881\\.pi-desktop\\scratch\\2148d604-3d57-4806-a689-361bcbed3ef2\\v24-host-native-smoke-A9absS",
+  "binary": "C:\\Users\\23881\\.pi-desktop\\scratch\\2148d604-3d57-4806-a689-361bcbed3ef2\\v24-host-target\\release\\pi-desktop-host-core.exe",
+  "handshake": {
+    "capabilities": [
+      "tools",
+      "sessions",
+      "providers",
+      "secrets",
+      "plugins",
+      "permissions",
+      "scheduled",
+      "artifacts",
+      "plans",
+      "search",
+      "turns",
+      "notifications"
+    ],
+    "protocolVersion": 11,
+    "version": "0.24.0-beta.1"
+  },
+  "capability": {
+    "supported": true,
+    "version": 1
+  },
+  "exit": {
+    "code": 0,
+    "signal": null
+  }
+}

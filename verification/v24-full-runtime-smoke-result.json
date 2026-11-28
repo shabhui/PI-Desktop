@@ -1,0 +1,13 @@
+{
+  "status": "passed",
+  "executable": "C:\\Users\\23881\\.pi-desktop\\scratch\\2148d604-3d57-4806-a689-361bcbed3ef2\\v24-full-installer-payload-UauTo8\\PI-Desktop.exe",
+  "output": "C:\\Users\\23881\\.pi-desktop\\scratch\\2148d604-3d57-4806-a689-361bcbed3ef2\\v24-full-runtime-smoke-9UoK6T",
+  "exit": {
+    "code": 0,
+    "signal": null
+  },
+  "bootstrapLoaded": true,
+  "health": true,
+  "configure": true,
+  "providerConcurrency": true
+}

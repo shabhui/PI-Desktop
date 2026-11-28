@@ -1,0 +1,15 @@
+{
+  "status": "payload-verified",
+  "installer": "G:\\pi\\PI-Desktop-seven-area-optimization-20261125\\apps\\desktop\\release\\seven-area-v24-full-F6mtfD\\PI-Desktop-Setup-0.24.0-beta.1-Seven-Area-Full-x64.exe",
+  "installerBytes": 121324838,
+  "extracted": "C:\\Users\\23881\\.pi-desktop\\scratch\\2148d604-3d57-4806-a689-361bcbed3ef2\\v24-full-installer-payload-UauTo8",
+  "executable": "C:\\Users\\23881\\.pi-desktop\\scratch\\2148d604-3d57-4806-a689-361bcbed3ef2\\v24-full-installer-payload-UauTo8\\PI-Desktop.exe",
+  "matchedFiles": 168,
+  "matchedDesktopFiles": 239,
+  "matchedRuntimeFiles": 92,
+  "matchedRebuiltHost": true,
+  "proxyBootstrapPreserved": true,
+  "unchangedArchiveFiles": 289,
+  "version": "0.24.0-beta.1",
+  "piDistribution": "installed"
+}

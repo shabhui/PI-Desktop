@@ -1,0 +1,22 @@
+{
+  "status": "passed",
+  "dpr": 2,
+  "shots": [
+    {
+      "fullPage": false,
+      "width": 1280,
+      "height": 955,
+      "bytes": 19193,
+      "path": "C:\\Users\\23881\\.pi-desktop\\scratch\\2148d604-3d57-4806-a689-361bcbed3ef2\\v24-native-capture-1YVzqq\\artifacts\\browser-screenshot-8cd36c9f-231f-4748-bd9a-0f34c15a7b61.jpg"
+    },
+    {
+      "fullPage": true,
+      "width": 458,
+      "height": 2048,
+      "bytes": 8186,
+      "path": "C:\\Users\\23881\\.pi-desktop\\scratch\\2148d604-3d57-4806-a689-361bcbed3ef2\\v24-native-capture-1YVzqq\\artifacts\\browser-screenshot-aa0d5277-720b-4667-b332-adf675603cf0.jpg"
+    }
+  ],
+  "visibleWindows": 0,
+  "output": "C:\\Users\\23881\\.pi-desktop\\scratch\\2148d604-3d57-4806-a689-361bcbed3ef2\\v24-native-capture-1YVzqq"
+}

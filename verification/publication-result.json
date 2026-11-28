@@ -1,0 +1,13 @@
+{
+  "status": "passed",
+  "checkedAt": "2026-11-27T23:46:24.637Z",
+  "installer": "G:\\pi\\PI-Desktop-seven-area-optimization-20261125\\apps\\desktop\\release\\seven-area-v24-full-F6mtfD\\PI-Desktop-Setup-0.24.0-beta.1-Seven-Area-Full-x64.exe",
+  "installerBytes": 121324838,
+  "installerMiB": 115.7,
+  "sourceFilesPresent": 91,
+  "documentationFileLinks": 11,
+  "finalRecordsCopied": 3,
+  "receiptIdentityAndStatus": true,
+  "applicationTestsRerun": false,
+  "knownBlockers": []
+}

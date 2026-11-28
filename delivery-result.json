@@ -1,0 +1,30 @@
+{
+  "status": "passed",
+  "deliveredAt": "2026-11-27T23:43:21.357Z",
+  "installer": "G:\\pi\\PI-Desktop-seven-area-optimization-20261125\\apps\\desktop\\release\\seven-area-v24-full-F6mtfD\\PI-Desktop-Setup-0.24.0-beta.1-Seven-Area-Full-x64.exe",
+  "installerBytes": 121324838,
+  "version": "0.24.0-beta.1",
+  "schemaVersion": 34,
+  "sourceFiles": 91,
+  "sources": "G:\\pi\\PI-Desktop-seven-area-optimization-20261125\\apps\\desktop\\release\\seven-area-v24-full-F6mtfD\\source-changes",
+  "receipts": "G:\\pi\\PI-Desktop-seven-area-optimization-20261125\\apps\\desktop\\release\\seven-area-v24-full-F6mtfD\\verification",
+  "payloadFiles": 168,
+  "desktopFiles": 239,
+  "runtimeFiles": 92,
+  "gates": {
+    "build": true,
+    "installerPayload": true,
+    "extractedApp": true,
+    "extractedRuntime": true,
+    "schema34Retention": true
+  },
+  "remainingKnownBlockers": [],
+  "installed": false,
+  "realProfilesUsed": false,
+  "validationLimits": [
+    "No live provider calls",
+    "Existing live marketplace test ignored",
+    "No temperature claim",
+    "No actual installation over the running app"
+  ]
+}

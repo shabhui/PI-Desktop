@@ -1,0 +1,16 @@
+{
+  "source": "G:/pi/PI-Desktop-session-optimization/apps/desktop/release/candidate-provider-concurrency-c79b6ca5/win-unpacked",
+  "stage": "C:\\Users\\23881\\.pi-desktop\\scratch\\2148d604-3d57-4806-a689-361bcbed3ef2\\v24-full-stage",
+  "hostBinary": "C:\\Users\\23881\\.pi-desktop\\scratch\\2148d604-3d57-4806-a689-361bcbed3ef2\\v24-host-target\\release\\pi-desktop-host-core.exe",
+  "output": "G:\\pi\\PI-Desktop-seven-area-optimization-20261125\\apps\\desktop\\release\\seven-area-v24-full-F6mtfD",
+  "executable": "G:\\pi\\PI-Desktop-seven-area-optimization-20261125\\apps\\desktop\\release\\seven-area-v24-full-F6mtfD\\win-unpacked\\PI-Desktop.exe",
+  "version": "0.24.0-beta.1",
+  "schemaVersion": 34,
+  "unchangedArchiveFiles": 289,
+  "desktopFiles": 239,
+  "runtimeFiles": 92,
+  "proxyBootstrapPreserved": true,
+  "status": "installer-built",
+  "installer": "G:\\pi\\PI-Desktop-seven-area-optimization-20261125\\apps\\desktop\\release\\seven-area-v24-full-F6mtfD\\PI-Desktop-Setup-0.24.0-beta.1-Seven-Area-Full-x64.exe",
+  "exitCode": 0
+}
