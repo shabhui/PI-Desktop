@@ -1,101 +1,83 @@
-# PI-Desktop 0.24.0-beta.1 — Personal Edition
+# PI-Desktop 0.24.0-beta.1 —— 个人自用版（Windows x64）
 
-This is **my personal, unofficial build** of PI-Desktop for Windows x64. It is
-based on the upstream project and keeps its LGPL-3.0 licence and attribution.
-It is not an official upstream release and is not supported by the upstream
-maintainers.
+这是我的 **个人自用、非官方** 构建，基于上游 PI-Desktop，保留其 LGPL-3.0 许可与署名。
+它不是上游正式版本，也不受上游维护者支持。
 
-The goal was simple: make the desktop workspace I use every day faster and
-less brittle, and add the controls I was missing.
+改动目标：修掉日常使用中确认的问题，把长会话和渲染做快，并补上我自己需要的功能。
 
-## What this build adds
+## 主要修复
 
-- **Pause / Continue** for the current turn, from the Composer through IPC and
-  the runtime.
-- **Crash-safe turns**: interrupted turns are settled before a replacement
-  runtime starts, and stale renderer updates cannot clear a newer turn.
-- **Subagent work I can actually continue**: explicit subagent model
-  authorization, settled-task follow-up, resumable delegations and retained
-  terminal/error state.
-- **Long-conversation control**: bounded history paging, message-based scroll
-  anchoring, and selected compaction through `new_context`.
-- **Reliable hidden-browser screenshots**: first-frame waiting for hidden
-  views, bounded image size, shared deadlines, cleanup on every outcome, and
-  delivery back into the agent runtime.
-- **MP4 attachments without symlink privilege**: hard-link aliases with
-  reuse and conflict protection.
-- **Faster long Markdown**: memoized render chunks, a non-TeX LaTeX fast path,
-  and preserved streaming/disclosure behaviour.
-- **Host reliability**: relocation collision rollback, normalized capability
-  keys, owned scratch cleanup, and correct POSIX remote-path containment on
-  Windows.
-- **Provider concurrency controls** carried forward from my working tree.
+- **同一回合暂停 / 继续**：Composer → IPC → sidecar → 运行时贯通，按回合归属校验，停止或释放时解除暂停门。
+- **崩溃恢复**：替换运行时启动前先结算中断回合；主进程与渲染层都拒绝过期回合/会话代次，真正暂停的忙碌回合保持原状。
+- **子代理**：显式子代理模型需要新的主进程授权；目录刷新只作参考；已结算任务可追问；持久化的终止/错误状态不会被旧快照覆盖。
+- **长会话**：历史分页有上限，按消息位置锚定滚动，已淘汰的尾部不会被热缓存重新插回。
+- **选定压缩**：`new_context` 使用成对的 `fromMessageId` / `throughMessageId`，保留完整工具调用对与当前用户任务，不会把显式范围悄悄扩大。
+- **隐藏浏览器截图**：隐藏视图等待首帧后再抓取，共享 10 秒截止时间，尺寸有上限，成功/失败/超时都释放订阅。
+- **MP4 附件**：改用硬链接别名，不再需要 Windows 符号链接权限；保留复用与冲突拒绝。
+- **Host**：数据迁移冲突预检与回滚、能力键规范化、会话自有临时目录清理，以及 Windows 上按 POSIX 语义判断远程路径边界（原先误用 Desktop 路径语义）。
 
-## Verification
+## 性能与体验
 
-| Gate | Result |
+- 长 Markdown 使用记忆化渲染分块（64 块），保留偏移、菜单与大内容回退。
+- 非 TeX 的 LaTeX 内容走快速返回路径。
+- 流式输出、折叠与滚动锚定语义不变。
+- 沿用工作树中的供应商并发控制。
+
+## 个人新增功能
+
+- 子代理模型显式授权与实时目录刷新。
+- 子代理任务结算后继续 / 恢复链路。
+- 浏览器截图经插件 → Host → 运行时完整回传。
+- 供应商并发上限设置与状态展示。
+- 长会话选定压缩入口。
+
+## 验收结果
+
+| 验收项 | 结果 |
 | --- | --- |
-| Rust Host full suite | 1363 passed, 0 failed, 1 existing live-marketplace ignore |
-| Rust fmt / offline all-targets Clippy / release build | exit 0 |
-| Targeted Node, Desktop, Host-runtime and runtime selections | listed selections passed; see `verification/` |
-| Browser frozen suite | 76 passed |
-| Markdown/LaTeX/MP4 and adjacent regressions | 69 passed |
-| Plugin → Host → runtime screenshot delivery | 10 passed |
-| Full production build | package compilation, Desktop typecheck, Electron build and runtime bundle exit 0 |
-| Actual installer payload | 168 external, 239 Desktop and 92 runtime files matched; rebuilt Host and proxy bootstrap preserved |
-| Extracted application / runtime startup | clean exit 0; protocol 11 and synthetic 800-session list check passed |
-| Schema-34 retention | 3 sessions, 9 messages, 3 attachments and settings retained across append/restart |
+| Rust Host 全量测试 | 1363 通过、0 失败、1 个既有真实市场授权用例保持忽略 |
+| Rust fmt / 离线全目标 Clippy / release 构建 | 退出码 0（Clippy 仅保留 5 条未改动文件的告警） |
+| Node / Desktop 针对性选择集 | Main 与历史 82、受影响 Desktop 109、Host-runtime 28、运行时修复路径 26 |
+| 运行时兼容选择集 | 纯兼容 166；聚焦兼容 152 通过、0 失败、297 个被选择器排除 |
+| Browser 冻结套件 | 76 通过 |
+| Markdown/LaTeX/MP4 及相邻回归 | 69 通过 |
+| 插件 → Host → 运行时截图交付 | 10 通过 |
+| 完整生产构建 | 包编译、Desktop 类型检查、Electron 生产构建、完整运行时打包全部退出码 0 |
+| 实际安装包载荷 | 168 个外部文件、239 个 Desktop 文件、92 个运行时文件匹配；重建 Host 与代理引导保留；289 个无关归档文件未变 |
+| 解包应用启动 | 预加载、Ctrl+R 拦截、协议 11、800 条合成会话 × 8 轮列表，干净退出 0 |
+| 解包运行时启动 | 引导加载、health、configure、供应商并发检查通过，干净退出 0 |
+| schema 34 数据保留 | 原 Host 写入 → 解包候选读取 → 追加 → 重启：3 个会话、9 条消息、3 个附件和设置保留，schema 仍为 34 |
 
-Targeted selections are not a claim that every upstream Desktop/runtime test
-was run. Live providers, the authorized live-marketplace test, actual
-installation over a running application, and temperature improvements were
-not verified.
+针对性选择集**不等于**已跑完上游全部 Desktop / 运行时测试。未验证：真实供应商调用、
+需授权的真实市场用例、覆盖安装正在运行的应用、温度改善。
 
-## Installer
-
-The Windows x64 installer is attached to the
-`personal-v0.24.0-beta.1-20261128` release:
+## 安装包
 
 `PI-Desktop-Setup-0.24.0-beta.1-Seven-Area-Full-x64.exe`
 
-- Size: **121,324,838 bytes** (115.7 MiB).
-- Schema: **34**.
-- Application identity, normal data locations and the existing local proxy
-  bootstrap are preserved.
-- The build keeps the local proxy dependency
-  `G:/pi/pi-masquerade-lite/inject/register.mjs`. Keep that installation
-  available when using this build.
-- No real profile, conversation, attachment, setting or credential was read
-  during validation.
+- 大小：**121,324,838 字节（115.7 MiB）**
+- 数据 schema：**34**
+- 保留应用身份、正常数据目录与现有本地代理引导。
+- 保留本机代理依赖 `G:/pi/pi-masquerade-lite/inject/register.mjs`；使用该安装包时需要保留这份代理安装。
+- 验证全程使用合成配置与本地夹具，未读取任何真实配置、会话、附件、设置或凭据。
 
-Close the running application before installing over it. The normal data
-directory is kept; this build does not require manual data relocation.
+覆盖安装前请先关闭正在运行的应用。正常数据目录会保留，本构建不需要手工迁移数据。
 
-## Source layout
+## 源码归档
 
-- `source-changes/` contains the 91 task-related source files from the frozen
-  build, copied byte-for-byte. It is a changed-source archive, not a complete
-  repository.
-- `verification/` contains the accepted build, payload, startup and retention
-  receipts and the combined diff.
-- `personal-edition/upstream-workflows/` keeps upstream workflow definitions
-  for reference. They are not active at the repository root, so pushing this
-  archive branch does not start upstream release, mirror or paid-agent
-  automation.
-- The snapshot branch is an **archived working tree**, not a claim that this
-  working tree's commit history is clean or reproducible from one commit.
+- 分支 `personal/v0.24.0-beta.1-20261128` 是**工作树归档**，不是上游 `main`。
+- `source-changes/`：91 个变更源码文件，逐字节复制；是变更归档，不是可独立构建的完整仓库。
+- `verification/`：构建、载荷、启动、数据保留回执与合并源码差异。
+- 冻结基线为上游提交 `e92827e111774bdf9deea034055ff25950246941`，**并包含该工作树原有的供应商并发改动**；干净 Git HEAD 不是比较基线。
+- 上游工作流定义仅作参考放在 `personal-edition/upstream-workflows/`，推送该分支不会触发上游发布、镜像或付费 Agent 自动化。
 
-## Security and privacy
+## 安全与隐私
 
-Before publication the snapshot was checked for credentials, private keys,
-user profiles, databases and local logs. Matches in tests and translation
-strings are synthetic fixtures or documentation examples (for example
-`example.test`, `s3cret`, `fixture-access-token` and the canonical AWS example
-key). No real credential or user data is included. The local proxy bootstrap
-path is a documented dependency, not a credential.
+发布前已扫描快照中的凭据、私钥、用户配置、数据库和本机日志。命中项均为测试样例、
+示例域名或文档文案（如 `example.test`、`s3cret`、`fixture-access-token`、AWS 官方示例密钥），
+没有真实凭据或用户数据。本地代理引导路径是已记录的依赖，不是凭据。
 
-## Licence
+## 许可
 
-Upstream PI-Desktop is licensed under **LGPL-3.0**. This personal build
-preserves the upstream `LICENSE` and attribution. Upstream project:
-<https://github.com/vastsa/PI-Desktop>.
+上游 PI-Desktop 使用 **LGPL-3.0**。本个人自用版保留上游 `LICENSE` 与署名。
+上游项目：<https://github.com/vastsa/PI-Desktop>。

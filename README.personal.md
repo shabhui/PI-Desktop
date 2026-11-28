@@ -1,56 +1,42 @@
-# Personal Edition — archived source snapshot
+# 个人自用版 —— 源码归档说明
 
-This branch is a **personal, unofficial working-tree snapshot** of PI-Desktop
-`0.24.0-beta.1` for Windows x64. It is based on upstream
-<https://github.com/vastsa/PI-Desktop> and retains its LGPL-3.0 licence.
+本分支是 PI-Desktop `0.24.0-beta.1`（Windows x64）的 **个人自用、非官方工作树快照**，
+基于上游 <https://github.com/vastsa/PI-Desktop>，保留其 LGPL-3.0 许可。
 
-The snapshot is not an upstream release, is not proposed to upstream `main`,
-and is not supported by the upstream maintainers. It captures the source that
-was used to build the installer attached to the
-`personal-v0.24.0-beta.1-20261128` release.
+它不是上游正式版本，不提交给上游 `main`，也不受上游维护者支持。它记录的是生成
+`personal-v0.24.0-beta.1-20261128` 预发布安装包所用的源码。
 
-The source was frozen before the production build and checked again after
-building. Its installer was then extracted and verified: Main, preload,
-renderer, the full runtime bundle and the rebuilt Rust Host matched the
-accepted build; extracted startup and schema-34 retention passed on synthetic
-data.
+源码在完整生产构建前冻结，构建后再次逐字节核对未变。随后实际安装包被解包比对：
+Main、preload、渲染层、完整运行时与重建的 Rust Host 均与验收产物一致；
+解包启动和 schema 34 数据保留在合成数据上通过。
 
-## Where to start
+## 从哪里看起
 
-- `PERSONAL-EDITION.md` — what this build adds, verification scope, installer
-  and privacy notes.
-- `source-changes/` — the 91 task-related files, byte-for-byte from the frozen
-  source. This is a changed-source archive, not a standalone repository.
-- `verification/` — accepted receipts, combined diff and build scripts.
-- `personal-edition/upstream-workflows/` — upstream workflow definitions kept
-  as reference. They are deliberately outside `.github/workflows/`, so this
-  archive branch does not trigger upstream release, mirror or paid-agent
-  automation.
+- `README.md` —— 个人自用版总览：修复、性能、新增功能与验收范围。
+- `PERSONAL-EDITION.md` —— 发布说明与验收明细。
+- `source-changes/` —— 91 个变更源码文件，逐字节来自冻结源码；是变更归档，不是完整仓库。
+- `verification/` —— 验收回执、合并源码差异与构建脚本。
+- `personal-edition/upstream-workflows/` —— 上游工作流定义仅作参考，故意放在
+  `.github/workflows/` 之外，因此推送本归档分支不会触发上游发布、镜像或付费 Agent 自动化。
 
-## Build baseline
+## 构建基线
 
-The frozen source is based on upstream commit
-`e92827e111774bdf9deea034055ff25950246941` **including its pre-existing
-provider-concurrency changes**. A clean Git HEAD is not the comparison
-baseline. The working tree that produced the installer was an isolated build
-stage, not this Git checkout; see `verification/v24-full-source-freeze.json`
-and `v24-full-frozen-source.diff`.
+冻结源码基于上游提交 `e92827e111774bdf9deea034055ff25950246941`，
+**并包含该工作树原有的供应商并发改动**。干净的 Git HEAD 不是比较基线。
+生成安装包的是隔离构建目录，不是这个 Git 检出；详见
+`verification/v24-full-source-freeze.json` 与 `v24-full-frozen-source.diff`。
 
-## Verification boundary
+## 验证边界
 
-Rust Host has a full-suite result (1363 passed, 0 failed, 1 existing
-live-marketplace ignore). Node/Desktop results cover the listed targeted
-selections, not every upstream test. Live providers, the authorized
-live-marketplace test, installation over a running application and
-temperature improvements were not verified.
+Rust Host 有全量结果（1363 通过、0 失败、1 个既有真实市场授权用例忽略）。
+Node / Desktop 结果覆盖所列针对性选择集，不代表跑完上游全部测试。
+未验证：真实供应商调用、需授权的真实市场用例、覆盖安装正在运行的应用、温度改善。
 
-No real profile, conversation, attachment, setting or credential was read
-during validation. Synthetic fixtures only. The build keeps the local proxy
-dependency `G:/pi/pi-masquerade-lite/inject/register.mjs`; keep that
-installation available when using the installer.
+验证全程使用合成配置与本地夹具，未读取真实配置、会话、附件、设置或凭据。
+本构建保留本机代理依赖 `G:/pi/pi-masquerade-lite/inject/register.mjs`，
+使用安装包时需要保留这份代理安装。
 
-## Licence
+## 许可
 
-Upstream PI-Desktop is licensed under LGPL-3.0. The upstream `LICENSE` and
-attribution are preserved in this snapshot. See `PERSONAL-EDITION.md` for the
-publication and security notes.
+上游 PI-Desktop 使用 LGPL-3.0。本快照保留上游 `LICENSE` 与署名。
+发布与安全说明见 `PERSONAL-EDITION.md`。

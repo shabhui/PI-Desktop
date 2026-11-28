@@ -1,765 +1,103 @@
-<div align="center">
+# PI-Desktop 0.24.0-beta.1 — 个人自用版
 
-<img src="docs/public/readme/logo.png" alt="PI-Desktop" width="108" />
+这是我的 **个人自用、非官方** Windows x64 构建。它基于上游 PI-Desktop，
+保留上游的 LGPL-3.0 许可与署名，但不是上游正式版本，也不受上游维护者支持。
 
-# PI-Desktop
+目标很直接：把每天使用的桌面工作区修得更稳、更快，并补上我自己需要的功能。
 
-### A modular desktop workspace for AI agents
+> 当前分支是**个人自用版源码归档**，不是上游 `main`。上游原版说明保存在
+> [`README.upstream.md`](README.upstream.md)。
 
-**Bring projects, agents, models, plugins, and workflows into one persistent desktop environment.**
+## 这个版本做了什么
 
-Local-first · Model-agnostic · Plugin-powered · macOS / Windows / Linux
+### Bug 修复
 
-<br />
+- **同一回合暂停 / 继续**：从 Composer 经 IPC 和 sidecar 贯通到运行时。
+- **崩溃安全**：替换运行时启动前先结算中断回合；渲染层的过期更新不能清掉更新的回合。
+- **子代理可继续**：显式子代理模型授权、已结算任务追问、可恢复委派，以及终止/错误状态保留。
+- **长会话可控**：历史分页有上限、按消息锚定滚动位置、通过 `new_context` 做选定范围压缩。
+- **隐藏浏览器截图可靠**：等待隐藏视图首帧、限制图片尺寸、共享截止时间、所有结果都清理，并回传到 Agent 运行时。
+- **MP4 附件不再依赖符号链接权限**：改用硬链接别名，并保留复用与冲突保护。
+- **Host 可靠性**：数据迁移冲突回滚、能力键规范化、会话自有临时目录清理，以及 Windows 上正确的 POSIX 远程路径边界判断。
 
-[![Release](https://img.shields.io/github/v/release/vastsa/PI-Desktop?label=release)](https://github.com/vastsa/PI-Desktop/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/vastsa/PI-Desktop/total?label=downloads)](https://github.com/vastsa/PI-Desktop/releases)
-[![Stars](https://img.shields.io/github/stars/vastsa/PI-Desktop?style=flat\&label=stars)](https://github.com/vastsa/PI-Desktop/stargazers)
-[![CI](https://github.com/vastsa/PI-Desktop/actions/workflows/ci.yml/badge.svg)](https://github.com/vastsa/PI-Desktop/actions/workflows/ci.yml)
-[![License](https://img.shields.io/github/license/vastsa/PI-Desktop)](LICENSE)
-[![Reddit](https://img.shields.io/badge/Reddit-r%2FAIUO-FF4500?logo=reddit\&logoColor=white)](https://www.reddit.com/r/AIUO/)
+### 性能与体验
 
-<br />
+- 长 Markdown 使用记忆化渲染分块，减少重复解析与重渲染。
+- 非 TeX 的 LaTeX 内容走快速返回路径。
+- 保留流式输出、折叠与滚动行为，不为了提速改变阅读语义。
+- 沿用我工作树中的**供应商并发控制**。
 
-**[Download](https://github.com/vastsa/PI-Desktop/releases/latest)** ·
-[Documentation](https://pi-docs.aiuo.net/) ·
-[Build a Plugin](docs/plugin-development.md) ·
-[Screenshots](docs/guide/screenshots.md) ·
-[简体中文](README.zh-CN.md)
+### 个人新增功能
 
-<br />
+- 子代理模型的显式授权与实时目录刷新。
+- 子代理任务结算后的继续与恢复链路。
+- 浏览器截图经插件 → Host → 运行时完整回传。
+- 供应商并发上限设置与相关状态展示。
+- 长会话的选定压缩入口（`new_context` 的成对范围参数）。
 
-<img src="docs/public/readme/home.webp" alt="PI-Desktop" width="94%" />
+## 验收结果
 
-<br />
+| 验收项 | 结果 |
+| --- | --- |
+| Rust Host 全量测试 | 1363 通过、0 失败、1 个既有真实市场授权用例保持忽略 |
+| Rust fmt / 离线全目标 Clippy / release 构建 | 退出码 0 |
+| Node、Desktop、Host-runtime 与运行时针对性选择集 | 所列选择集通过，记录见 `verification/` |
+| Browser 冻结套件 | 76 通过 |
+| Markdown/LaTeX/MP4 及相邻回归 | 69 通过 |
+| 插件 → Host → 运行时截图交付 | 10 通过 |
+| 完整生产构建 | 包编译、Desktop 类型检查、Electron 构建和运行时打包均退出码 0 |
+| 实际安装包载荷 | 168 个外部文件、239 个 Desktop 文件、92 个运行时文件匹配；重建 Host 与代理引导保留 |
+| 解包应用 / 运行时启动 | 干净退出 0；协议 11 与 800 条合成会话列表检查通过 |
+| schema 34 数据保留 | 追加与重启后保留 3 个会话、9 条消息、3 个附件和设置 |
 
-**Your projects stay local · Your models stay replaceable · Your workspace stays yours**
+针对性选择集**不等于**已跑完上游全部 Desktop/运行时测试。未验证：真实供应商调用、
+需授权的真实市场用例、覆盖安装正在运行的应用、温度改善。
 
-</div>
+## 安装包
 
-> **Current release line: 0.24.x.**
+Windows x64 安装包挂在预发布
+`personal-v0.24.0-beta.1-20261128` 下：
 
----
+`PI-Desktop-Setup-0.24.0-beta.1-Seven-Area-Full-x64.exe`
 
-## Why PI-Desktop?
+- 大小：**121,324,838 字节（115.7 MiB）**
+- 数据 schema：**34**
+- 保留应用身份、正常数据目录和现有本地代理引导。
+- 本构建保留本机代理依赖 `G:/pi/pi-masquerade-lite/inject/register.mjs`；
+  使用该安装包时需要保留这份代理安装。
+- 验证期间没有读取任何真实配置、会话、附件、设置或凭据。
 
-Terminal agents are great at execution. IDE agents are great at living inside an editor.
+覆盖安装前请先关闭正在运行的应用。正常数据目录会保留，本构建不需要手工迁移数据。
 
-PI-Desktop goes one step further:
+## 源码与证据目录
 
-> **Give AI agents a persistent, independent, and extensible desktop workspace of their own.**
+- `source-changes/`：本次冻结构建涉及的 **91 个变更源码文件**，逐字节复制。
+  这是变更源码归档，不是可独立构建的完整仓库。
+- `verification/`：构建、载荷、启动和数据保留的验收回执，以及合并源码差异。
+- `personal-edition/upstream-workflows/`：上游工作流定义仅作参考保留。它们不在
+  `.github/workflows/` 下，因此推送这个归档分支不会触发上游发布、镜像或付费 Agent 自动化。
+- 本分支是**工作树归档**，不表示这个工作树的 Git 历史干净，也不表示可以从单个提交完全复现。
 
-<table>
-<tr>
+## 构建基线
 
-<td width="25%" valign="top">
+冻结源码基于上游提交
+`e92827e111774bdf9deea034055ff25950246941`，**并包含该工作树原有的供应商并发改动**。
+干净的 Git HEAD 不是比较基线。生成安装包的是隔离构建目录，不是本 Git 检出；
+详见 `verification/v24-full-source-freeze.json` 与 `v24-full-frozen-source.diff`。
 
-### Independent Workspace
+## 安全与隐私
 
-No dependency on a specific IDE or terminal.
+发布前已检查快照中的凭据、私钥、用户配置、数据库和本机日志。扫描命中均为测试样例、
+示例域名或文档文案（例如 `example.test`、`s3cret`、`fixture-access-token` 和 AWS 官方
+示例密钥），没有真实凭据或用户数据。本地代理引导路径是已记录的依赖，不是凭据。
 
-Projects, sessions, reviews, previews, and agents all live in their own workspace.
+## 许可
 
-</td>
+上游 PI-Desktop 使用 **LGPL-3.0**。本个人自用版保留上游 `LICENSE` 与署名。
+上游项目：<https://github.com/vastsa/PI-Desktop>。
 
-<td width="25%" valign="top">
+## 发布页
 
-### Plugin-Powered
-
-Plugins extend more than the agent.
-
-Add panels, views, widgets, tools, MCP servers, themes, and background services.
-
-</td>
-
-<td width="25%" valign="top">
-
-### Agent Orchestration
-
-One agent is not always enough.
-
-Delegate to Subagents or coordinate full Worker Sessions in parallel.
-
-</td>
-
-<td width="25%" valign="top">
-
-### Model Freedom
-
-Cloud models, local models, custom gateways, compatible APIs.
-
-Switch models without rebuilding your workflow.
-
-</td>
-
-</tr>
-</table>
-
-<div align="center">
-
-**It is not a wrapper around one model. It is not another IDE extension.**
-
-### It is a desktop platform for agent workflows.
-
-</div>
-
----
-
-## Plugins are part of the workspace, not an afterthought
-
-PI-Desktop keeps the Core focused.
-
-**Your actual workflow is assembled through extensions.**
-
-<table>
-<tr>
-
-<td width="33%" valign="top">
-
-### Agent
-
-Extend what the agent can do
-
-**Agent Tools**
-**Skills**
-**Completion**
-**pi Extensions**
-
-</td>
-
-<td width="33%" valign="top">
-
-### Workspace
-
-Extend the desktop itself
-
-**Commands**
-**Panels**
-**Work Panel Views**
-**Floating Widgets**
-**Themes**
-
-</td>
-
-<td width="33%" valign="top">
-
-### Platform
-
-Extend the runtime
-
-**MCP Servers**
-**Resident Services**
-**Plugin Message Bus**
-
-</td>
-
-</tr>
-</table>
-
-A plugin does not have to be “just another tool.”
-
-It can be an entire product:
-
-```text
-Voice Agent
-├── Floating Widget
-├── Speech Service
-├── Agent Tool
-└── Commands
-
-GitHub Workspace
-├── Work Panel
-├── MCP Server
-├── Agent Tools
-└── Background Service
-
-Session Analytics
-├── Dashboard
-├── Commands
-└── Workspace View
-```
-
-### What can a plugin add?
-
-| Capability          | What it enables                                                |
-| ------------------- | -------------------------------------------------------------- |
-| **Command**         | Add actions to the global command system                       |
-| **Panel**           | Open a standalone plugin interface                             |
-| **Floating Widget** | Build voice orbs, status lights, timers, and other floating UI |
-| **Work Panel View** | Add new views to the right-side workspace                      |
-| **Agent Tool**      | Register tools callable by the agent                           |
-| **Completion**      | Use the models already configured by the user                  |
-| **Skill**           | Add reusable agent capabilities and workflows                  |
-| **Theme**           | Customize workspace appearance                                 |
-| **MCP Server**      | Connect local or remote MCP servers                            |
-| **Service**         | Run persistent background work                                 |
-| **Message Bus**     | Let plugins communicate with each other                        |
-
-Plugins can be distributed as `.piplug` packages or installed through the marketplace.
-
-<div align="center">
-
-### [Build your first plugin →](docs/plugin-development.md)
-
-</div>
-
----
-
-## One foundation, many workflows
-
-```text
-                         PI-Desktop
-                             │
-          ┌──────────────────┼──────────────────┐
-          │                  │                  │
-        Agent            Workspace           Platform
-          │                  │                  │
-     Agent Tools           Panels              MCP
-       Skills             Widgets            Services
-     Subagents             Views            Message Bus
-   pi Extensions          Themes
-          │                  │                  │
-          └──────────────────┼──────────────────┘
-                             │
-                       Your Workflow
-```
-
-PI-Desktop can simply be your coding agent.
-
-Or you can turn it into:
-
-**AI Development Workspace · Voice Agent · DevOps Console · GitHub Workspace · Data Assistant · Multi-Agent Control Center · Automation Platform**
-
-> **The Core provides the foundation. Plugins decide what your workspace becomes.**
-
----
-
-## Three ways to work
-
-<table>
-<tr>
-
-<td width="33%" valign="top">
-
-### Agent
-
-**Give it a task. Let it work.**
-
-Read code, edit files, run commands, test, and iterate.
-
-Best for day-to-day development.
-
-</td>
-
-<td width="33%" valign="top">
-
-### Plan
-
-**Review the approach before execution.**
-
-The agent studies the project first and produces an implementation plan.
-
-Best for refactors and high-risk changes.
-
-</td>
-
-<td width="33%" valign="top">
-
-### Goal
-
-**Define the outcome. Let the agent choose the path.**
-
-Lock the objective and acceptance criteria, then let the agent drive execution.
-
-Best for complex and long-running tasks.
-
-</td>
-
-</tr>
-</table>
-
-Privileged operations still pass through PI-Desktop's permission layer.
-
----
-
-## When one agent is not enough
-
-Complex work should not be forced into one context window.
-
-PI-Desktop provides two levels of delegation.
-
-### Subagents
-
-Delegate independent work to background agents:
-
-**Code exploration · Implementation · Test analysis · Research · Review**
-
-Each Subagent gets its own context and reports the result back to the parent agent.
-
-### Session Orchestrator
-
-For longer-lived work, delegate to full Worker Sessions.
-
-```text
-Main Session
-│
-├── Worker A
-│   └── Frontend
-│
-├── Worker B
-│   └── Backend
-│
-├── Worker C
-│   └── Tests
-│
-└── Worker D
-    └── Review
-```
-
-Workers are full PI-Desktop sessions:
-
-**Independent context · Independent execution · Directly inspectable · Reusable · Full transcript**
-
-<table>
-<tr>
-
-<td width="50%">
-
-<img src="docs/public/readme/session-orchestrator-overview.webp" alt="Session Orchestrator" />
-
-<p align="center"><sub>Coordinate multiple Worker Sessions from one parent Session</sub></p>
-
-</td>
-
-<td width="50%">
-
-<img src="docs/public/readme/session-orchestrator-worker.webp" alt="Worker Session" />
-
-<p align="center"><sub>Each Worker remains a full, inspectable Session</sub></p>
-
-</td>
-
-</tr>
-</table>
-
-<div align="center">
-
-**Move from “one agent helps me code” to “multiple agents divide and complete the work.”**
-
-</div>
-
----
-
-## Built for work that lasts
-
-PI-Desktop is organized around:
-
-<div align="center">
-
-### Project → Session → Agent → Work
-
-</div>
-
-—not around disposable chat threads.
-
-You can:
-
-* Manage multiple projects and sessions
-* Pin, archive, branch, and search sessions
-* Queue prompts while an agent is already running
-* Reference project files with `@`
-* Use slash commands
-* Review diffs
-* Inspect command output
-* Work with the right-side Work Panel
-* Keep streaming checkpoints
-* Recover interrupted work whenever possible
-
-**A Session can continue across multiple app launches.**
-
----
-
-## See what the agent is doing
-
-<table>
-<tr>
-
-<td width="50%">
-
-<img src="docs/public/readme/chat_en.webp" alt="PI-Desktop Session" />
-
-<p align="center"><sub>Persistent Sessions instead of disposable chats</sub></p>
-
-</td>
-
-<td width="50%">
-
-<img src="docs/public/readme/model_en.webp" alt="PI-Desktop Model" />
-
-<p align="center"><sub>Switch models and reasoning levels inside the Session</sub></p>
-
-</td>
-
-</tr>
-
-<tr>
-
-<td width="50%">
-
-<img src="docs/public/readme/plugins_en.webp" alt="PI-Desktop Plugins" />
-
-<p align="center"><sub>A plugin marketplace that extends both the agent and the desktop</sub></p>
-
-</td>
-
-<td width="50%">
-
-<img src="docs/public/readme/addmodel_en.webp" alt="PI-Desktop Providers" />
-
-<p align="center"><sub>Connect your own provider, gateway, or local model</sub></p>
-
-</td>
-
-</tr>
-</table>
-
-<div align="center">
-
-**[Explore more screenshots →](docs/guide/screenshots.md)**
-
-</div>
-
----
-
-## Swap the model, keep the workflow
-
-PI-Desktop does not tie your workflow to a single model vendor.
-
-Use:
-
-**OpenAI · Anthropic · OpenAI-Compatible APIs · Custom Gateways · Ollama · LM Studio · Local Models**
-
-Configure each model independently:
-
-**Provider · Model ID · Context Window · Output Limit · Reasoning / Thinking · Temperature · OAuth · API Key · Endpoint**
-
-Different Sessions can use different models.
-
-The same Session can switch models at any time.
-
-```text
-Planning     → Model A
-Coding       → Model B
-Review       → Model C
-Private Task → Local Model
-```
-
-> **The model is a replaceable component of the workflow — not the workflow itself.**
-
----
-
-## Already using another coding agent?
-
-Keep your existing work.
-
-PI-Desktop can import local sessions from:
-
-**Claude Code · Codex · OpenCode · Pi**
-
----
-
-## Local-first
-
-PI-Desktop does not require you to move your development environment into our cloud.
-
-| Data                 | Default behavior                          |
-| -------------------- | ----------------------------------------- |
-| Projects             | Local                                     |
-| Sessions             | Local                                     |
-| Settings             | Local                                     |
-| Logs                 | Local                                     |
-| API credentials      | OS Keychain                               |
-| PI-Desktop telemetry | None                                      |
-| Model requests       | Sent directly to your configured provider |
-
-**No mandatory PI-Desktop account.**
-
-**No mandatory PI-Desktop relay.**
-
-When using a remote model, the context required for the request is sent directly to that provider.
-
----
-
-## You control the permissions
-
-Agents can read files, edit code, run commands, call tools, use extensions, and delegate work.
-
-Privileged operations still pass through the permission layer:
-
-```text
-Agent
-  ↓
-Tool Request
-  ↓
-Permission Layer
-  ↓
-Allow / Ask / Deny
-  ↓
-Execution
-```
-
-**You decide how much autonomy each Session gets.**
-
----
-
-## Get started
-
-<table>
-<tr>
-
-<td width="25%" valign="top">
-
-### 01
-
-**Download**
-
-Install PI-Desktop
-
-</td>
-
-<td width="25%" valign="top">
-
-### 02
-
-**Connect a model**
-
-Configure a Provider
-
-</td>
-
-<td width="25%" valign="top">
-
-### 03
-
-**Open a project**
-
-Choose a local repository
-
-</td>
-
-<td width="25%" valign="top">
-
-### 04
-
-**Start working**
-
-Agent / Plan / Goal
-
-</td>
-
-</tr>
-</table>
-
-<div align="center">
-
-### [Download PI-Desktop →](https://github.com/vastsa/PI-Desktop/releases/latest)
-
-**macOS · Windows · Linux**
-
-</div>
-
-### Packages
-
-| Platform | Architecture  | Package                                 |
-| -------- | ------------- | --------------------------------------- |
-| macOS    | Apple Silicon | `.dmg` / `.zip`                         |
-| macOS    | Intel         | `.dmg` / `.zip`                         |
-| Windows  | x64           | Installer / `.zip`                      |
-| Linux    | x64 / ARM64   | `.AppImage` / `.deb` / `.rpm` / `.asar` |
-
-macOS releases are signed with a Developer ID certificate and notarized by Apple.
-
-<details>
-<summary><strong>Linux Compatibility</strong></summary>
-
-<br />
-
-Linux packages require **glibc 2.35+**.
-
-Common supported distributions include:
-
-* Ubuntu 22.04+
-* Debian 12+
-* Fedora 36+
-
-Check your current version with:
-
-```bash
-ldd --version
-```
-
-</details>
-
----
-
-## Built on Pi
-
-PI-Desktop is built on the [pi](https://github.com/badlogic/pi-mono) ecosystem.
-
-The Agent Runtime uses:
-
-* `pi-ai`
-* `pi-agent-core`
-* `pi-coding-agent`
-
-> **Pi provides the Agent Engine. PI-Desktop builds the persistent desktop workspace, sessions, permissions, plugins, and agent orchestration around it.**
-
----
-
-## For Developers
-
-PI-Desktop can also serve as a host platform for building agent products.
-
-You can build:
-
-**Plugins · MCP Servers · Skills · Agent Tools · pi Extensions · Themes · Panels · Floating Widgets · Background Services**
-
-### Plugin quick start
-
-Built-in templates include:
-
-* `panel-basic`
-* `agent-tool-basic`
-* `skill-pack`
-* `full-demo`
-
-Plugins can be created and loaded directly as Development Plugins.
-
-**[Plugin Development Guide →](docs/plugin-development.md)**
-
-### Run from source
-
-<details>
-<summary><strong>Development Setup</strong></summary>
-
-<br />
-
-#### Requirements
-
-* Node.js `>=22.19`
-* pnpm `>=10`
-* Stable Rust Toolchain
-
-#### Start
-
-```bash
-git clone https://github.com/vastsa/PI-Desktop.git
-cd PI-Desktop
-
-pnpm install
-
-cargo build -p host-core
-pnpm build:js
-
-pnpm dev
-```
-
-#### Validate
-
-```bash
-pnpm typecheck
-pnpm lint
-pnpm test
-```
-
-</details>
-
-### Documentation
-
-[Documentation](https://pi-docs.aiuo.net/) ·
-[Architecture](docs/spec/02-architecture/01-architecture.md) ·
-[Specification](docs/spec/README.md) ·
-[Plugin Development](docs/plugin-development.md) ·
-[E2E Test Plan](docs/spec/06-delivery/04-e2e-test-plan.md) ·
-[Release Runbook](docs/spec/06-delivery/06-release-runbook.md) ·
-[AGENTS.md](AGENTS.md)
-
----
-
-## Contributing
-
-Contributions are welcome:
-
-**Issues · Pull Requests · Plugins · Skills · MCP Integrations · Documentation · Translations**
-
-For standalone capabilities, consider one question first:
-
-> **Would this be better as a Plugin?**
-
-Keep the Core focused. Let the ecosystem grow.
-
-**[Report an Issue](https://github.com/vastsa/PI-Desktop/issues/new/choose)** ·
-[Open Issues](https://github.com/vastsa/PI-Desktop/issues) ·
-[Build a Plugin](docs/plugin-development.md)
-
----
-
-## Project Trend
-
-<div align="center">
-
-<a href="https://trendshift.io/repositories/178787?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-178787">
-<img src="https://trendshift.io/api/badge/repositories/178787" alt="PI-Desktop on Trendshift" width="230" height="51" />
-</a>
-
-</div>
-
----
-
-## Friends
-
-[Linux.Do](https://linux.do/) — A new ideal community
-
----
-
-## Model Acknowledgements
-
-> **Not by a lone genius, but by a token-powered construction crew.**
-
-PI-Desktop has been built with the help of models from multiple providers.
-
-More than **27 billion tokens** have been used across development, refactoring, review, design, and debugging.
-
-Thanks to every human contributor — and every model that helped us build it.
-
----
-
-## License
-
-PI-Desktop is licensed under the **GNU Lesser General Public License v3.0**.
-
-See [LICENSE](LICENSE) for details.
-
----
-
-<div align="center">
-
-<img src="docs/public/readme/logo.png" alt="PI-Desktop" width="72" />
-
-## PI-Desktop
-
-### Build your own Agent workspace.
-
-**Your models · Your agents · Your plugins · Your workspace**
-
-<br />
-
-**[Download](https://github.com/vastsa/PI-Desktop/releases/latest)** ·
-[Documentation](https://pi-docs.aiuo.net/) ·
-[Build a Plugin](docs/plugin-development.md)
-
-<br /><br />
-
-<sub>Local-first · Model-agnostic · Plugin-powered</sub>
-
-</div>
+- 发布说明：[`PERSONAL-EDITION.md`](PERSONAL-EDITION.md)
+- 归档说明：[`README.personal.md`](README.personal.md)
+- 本机交付说明：[`DELIVERY.md`](DELIVERY.md)
