@@ -15,7 +15,9 @@ import {
 } from "@pi-desktop/shared";
 import { useAppStore } from "../stores/app-store";
 import { formatToolDuration } from "../lib/tool-display";
-import { SegmentedControl, TooltipButton } from "./ui";
+import { Button, SegmentedControl, TooltipButton } from "./ui";
+import { IconTarget } from "./icons";
+import { canSetCompactionFocus, CompactionFocusDialog } from "../features/chat/context-usage/CompactionFocusDialog";
 import { UsageDetails } from "../features/chat/context-usage/UsageDetails";
 import {
   aggregateToolTokenUsage,
@@ -78,9 +80,11 @@ export function ContextUsageInspector({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
+  const [focusSessionId, setFocusSessionId] = useState<string>();
   const [popoverPosition, setPopoverPosition] =
     useState<ContextInspectorPlacement | null>(null);
   const sessionId = useAppStore((state) => state.activeSessionId);
+  useEffect(() => { setFocusSessionId(undefined); }, [sessionId]);
   const session = useAppStore((state) =>
     state.sessions.find((candidate) => candidate.id === state.activeSessionId),
   );
@@ -365,6 +369,15 @@ export function ContextUsageInspector({
         <span>{t(context.usedTokens >= threshold ? "chat.contextCompactNext" : "chat.contextCompactAt")}</span>
         <strong>{formatCompactTokenCount(threshold)}</strong>
       </div>}
+      {session && canSetCompactionFocus(session) ? (
+        <Button className="context-focus-action" type="button" size="sm" aria-haspopup="dialog" onClick={() => {
+          triggerRef.current?.focus();
+          closeInspector();
+          setFocusSessionId(session.id);
+        }}>
+          <IconTarget size={14} aria-hidden />{t("chat.compactionFocus")}
+        </Button>
+      ) : null}
       <div className="context-inspector-kpis">
         <div>
           <span>{t("chat.usageTurnTotal")}</span>
@@ -529,6 +542,9 @@ export function ContextUsageInspector({
       {popover && typeof document !== "undefined"
         ? portalToBody(popover)
         : null}
+      {session && session.id === focusSessionId && (
+        <CompactionFocusDialog key={session.id} session={session} onClose={() => setFocusSessionId(undefined)} />
+      )}
     </div>
   );
 }

@@ -197,21 +197,23 @@ fn path_repair_is_atomic_and_can_run_inside_an_import_transaction() {
     let alias = root.join("alpha");
     let db = Database::open(&root.join("pi.sqlite")).unwrap();
     let first = db.ensure_project(alias.to_str().unwrap(), false).unwrap();
+    // Compare rollback against the durable pre-repair spelling, not the
+    // platform's raw canonical path (which has an extended prefix on Windows).
+    let original_path = db.project_path(first).unwrap().unwrap();
     std::fs::create_dir(&folder).unwrap();
     if !alias.exists() {
         return;
     }
+    let canonical = canonical_project_path(folder.to_str().unwrap()).unwrap();
+    assert_ne!(original_path, canonical);
     let tx = db.conn().unchecked_transaction().unwrap();
     assert_eq!(
         db.ensure_project(folder.to_str().unwrap(), false).unwrap(),
         first
     );
+    assert_eq!(db.project_path(first).unwrap().unwrap(), canonical);
     tx.rollback().unwrap();
-    assert_eq!(
-        db.project_path(first).unwrap().unwrap(),
-        alias.to_string_lossy().replace('\\', "/")
-    );
-    let canonical = canonical_project_path(folder.to_str().unwrap()).unwrap();
+    assert_eq!(db.project_path(first).unwrap().unwrap(), original_path);
     db.conn()
         .execute(
             "INSERT INTO projects(path,name,created_at,last_opened_at) VALUES(?1,'Duplicate',1,1)",
@@ -225,10 +227,7 @@ fn path_repair_is_atomic_and_can_run_inside_an_import_transaction() {
         .query_row("SELECT count(*) FROM projects", [], |r| r.get(0))
         .unwrap();
     assert_eq!(count, 2);
-    assert_eq!(
-        db.project_path(first).unwrap().unwrap(),
-        alias.to_string_lossy().replace('\\', "/")
-    );
+    assert_eq!(db.project_path(first).unwrap().unwrap(), original_path);
     db.conn()
         .execute_batch("DROP TRIGGER reject_merge")
         .unwrap();

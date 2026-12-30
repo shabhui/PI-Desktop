@@ -4,6 +4,7 @@ import {
   bindingForCustomModelInfo,
   bindingFromModelInfo,
   bindingSupportsDocuments,
+  configuredChatModels,
   effectiveContextWindow,
   effectiveMaxTokens,
   bindingSupportsImages,
@@ -53,6 +54,35 @@ function textModel(): ModelInfo {
     modalities: { input: ["text"], output: ["text"] },
   } as ModelInfo;
 }
+
+describe("configured chat catalogs", () => {
+  it("keeps configured order and wire spelling, first metadata and any exact unlisting", () => {
+    const models = ["group/model", "a/model", "b/Model", "b/Model", "c/model"].map(bindingForCustomModel);
+    const direct = { ...textModel(), modelId: " B/model " };
+    const discovered: ModelInfo[] = [direct, { ...visionModel(), modelId: "b/Model" },
+      { ...textModel(), modelId: "a/model" }, { ...textModel(), modelId: "A/model", discoveryState: "unlisted" },
+      { ...visionModel(), modelId: "unconfigured/model" }];
+    const result = configuredChatModels({ id: "gateway", models }, discovered);
+    expect(result.map(({ modelId }) => modelId)).toEqual(["group/model", "b/Model", "c/model"]);
+    expect(result[1].binding).toBe(models[2]);
+    expect(result[1].metadata).toBe(direct);
+    expect(result[0].metadata).toBeUndefined();
+  });
+
+  it("indexes large route catalogs instead of scanning discovery for every binding", () => {
+    const models = Array.from({ length: 256 }, (_, index) => bindingForCustomModel(`supplier-${index}/model`));
+    let reads = 0;
+    const discovered = models.map(binding => ({
+      ...textModel(),
+      get modelId() {
+        reads++;
+        return binding.id;
+      },
+    }));
+    expect(configuredChatModels({ id: "gateway", models }, discovered)).toHaveLength(models.length);
+    expect(reads).toBeLessThanOrEqual(3 * discovered.length);
+  });
+});
 
 describe("effective model context windows", () => {
   it("lets a published long-context window replace a catalog-marked seed", () => {

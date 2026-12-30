@@ -122,13 +122,14 @@ async fn cancelling_transport_waiter_does_not_release_a_running_blocking_read_le
 }
 
 #[tokio::test]
-async fn two_coordinated_blocking_writes_overlap_and_retain_cancelled_lease() {
+async fn four_coordinated_blocking_writes_overlap_and_retain_cancelled_lease() {
     let dir = tempfile::tempdir().unwrap();
     let budget = crate::tool_budget::ToolBudget::new();
     let roots = ContainedRoots::new();
     let mut tickets = Vec::new();
     let mut pending = Vec::new();
-    for (ordinal, path) in ["a", "b"].iter().enumerate() {
+    let paths = ["a", "b", "c", "d"];
+    for (ordinal, path) in paths.iter().enumerate() {
         std::fs::write(dir.path().join(path), "before").unwrap();
         let call = crate::file_batches::BatchCall {
             session_id: "s".into(),
@@ -206,7 +207,7 @@ async fn two_coordinated_blocking_writes_overlap_and_retain_cancelled_lease() {
             .unwrap()
             .unwrap();
     }
-    assert_eq!(budget.snapshot().mutations, 2);
+    assert_eq!(budget.snapshot().mutations, 4);
     // Both bodies entered before either was released. Dropping an outer future
     // tests execution ownership, not the user-facing Write Stop protocol.
     drop(executions.remove(0));
@@ -225,12 +226,18 @@ async fn two_coordinated_blocking_writes_overlap_and_retain_cancelled_lease() {
     .await;
     releases[1].send(()).unwrap();
     assert!(executions.remove(0).await.ok);
-    assert_eq!(budget.snapshot().mutations, 1);
+    assert_eq!(budget.snapshot().mutations, 3);
     poll_fn(|cx| {
         assert!(reader.as_mut().poll(cx).is_pending());
         Poll::Ready(())
     })
     .await;
+    for index in [2, 3] {
+        releases[index].send(()).unwrap();
+    }
+    for execution in executions.drain(..) {
+        assert!(execution.await.ok);
+    }
     releases[0].send(()).unwrap();
     drop(
         tokio::time::timeout(std::time::Duration::from_secs(5), reader)
@@ -238,16 +245,15 @@ async fn two_coordinated_blocking_writes_overlap_and_retain_cancelled_lease() {
             .unwrap()
             .unwrap(),
     );
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("a")).unwrap(),
-        "after-a"
-    );
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("b")).unwrap(),
-        "after-b"
-    );
     assert_eq!(budget.snapshot().active, 0);
-    for path in ["a", "b"] {
+    for path in paths {
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(path)).unwrap(),
+            format!("after-{path}")
+        );
+    }
+    assert_eq!(budget.snapshot().active, 0);
+    for path in paths {
         GATES
             .get()
             .unwrap()

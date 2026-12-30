@@ -34,12 +34,14 @@ only rejected when it stayed above the hard limit.
    intermediate running summary, and the final summary: `summaryCap =
    min(legacyOutput, clamp(5% of hardLimit, 2,048, 8,192))`; `fileCap =
    min(1,024, 12.5% of summaryCap)`; `bodyCap = summaryCap − appendix`;
-   target `min(4,096, 60% of bodyCap)`. The summary request asks for at most
-   `low` reasoning; where reasoning shares the output ceiling the request adds a
-   reasoning reserve (4,096 for `low`) above `bodyCap`, while Anthropic and
-   Bedrock add their own thinking budget. When the model's own output limit
-   cannot hold both, the body shrinks to make room, and reasoning steps down to
-   `minimal` and then off rather than leave reasoning a ceiling it can fill; a
+   target `min(4,096, 60% of bodyCap)`. Automatic thinking requests at most
+   `low`. A separate summary preference may request `off` or a supported
+   reasoning level without changing the session setting. From `minimal` through
+   `max` the reserves are 2,048, 4,096, 8,192, 16,384, 24,576 and 32,768 tokens.
+   Where reasoning shares the output ceiling, add its reserve above `bodyCap`;
+   Anthropic and Bedrock add their own thinking budget. When the model's output
+   limit cannot hold both, shrink the body and step down through supported
+   levels to off rather than leave less than 1,024 tokens for the body; a
    correction for an empty or cut-off reply is asked without reasoning. An
    active Expert reminder counts against the cap. Sizes use the CJK-aware
    estimator.
@@ -74,6 +76,16 @@ only rejected when it stayed above the hard limit.
    new user prompt is still allowed — or after three consecutive automatic
    failures on one model binding (kept for the runtime's lifetime; reset by a
    manual compaction or a different model). Manual `/compact` is never blocked.
+8. **Conversation-specific priorities.** The local Desktop Host owns an optional
+   2,000 UTF-16 unit preference, not a global prompt, a turn or an extension
+   setting. Read it once at the start of each built-in summary, including on a
+   warm runtime. Budget the escaped text alongside the model's one-shot focus.
+   Both are relevance data; prefer the user's priorities, but never change the
+   eligible range, required format, tool policy or summary limits. Keep the same
+   priorities across split-turn parts, chunks and corrections. Do not inject
+   them into ordinary prompts, delegate contexts, native sessions or third-party
+   strategy projections. Failure to read the preference leaves the old checkpoint
+   intact instead of silently requesting a summary with different priorities.
 
 ## Consequences
 

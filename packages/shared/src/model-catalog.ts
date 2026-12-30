@@ -12,7 +12,7 @@
  */
 
 import { isImageOnlyChatModel, type ImageGenerationBindings } from "./image-generation.js";
-import { modelWireIdsEqual } from "./types/models.js";
+import { modelWireIdKey } from "./types/models.js";
 import { publishedThinkingLevels } from "./thinking-levels.js";
 import type {
   ModelLimitSource,
@@ -30,6 +30,7 @@ export const API_STYLES = [
   "openai_codex_responses",
   "pi_messages",
   "opencode_go",
+  "hajimi_gemini",
 ] as const;
 
 export type CatalogApiStyle = (typeof API_STYLES)[number];
@@ -432,14 +433,29 @@ export function configuredChatModels(
   discovered: readonly ModelInfo[] = [],
   imageGeneration?: ImageGenerationBindings | null,
 ) {
-  const ids = (provider.models ?? []).map(({ id }) => id.trim()).filter(Boolean);
+  const ids = new Set<string>();
+  const bindings = new Map<string, ModelBinding>();
+  for (const binding of provider.models ?? []) {
+    const id = binding.id.trim();
+    if (!id) continue;
+    ids.add(id);
+    const key = modelWireIdKey(id);
+    if (!bindings.has(key)) bindings.set(key, binding);
+  }
   const legacyId = provider.defaultModelId?.trim();
-  return [...new Set(ids.length ? ids : legacyId ? [legacyId] : [])].flatMap((modelId) => {
-    const matches = (model: ModelInfo) => modelWireIdsEqual(model.modelId, modelId);
-    const metadata = discovered.find(matches);
-    if (isImageOnlyChatModel(imageGeneration, provider.id, modelId, metadata) ||
-      discovered.some((model) => matches(model) && model.discoveryState === "unlisted")) return [];
-    const binding = provider.models?.find(({ id }) => modelWireIdsEqual(id, modelId));
-    return [{ modelId, metadata, binding }];
+  if (!ids.size && legacyId) ids.add(legacyId);
+  if (!ids.size) return [];
+  const metadataById = new Map<string, ModelInfo>();
+  const unlisted = new Set<string>();
+  for (const model of discovered) {
+    const key = modelWireIdKey(model.modelId);
+    if (!metadataById.has(key)) metadataById.set(key, model);
+    if (model.discoveryState === "unlisted") unlisted.add(key);
+  }
+  return [...ids].flatMap((modelId) => {
+    const key = modelWireIdKey(modelId);
+    const metadata = metadataById.get(key);
+    if (unlisted.has(key) || isImageOnlyChatModel(imageGeneration, provider.id, modelId, metadata)) return [];
+    return [{ modelId, metadata, binding: bindings.get(key) }];
   });
 }

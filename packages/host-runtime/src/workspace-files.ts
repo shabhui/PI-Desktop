@@ -1,6 +1,7 @@
 import { readFile, readdir, realpath, stat } from "node:fs/promises";
 import nodePath, { type PlatformPath, basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { FsEntry, FsImageDataUrlResult, FsReadResult } from "@pi-desktop/shared";
+import { encodeSnapshot, readSnapshot } from "./attachment-snapshot.js";
 
 /**
  * Read-only workspace file access for the work panel files tab
@@ -73,6 +74,26 @@ function pathIsWithin(root: string, target: string): boolean {
 }
 
 /**
+ * A chat link may root a Windows drive path the way a POSIX example does:
+ * `/f:/project/file.md` instead of `F:\project\file.md`. Both the transcript's
+ * Markdown links and the agent's own prose spell paths that way, and on Windows
+ * the leading `/` turns the drive into an ordinary directory name — `resolve()`
+ * builds `F:\f:\project\file.md`, `realpath` misses, and a file that exists is
+ * reported as missing.
+ *
+ * Only that shape is repaired here. Existence, root priority, and containment
+ * stay the resolver's own decisions, and a POSIX host keeps `/c:/...`, which is
+ * a real path there.
+ */
+const ROOTED_DRIVE = /^[/\\]+([A-Za-z]):[/\\]/;
+
+export function normalizeDriveRef(value: string): string {
+  if (process.platform !== "win32") return value;
+  const match = ROOTED_DRIVE.exec(value);
+  return match ? `${match[1].toUpperCase()}:/${value.slice(match[0].length)}` : value;
+}
+
+/**
  * Resolve a user-clicked chat file path against the workspace plus extra
  * containment roots (session scratch, attachments). Relative paths resolve
  * only inside the workspace; absolute paths must already live under one of
@@ -83,7 +104,7 @@ export function resolveOpenablePath(
   workspaceRoot: string | null | undefined,
   extraRoots: readonly string[] = [],
 ): string | null {
-  const raw = String(path ?? "").trim();
+  const raw = normalizeDriveRef(String(path ?? "").trim());
   if (!raw || raw.startsWith("~")) return null;
 
   const allowed = [
@@ -324,13 +345,11 @@ export async function previewFile(
     if (info.size > MAX_IMAGE_BYTES) {
       return { kind: "tooLarge", size: info.size };
     }
-    const buffer = await readFile(fullPath);
-    if (buffer.length > MAX_IMAGE_BYTES) {
-      return { kind: "tooLarge", size: buffer.length };
-    }
+    const buffer = info.size ? await readSnapshot(fullPath, MAX_IMAGE_BYTES) : Buffer.alloc(0);
+    if (!buffer) return { kind: "tooLarge", size: (await stat(fullPath)).size };
     return {
       kind: "image",
-      dataUrl: `data:${imageMime};base64,${buffer.toString("base64")}`,
+      dataUrl: `data:${imageMime};base64,${await encodeSnapshot(buffer)}`,
       size: buffer.length,
     };
   }

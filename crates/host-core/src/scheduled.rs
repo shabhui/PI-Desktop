@@ -47,6 +47,8 @@ pub struct ScheduledTask {
     /// scheduler-owned one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_session_id: Option<String>,
+    #[serde(default)]
+    pub run_on_session_stop: bool,
     /// Presence distinguishes a saved project (including null) from legacy tasks.
     #[serde(skip)]
     pub(crate) workspace_bound: bool,
@@ -212,7 +214,7 @@ fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledTask> {
         title: row.get(1)?,
         prompt: row.get(2)?,
         cadence,
-        mode: mode_from_config(&config_json_value(&row.get::<_, String>(4)?)),
+        mode: mode_from_config(&config),
         enabled: row.get::<_, i64>(5)? != 0,
         created_at: ms_to_ts(row.get(6)?),
         updated_at: ms_to_ts(row.get(7)?),
@@ -256,6 +258,10 @@ fn task_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledTask> {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string),
+        run_on_session_stop: config
+            .get("runOnSessionStop")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
@@ -301,6 +307,7 @@ pub fn create_task(db: &Database, params_json: &Value) -> Result<ScheduledTask> 
     let mode = task_mode(params_json);
     let mut config = config_value(config_input(params_json));
     automation::configure(&mut config, params_json, &cadence, now_ms())?;
+    automation::validate_run_on_session_stop(db, &config, &mode)?;
     let config_json = config_with_mode(config, &mode);
     let id = Uuid::new_v4().to_string();
     let now = now_ms();
@@ -349,6 +356,19 @@ pub fn update_task(db: &Database, params_json: &Value) -> Result<Option<Schedule
         .or_else(|| existing.as_ref().map(|task| task.cadence.as_str()))
         .unwrap_or("manual");
     automation::configure(&mut config, params_json, effective_cadence, now_ms())?;
+    let verifying_target = existing
+        .as_ref()
+        .is_none_or(|task| !task.run_on_session_stop)
+        || params_json.get("runOnSessionStop").is_some()
+        || params_json.get("targetSessionId").is_some()
+        || params_json.get("sessionMode").is_some()
+        || params_json.get("workspacePath").is_some()
+        || explicit_mode(params_json).is_some()
+        || config_input(params_json).is_some()
+        || params_json.get("enabled").and_then(Value::as_bool) == Some(true);
+    if verifying_target {
+        automation::validate_run_on_session_stop(db, &config, &mode_from_config(&config))?;
+    }
     let config_json = config.to_string();
     let n = db
         .conn()

@@ -19,7 +19,7 @@ async fn settings_set_round_trips_provider_retry_rules_and_rejects_invalid_value
     handle_request(
         state.clone(),
         "settings.set",
-        json!({ "theme": "light" }),
+        json!({ "theme": "light", "compactionThinkingLevel": "xhigh", "streamIdleTimeoutSeconds": 0 }),
         tx.clone(),
     )
     .await
@@ -32,8 +32,15 @@ async fn settings_set_round_trips_provider_retry_rules_and_rejects_invalid_value
         json!([{"providerId":"p","statusCode":429,"keyword":"busy"}])
     );
     assert_eq!(stored["infiniteProviderRetry"], false);
+    assert_eq!(stored["compactionThinkingLevel"], "xhigh");
+    assert_eq!(stored["streamIdleTimeoutSeconds"], 0);
 
-    for key in ["providerRetryRules", "infiniteProviderRetry"] {
+    for key in [
+        "providerRetryRules",
+        "infiniteProviderRetry",
+        "compactionThinkingLevel",
+        "streamIdleTimeoutSeconds",
+    ] {
         for value in [Value::Null, json!("yes"), json!(1), json!({})] {
             let error = handle_request(
                 state.clone(),
@@ -46,6 +53,26 @@ async fn settings_set_round_trips_provider_retry_rules_and_rejects_invalid_value
             assert_eq!(error.data.unwrap()["errorCode"], "INVALID_PARAMS");
         }
     }
+}
+
+#[test]
+fn model_request_settings_validate_ranges_and_recover_legacy_reads() {
+    for level in [
+        "auto", "off", "minimal", "low", "medium", "high", "xhigh", "max",
+    ] {
+        assert!(validate_settings_value(&json!({ "compactionThinkingLevel": level })).is_ok());
+    }
+    for seconds in [0, 30, 180, 3600] {
+        assert!(validate_settings_value(&json!({ "streamIdleTimeoutSeconds": seconds })).is_ok());
+    }
+    for value in [json!(-1), json!(29), json!(30.5), json!(3601), json!("30")] {
+        assert!(validate_settings_value(&json!({ "streamIdleTimeoutSeconds": value })).is_err());
+    }
+    let bad = json!({ "compactionThinkingLevel": "omit", "streamIdleTimeoutSeconds": 24 });
+    assert!(validate_settings_value(&bad).is_err());
+    let recovered = normalize_settings_value(bad);
+    assert!(recovered.get("compactionThinkingLevel").is_none());
+    assert!(recovered.get("streamIdleTimeoutSeconds").is_none());
 }
 
 #[test]

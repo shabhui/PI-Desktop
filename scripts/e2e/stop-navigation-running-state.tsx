@@ -25,9 +25,9 @@ Object.assign(globalThis, { maintenanceProbe: async () => {
   const entered = new Promise<void>(resolve => { started = resolve; });
   window.piDesktop = { platform: "win32", channels: IPC, on: () => () => {}, invoke: async <T,>(channel: string) => {
     if (channel === IPC.invoke.agentAbort) return { ok: true, data: {} as T };
-    assert(channel === IPC.invoke.sessionGet, `Unexpected API ${channel}`);
+    assert(channel === IPC.invoke.sessionRetractPendingPrompt, `Unexpected API ${channel}`);
     started(); await wait;
-    return { ok: true, data: { session: { messages: [user, { id: "first-answer", role: "assistant", content: "finished", createdAt: "2026-01-01T00:00:00Z" }] } } as T };
+    return { ok: true, data: { ok: true, retracted: true, removedCount: 1 } as T };
   } };
   const session = (id: string) => ({ id, title: id, mode: "agent" as const, permissionMode: "ask" as const, createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z" });
   useAppStore.setState({ activeSessionId: "first", sessions: [session("first"), session("second")], messages: [user], isRunning: true, runningSessions: { first: true, second: true }, pendingPermissions: {}, showToast: message => { throw new Error(message); } });
@@ -37,7 +37,7 @@ Object.assign(globalThis, { maintenanceProbe: async () => {
     const stopping = useAppStore.getState().abort(); await entered;
     const secondRows: UiMessage[] = [{ id: "second-answer", role: "assistant", content: "other live task", status: "streaming", createdAt: "2026-01-01T00:00:00Z" }];
     useAppStore.setState({ activeSessionId: "second", messages: secondRows }); await settle();
-    assert(host.querySelector(".stop-btn"), "other active session still has Stop before old read finishes");
+    assert(host.querySelector(".stop-btn"), "other active session still has Stop before retraction finishes");
     release(); await stopping; await settle();
     assert(useAppStore.getState().runningSessions.first === false && useAppStore.getState().runningSessions.second === true, "Stop settles only its own session");
     assert(useAppStore.getState().isRunning && host.querySelector(".stop-btn"), "late Stop cannot hide current session's Stop");

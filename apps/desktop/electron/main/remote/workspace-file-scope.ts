@@ -12,7 +12,8 @@ export async function sessionForFiles(
   const owner = getOwner?.();
   if (!owner) throw Object.assign(new Error("session source unavailable"), { errorCode: "HOST_UNAVAILABLE" });
   const { session } = await owner.call<{ session?: { projectPath?: string; worktree?: unknown } }>(
-    native ? "native.session.get" : "session.get", { id: sessionId, messageLimit: 1 },
+    native ? "native.session.get" : "session.getMetadata",
+    native ? { id: sessionId, messageLimit: 1, contentLimit: 1 } : { id: sessionId },
   );
   if (getOwner?.() !== owner) throw Object.assign(new Error("session source replaced"), { errorCode: "HOST_UNAVAILABLE" });
   if (!session) throw Object.assign(new Error("session not found"), { errorCode: "NOT_FOUND" });

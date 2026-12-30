@@ -311,6 +311,10 @@ describe("Plan protocol contracts", () => {
         COMMAND_RPC_BUFFER_MS,
     );
     expect(AGENT_COMPACT_RPC_TIMEOUT_MS).toBe(744_000);
+    expect(rpcTimeoutMs("agent.compact", { streamIdleTimeoutSeconds: 900 })).toBe(3_624_000);
+    expect(rpcTimeoutMs("agent.compact", { streamIdleTimeoutSeconds: 0 })).toBeUndefined();
+    expect(rpcTimeoutMs("agent.compact", { streamIdleTimeoutSeconds: 30 })).toBe(AGENT_COMPACT_RPC_TIMEOUT_MS);
+    expect(rpcTimeoutMs("agent.getStatus", { streamIdleTimeoutSeconds: 0 })).toBe(130_000);
     expect(rpcTimeoutMs("agent.compact", { sessionId: "s" })).toBe(
       AGENT_COMPACT_RPC_TIMEOUT_MS,
     );

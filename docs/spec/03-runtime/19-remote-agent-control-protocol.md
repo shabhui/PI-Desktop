@@ -757,6 +757,9 @@ derive from it.
   carry its own permission mode. Times are the Host's local time. `scheduled/execute`
   answers when the run is admitted. `scheduled/targets` lists the projects and
   conversations an editor can offer, without content, model or permission mode.
+  An owner can set or clear `runOnSessionStop` on create/update. Enabling it
+  requires a specific reusable conversation in the same workspace and mode.
+  The device cannot claim a stop event; only Desktop observes turn settlement.
 - `update/*`, `storage/*` and `browserCookie/*` require `owner`. `update/install`,
   `storage/clearCache` and `storage/removeBackup` answer `{ accepted: true }`, then
   the Host restarts; the client reconnects and reads the state again. An install
@@ -829,7 +832,8 @@ derive from it.
   marker back keeps the password only while scheme, host, port and user are
   unchanged; otherwise the Host answers `INVALID_ARGUMENT`.
 - Desktop classifies every IPC channel as bound, client-local, desktop-shell
-  only, retired or pending. An unclassified channel fails CI.
+  only or retired. Pause, resume and conversation compaction focus remain
+  local to the Desktop client. An unclassified channel fails CI.
 
 **Idempotency.** Each operation declares one class:
 

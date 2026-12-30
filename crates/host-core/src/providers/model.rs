@@ -49,6 +49,9 @@ pub struct ProviderPublic {
     /// Sampling temperature override. `None` leaves the provider default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
+    /// Optional maximum in-flight model requests for this provider row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_requests: Option<u32>,
     /// Owning plugin id when the row came from `contributes.providers`
     /// (ADR 0259). Absent for a row the user created. A plugin-owned row is
     /// read-only in Settings: the plugin refreshes it on every load, and
@@ -86,6 +89,9 @@ pub struct ProviderCreateInput {
     pub max_output_tokens: Option<u32>,
     #[serde(default)]
     pub temperature: Option<f64>,
+    /// Zero clears the provider-level concurrent request limit.
+    #[serde(default)]
+    pub max_concurrent_requests: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -116,6 +122,9 @@ pub struct ProviderUpdateInput {
     pub max_output_tokens: Option<u32>,
     #[serde(default)]
     pub temperature: Option<f64>,
+    /// Zero clears the provider-level concurrent request limit.
+    #[serde(default)]
+    pub max_concurrent_requests: Option<u32>,
     pub enabled: Option<bool>,
 }
 
@@ -166,6 +175,8 @@ pub struct ModelBinding {
     pub supports_images: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_documents: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_video: Option<bool>,
     /// Whether this model may be selected for AI-driven subagent delegation.
     /// None/false keeps the opt-in disabled for existing provider records.
     #[serde(default, skip_serializing_if = "Option::is_none")]

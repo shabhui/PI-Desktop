@@ -1,7 +1,7 @@
 import { normalizeContext, type Message } from "@earendil-works/pi-ai";
 import type { UiMessage } from "@pi-desktop/shared";
-import { describe, expect, it } from "vitest";
-import { omitOversizedImages } from "./image-admission.js";
+import { describe, expect, it, vi } from "vitest";
+import { admitManyImageRequest, omitOversizedImages, supportsPromptImages } from "./image-admission.js";
 import { requestTranscript } from "./output-cap.js";
 import { convertToLlm } from "./pi-runtime-messages.js";
 import { toolResultFromUi } from "./runtime.js";
@@ -19,6 +19,18 @@ const TALL = pngBase64(780, 14182);
 const NORMAL = pngBase64(1688, 1514);
 const NOTICE =
   "[Image omitted: 780x14182 px exceeds the 8000 px longest-edge limit for model input.]";
+
+it("respects explicit image exclusions in either catalog input before transport widening", () => {
+  expect(supportsPromptImages(undefined)).toBe(false);
+  expect(supportsPromptImages({ input: ["text", "image"] })).toBe(true);
+  expect(supportsPromptImages({ input: ["text"], modalities: { input: ["text", "image"], output: ["text"] } })).toBe(false);
+  expect(supportsPromptImages({ input: ["text", "image"], modalities: { input: ["text", "video"], output: ["text"] } })).toBe(false);
+});
+
+it("does not apply the image pixel probe to an admitted video carrier", () => {
+  const messages: Message[] = [{ role: "user", timestamp: 1, content: [{ type: "image", data: TALL, mimeType: "video/mp4" }] }];
+  expect(omitOversizedImages(messages)).toBe(messages);
+});
 
 describe("omitOversizedImages", () => {
   it("replaces an oversized image in a user prompt and keeps its position", () => {
@@ -82,6 +94,22 @@ describe("omitOversizedImages", () => {
 });
 
 describe("many-image request replay", () => {
+  it("reuses dimensions across thresholds and turns but rechecks replaced bytes", () => {
+    const content = Array.from({ length: 21 }, () => ({ type: "image" as const, data: NORMAL, mimeType: "image/png" }));
+    const messages: Message[] = [{ role: "user", timestamp: 1, content }];
+    const decode = vi.spyOn(globalThis, "atob");
+    try {
+      expect(omitOversizedImages(messages)).toBe(messages);
+      const initial = decode.mock.calls.length;
+      for (let replay = 0; replay < 10; replay++) expect(admitManyImageRequest(messages)).toBe(messages);
+      expect(decode).toHaveBeenCalledTimes(initial);
+      content[0]!.data = pngBase64(4000, 2000);
+      expect(omitOversizedImages(messages)).toBe(messages);
+      expect(admitManyImageRequest(messages)[0]?.content[0]).toMatchObject({ type: "text" });
+      expect(decode).toHaveBeenCalledTimes(initial + 1);
+    } finally { decode.mockRestore(); }
+  });
+
   it.each([
     ["anthropic-messages", 20, false],
     ["anthropic-messages", 21, true],

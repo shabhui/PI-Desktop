@@ -490,13 +490,17 @@ async fn market_cancel_disconnects_a_stalled_http_download_for_the_matching_id()
             .unwrap(),
         json!({ "id": ID, "cancelled": true })
     );
-    assert_eq!(
-        timeout(DEADLINE, mirror.read(&mut byte))
-            .await
-            .expect("matching cancel should disconnect the HTTP client")
-            .unwrap(),
-        0
-    );
+    let disconnect = timeout(DEADLINE, mirror.read(&mut byte))
+        .await
+        .expect("matching cancel should disconnect the HTTP client");
+    // Dropping an unfinished HTTP response can close TCP with FIN (EOF) or
+    // RST (ConnectionReset, WSAECONNRESET on Windows). Both prove disconnect;
+    // bytes, a timeout, or any unrelated I/O failure must still fail the test.
+    match disconnect {
+        Ok(0) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+        other => panic!("expected HTTP client disconnect, got {other:?}"),
+    }
     let error = timeout(DEADLINE, install)
         .await
         .expect("matching cancel should finish the install RPC")

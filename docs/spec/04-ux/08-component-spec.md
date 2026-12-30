@@ -2230,7 +2230,13 @@ Single message render — either user (plaintext) or assistant (markdown streami
   backslash separators before punctuation, including `.tmp` and `_reports`
   directory names. UNC destinations preserve both leading separators and
   subsequent path separators; doubled separators retain Markdown escape
-  semantics.
+  semantics. Explicit local Markdown links and images preserve the same
+  filename across URL sanitization, including spaces, literal percent signs,
+  non-ASCII characters and brackets. Local `file:///` and `file://localhost/`
+  URLs are decoded once; other authorities, remote file URLs, control
+  characters and URL queries are not local file targets. Line and column
+  references are not part of a filename. Image reads still require a managed
+  root, even when the same file can be explicitly opened under ADR 0339.
   Non-ASCII filenames, spaces, and Windows drive/backslash paths
   remain whole candidates. An exact absolute path to an existing file outside
   the managed roots verifies like an in-root one (ADR 0339), dotfile folders
@@ -2292,6 +2298,14 @@ Single message render — either user (plaintext) or assistant (markdown streami
   Inline images with local `file:///` or `file://localhost/` URLs use that
   channel too. The renderer converts the URL to a path before sanitization
   and never loads the file URL directly.
+  Uncached local Markdown images request bytes only on first entering the
+  viewport or its 240 px vertical margin. Without `IntersectionObserver`,
+  reads start immediately. User attachment chips wait for hover or focus.
+  The shared queue runs at most four reads at once and coalesces identical
+  workspace, session, path and MIME requests. It drops queued reads when the
+  last subscriber leaves. A stale result cannot replace another session's
+  image. Successful data URLs share a 50-entry, 40 MiB cache; a failed read
+  can be retried on remount.
   Right-clicking a loaded inline image offers Copy image (PNG bytes on the
   system clipboard, reported by toast) and Download image (saved under the
   referenced file's name) before the file actions.
@@ -4318,6 +4332,10 @@ Anatomy:
   binary, image, oversized, or failed reads keep the chip. Ordinary files stay
   compact chips. Unsent images render as the same compact inline chip inside the
   editable draft, at the insertion point, with the image glyph and leaf name.
+  Rendering, restoring or typing around the chips reads no image bytes. Only
+  the hovered chip or selected gallery item requests a preview. Navigating or
+  retrying reads just that item; the composer holds at most one resolved image
+  and drops it when neither preview is active.
   Hovering one reveals a read-only preview card of its bounded data URL above
   the chip, or below it when the chip sits on the first line; moving the pointer
   away, typing, scrolling, resizing, or opening the modal dismisses the card,
@@ -4794,7 +4812,12 @@ default nor provider configuration. OAuth accounts remain in their separate sect
    rail items, and the pane slides in from the direction of the move. A gear at
    the trailing edge of the search header ("Manage models") closes the menu
    and opens the Models settings destination. With a
-   single source the rail is hidden and all models show directly.
+   single source the rail is hidden and ordinary providers show all models
+   directly. A Magpie source opens a dedicated catalog instead. The single
+   source view shows **Browse Magpie models** and the current model, if any.
+   The shared scheduled-task picker follows the same rule. Cross-provider
+   search shows up to eight Magpie matches per gateway and a catalog entry;
+   arrow keys and Enter target visible model rows only.
    New chats inherit the last actually used available model. Only accepted
    message submission updates that preference; selection and reasoning changes
    alone do not count as usage.
@@ -4845,6 +4868,16 @@ default nor provider configuration. OAuth accounts remain in their separate sect
 | Busy row | Test/update/delete actions disabled for that card |
 
 ### 19.4 Interactions
+- The Magpie service editor replaces its flat left list with a catalog entry.
+  A live refresh remains explicit and selection is disabled during refresh.
+  The catalog separates routing groups and suppliers, searches IDs, names
+  and aliases, and pages groups and their models independently (24 per page).
+  Checkboxes edit a draft across pages; Select all acts on the current page.
+  Apply updates the service form, not storage. Escape and Cancel discard the
+  draft. Saving the service retains untouched bindings, including unavailable
+  and manually configured models. The editor initially shows up to 24 chosen
+  rows, with search and incremental expansion. Folded Magpie rows do not mount
+  advanced controls. No credential or transport is edited by the catalog.
 - Add provider opens a modal dialog on a full-window overlay portaled to `#pi-desktop-overlays` on the document element (it can shrink below its 1040px preferred width). The chooser groups unconfigured API-key providers declared by loaded plugins under their optional category, searches their category / plugin / provider / endpoint / model labels, and shows the plugin name and endpoint on each tile. Selecting one opens a Host-owned key form for its existing provider row; saving uses the provider secret path and removes that row from the chooser. Category and provider metadata render as text. Focused credential fields keep their 2px accent ring fully visible: the scrolling body reserves that gutter instead of clipping the ring. Cancel/close resets fields and dismisses the dialog
 - The model picker searches and toggles multiple models without using a native
   multiple select. Its portaled menu closes on outside press, Escape, scroll,
@@ -5120,6 +5153,11 @@ Empty state with no tasks (loaded, no editor open, no error shown):
   conversation for each run, and `reuse` continues the task's previous one while
   it still exists and still belongs to the same project and built-in mode.
   Otherwise open a new conversation; never resume an older matching run.
+- In reuse mode the target picker also offers compatible user conversations
+  from the selected project. Choosing one enables **Run when this conversation
+  stops**. Auto has no target to watch. Changing the target, project or mode
+  disarms the checkbox; a missing armed target needs an explicit correction.
+  The list and details show the extra trigger beside any clock schedule.
 - The task form owns the page while it is open: the task column and the task
   page are not rendered, so the draft never competes with the page it came from.
 - When the loaded task list is empty, three template cards sit beneath the empty
@@ -5426,6 +5464,14 @@ While a checkpoint estimate supplies context occupancy, use its recorded provide
 ### Fork activation selection ownership (#2086)
 
 Activating a completed session fork clears the previous selectingSessionId together with its visible pane switch. A superseded fork only lists its durable child and does not clear a newer pending selection. This prevents stale switching UI from hiding the activated branch.
+
+Repeated clicks on the same source and anchor share one request until it
+settles. After 800 ms a quiet progress toast explains that branching continues
+in the background. Other conversations remain usable. Keep both physical page
+cursors on the activated child; do not cache its transcript in the sidebar.
+When a local prompt is already visible, edit and retry request that prompt's
+original text only and retain the bounded window. Discard the result after
+navigation, a replacement or a new turn.
 
 ### File Manager mutation validation (#2184)
 

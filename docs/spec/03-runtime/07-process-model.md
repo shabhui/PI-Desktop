@@ -126,6 +126,20 @@ app already recovered still leaves a dump and is logged at warn. Host-core and
 sidecar crashes stay on the supervisor path in this section and the `host` /
 `agent` log channels.
 
+Before restarting a crashed Sidecar, Main captures all owned foreground and
+background turns and awaits their settlement; retired Sidecar notifications are
+ignored. After a successful backend restart, Main reconciles active turn owners
+against per-session Sidecar status before draining approved executions. Confirmed
+idle orphan owners finish as `aborted` / `HOST_UNAVAILABLE` with their captured
+turn IDs; invalid or failed reads are unknown, not evidence of idle. A changed
+Sidecar or a newer turn generation invalidates the pending query.
+
+The renderer likewise reconciles every session still marked running when recovery
+is reported. A confirmed idle status clears stale Composer/session busy state,
+while a live status keeps the session busy. Start/terminal events received during
+the read supersede it, so a stale response cannot clear a newer turn. Recovery
+does not replay interrupted or paused execution.
+
 Broken stdout/stderr (`EPIPE`/`EIO`) is not a main-process crash. Main ignores
 those writes so a Linux AppImage or GUI launch without a live TTY keeps
 supervising host/sidecar instead of showing Electron's uncaught exception

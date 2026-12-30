@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { register, registerHooks } from "node:module";
 import test from "node:test";
+import { JPEG, METRICS } from "./helpers/browser-screenshot-fixture.mjs";
 
 const electron = `data:text/javascript,${encodeURIComponent(`
   export const nativeImage = {
@@ -68,8 +69,9 @@ function harness() {
             if (method === "Input.dispatchMouseEvent" && input.type === "mouseReleased" && input.x >= 0 && input.y >= 0) wc.clicks += 1;
             if (method === "Runtime.callFunctionOn" && input.functionDeclaration.includes("getBoundingClientRect")) return { result: { value: { x: 20, y: 20 } } };
             if (method === "Runtime.callFunctionOn") wc.value = input.arguments[0].value;
-            if (method === "Runtime.evaluate") return { result: { value: wc.getTitle() } };
-            if (method === "Page.captureScreenshot") return { data: Buffer.from(wc.getTitle()).toString("base64") };
+            if (method === "Runtime.evaluate") return { result: { value: input.expression === "window.devicePixelRatio" ? 1 : wc.getTitle() } };
+            if (method === "Page.getLayoutMetrics") return METRICS;
+            if (method === "Page.captureScreenshot") return { data: JPEG };
             return {};
           },
         }),
@@ -140,7 +142,9 @@ test("background Browser actions stay on the invoking session while another page
   await h.host.fill("e1", "A's draft", "A");
   assert.equal(await h.host.evaluate("document.title", "A"), "https://fixture.invalid/a");
   const shot = await h.host.screenshot({}, "A");
-  assert.equal(Buffer.from(shot.data, "base64").toString(), "https://fixture.invalid/a");
+  assert.equal(shot.data, JPEG);
+  assert.equal(a.commands.filter(({ method }) => method === "Page.captureScreenshot").length, 1);
+  assert.equal(b.commands.filter(({ method }) => method === "Page.captureScreenshot").length, 0);
   await h.host.cdpCommand("Page.enable", {}, "A");
   assert.deepEqual(await h.host.console(10, "A"), { messages: [] });
   assert.equal(a.wc.clicks, 1);

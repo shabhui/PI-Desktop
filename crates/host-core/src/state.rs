@@ -243,6 +243,17 @@ impl AppState {
         })
     }
 
+    /// Release both edit snapshots and open directory walks on a scope change.
+    pub(crate) fn clear_file_state(&self, session: Option<&str>) {
+        if let Some(id) = session {
+            self.tool_budget.listings.drop_session(id);
+            self.hashline.drop_session(id);
+        } else {
+            self.tool_budget.listings.clear();
+            self.hashline.drop_all();
+        }
+    }
+
     fn rate_allowed(
         rates: &mut HashMap<String, Vec<Instant>>,
         plugin_id: &str,

@@ -118,6 +118,7 @@ export function modelConfigWithBinding(
         | "supportsReasoningEffort"
         | "supportsImages"
         | "supportsDocuments"
+        | "supportsVideo"
         | "nativeWebSearch"
         | "allowEmptyThinkingSignature"
       >
@@ -228,11 +229,12 @@ export function modelConfigWithBinding(
  */
 function modalityOverride(
   model: ModelConfig,
-  binding: Pick<ModelBinding, "supportsImages" | "supportsDocuments">,
+  binding: Pick<ModelBinding, "supportsImages" | "supportsDocuments" | "supportsVideo">,
 ): Partial<ModelConfig> {
   const images = binding.supportsImages;
   const documents = binding.supportsDocuments;
-  if (typeof images !== "boolean" && typeof documents !== "boolean") return {};
+  const video = binding.supportsVideo;
+  if (typeof images !== "boolean" && typeof documents !== "boolean" && typeof video !== "boolean") return {};
   const publishedInput = model.modalities?.input ?? [];
   const nextInput = new Set<ModelModality>(publishedInput);
   if (typeof images === "boolean") {
@@ -242,6 +244,10 @@ function modalityOverride(
   if (typeof documents === "boolean") {
     if (documents) nextInput.add("pdf");
     else nextInput.delete("pdf");
+  }
+  if (typeof video === "boolean") {
+    if (video) nextInput.add("video");
+    else nextInput.delete("video");
   }
   nextInput.add("text");
   const input = [...nextInput];

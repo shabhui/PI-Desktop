@@ -252,6 +252,13 @@ app.whenReady().then(async () => {
   await wait("!document.querySelector('[role=menu]')");
 
   // A user message's attachments form their own gallery.
+  await evaluate("(() => { const chip = document.querySelectorAll('.message-attachment-image-chip button')[0];"
+    + " chip.dispatchEvent(new PointerEvent('pointerover', { bubbles: true })); })()");
+  await wait("window.fx.ipc('fsReadImageDataUrl').some((call) => call.ref === 'attachments/" + "a".repeat(64) + "')");
+  await evaluate("(() => { const chip = document.querySelectorAll('.message-attachment-image-chip button')[1];"
+    + " chip.dispatchEvent(new PointerEvent('pointerover', { bubbles: true })); })()");
+  await wait("window.fx.ipc('fsReadImageDataUrl').some((call) => call.ref === 'attachments/" + "b".repeat(64) + "')");
+  await evaluate("window.fx.frames()");
   await click("document.querySelectorAll('.message-attachment-image-chip button')[1]");
   await wait("window.fx.viewer()?.position === '2 of 2'");
   viewer = await state();

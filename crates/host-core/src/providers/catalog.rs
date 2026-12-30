@@ -84,6 +84,7 @@ pub(crate) fn normalize_model_bindings(bindings: &[ModelBinding]) -> Vec<ModelBi
                 supports_reasoning_effort: binding.supports_reasoning_effort,
                 supports_images: binding.supports_images,
                 supports_documents: binding.supports_documents,
+                supports_video: binding.supports_video,
                 available_for_subagents: binding.available_for_subagents,
                 native_web_search: binding.native_web_search,
                 fast_mode_allowed: binding.fast_mode_allowed,
@@ -111,6 +112,7 @@ fn legacy_model_binding(model_id: Option<String>) -> Vec<ModelBinding> {
                 supports_reasoning_effort: None,
                 supports_images: None,
                 supports_documents: None,
+                supports_video: None,
                 available_for_subagents: None,
                 native_web_search: None,
                 fast_mode_allowed: None,
@@ -143,9 +145,8 @@ enum StoredModels {
 
 /// Decode `config_json.models` one entry at a time.
 ///
-/// The array is the only place a provider's model list lives and it is written
-/// by more than one hand — a settings save, a plugin declaration, and an
-/// external edit of the stored row. Decoding it as a single `Vec<ModelBinding>`
+/// Settings, plugins and external tools can all write the compatibility list.
+/// Decoding it as a single `Vec<ModelBinding>`
 /// let one entry that no longer matched the schema discard every sibling, after
 /// which the provider read back as one legacy default model with nothing said
 /// about why (issue #784). Each entry is therefore decoded on its own and the
@@ -190,15 +191,25 @@ fn decode_stored_models(raw: &str) -> StoredModels {
 
 /// Read the provider's model bindings out of `config_json`.
 ///
-/// An absent array and an empty one leave the single legacy binding without a
-/// warning. Invalid config shapes and unreadable entries are reported. An array
-/// whose every entry is unreadable still falls back to the legacy binding, so a
-/// provider stays selectable while the loss remains diagnosable.
+/// An absent array and (except on Magpie) an empty one leave the single legacy
+/// binding without a warning. Invalid config shapes and unreadable entries are
+/// reported. An entirely unreadable compatibility list still uses the legacy
+/// default, but a damaged PI selection cannot fall back to a gateway default.
 pub(crate) fn config_model_bindings(
     raw: &str,
     legacy_model_id: Option<String>,
     provider_id: &str,
 ) -> Vec<ModelBinding> {
+    if provider_id == magpie::ID {
+        match magpie::selection(raw, magpie::SelectionMode::Read) {
+            Ok(Some(models)) => return models,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "ignoring an unreadable Magpie selection");
+                return Vec::new();
+            }
+        }
+    }
     let legacy_model_id = legacy_model_id.or_else(|| {
         config_value(raw).and_then(|value| value.get("modelId")?.as_str().map(str::to_string))
     });
@@ -216,7 +227,7 @@ pub(crate) fn config_model_bindings(
                 );
             }
             let bindings = normalize_model_bindings(&bindings);
-            if bindings.is_empty() {
+            if bindings.is_empty() && (provider_id != magpie::ID || !unreadable.is_empty()) {
                 legacy_model_binding(legacy_model_id)
             } else {
                 bindings
@@ -339,7 +350,8 @@ pub fn list_models(db: &Database, provider_id: Option<&str>) -> Result<Vec<Model
 
 /// Merge discovery atomically. Only a complete, nonempty answer marks missing
 /// previously discovered bindings as unlisted. Partial answers only enrich rows;
-/// user-owned rows, saved configuration, defaults and history are never changed.
+/// only discovery metadata can change on a Magpie user row. Saved provider
+/// configuration, defaults and history are never changed.
 pub fn cache_discovered_models(
     db: &Database,
     provider_id: &str,
@@ -358,6 +370,13 @@ pub fn cache_discovered_models(
             WHERE provider_id = ?1 AND source = 'discovered' AND discovery_state IS NOT NULL",
             params![provider_id],
         )?;
+        if provider_id == magpie::ID {
+            tx.execute(
+                "UPDATE models SET discovery_state = 'unlisted', reported_context_window = NULL
+                 WHERE provider_id = ?1 AND source = 'user' AND discovery_state = 'published'",
+                params![provider_id],
+            )?;
+        }
     }
     let now = now_ms();
     let mut changed = 0;
@@ -376,6 +395,16 @@ pub fn cache_discovered_models(
             discovery_state = 'published'
          WHERE models.source != 'user'",
         )?;
+        // Magpie routes must match exactly, including case. Its user rows can
+        // hold an endpoint report without giving up their label or limits.
+        // Other providers still reconcile casing on discovered rows only.
+        let mut publish = tx.prepare_cached(if provider_id == magpie::ID {
+            "UPDATE models SET discovery_state = 'published', reported_context_window = ?3
+             WHERE provider_id = ?1 AND model_id = ?2 AND source = 'user'"
+        } else {
+            "UPDATE models SET discovery_state = 'published', reported_context_window = ?3
+             WHERE provider_id = ?1 AND lower(model_id) = lower(?2) AND source = 'discovered'"
+        })?;
         for model in models {
             let model_id = model.model_id.trim();
             if model_id.is_empty() {
@@ -387,14 +416,15 @@ pub fn cache_discovered_models(
             } else {
                 display_name
             };
-            // Bindings compare complete wire ids case-insensitively. A casing
-            // change must not leave an older spelling marked as unlisted.
-            tx.execute(
-                "UPDATE models SET discovery_state = 'published', reported_context_window = ?3
-                WHERE provider_id = ?1 AND lower(model_id) = lower(?2)
-                AND source = 'discovered'",
-                params![provider_id, model_id, model.reported_context_window],
-            )?;
+            let published = publish.execute(params![
+                provider_id,
+                model_id,
+                model.reported_context_window
+            ])?;
+            if provider_id == magpie::ID && published != 0 {
+                changed += published;
+                continue;
+            }
             changed += stmt.execute(params![
                 provider_id,
                 model_id,
@@ -540,6 +570,7 @@ mod tests {
             supports_reasoning_effort: None,
             supports_images: None,
             supports_documents: None,
+            supports_video: None,
             available_for_subagents: None,
             native_web_search: None,
             fast_mode_allowed: None,

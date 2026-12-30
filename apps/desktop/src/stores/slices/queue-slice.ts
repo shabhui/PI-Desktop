@@ -657,9 +657,8 @@ export function createQueueSlice({
             }));
             return false;
           }
-          const submissionRecord = runtime.submittedComposerDrafts.get(startedIn);
-          if (submissionRecord?.abortResolution && (await submissionRecord.abortResolution)) {
-            runtime.submittedComposerDrafts.delete(startedIn);
+          if (submission.abortResolution && (await submission.abortResolution)) {
+            if (runtime.submittedComposerDrafts.get(startedIn) === submission) runtime.submittedComposerDrafts.delete(startedIn);
             return false;
           }
           await api.prompt({
@@ -671,8 +670,7 @@ export function createQueueSlice({
             viewingSessionId: isRemoteSession(current) ? null : viewingSessionIdForPrompt(get(), sessionId),
             attachments: draft ? promptAttachmentsFromDraft(draft.fileReferences) : [],
           });
-          const submitted = runtime.submittedComposerDrafts.get(startedIn);
-          if (submitted?.abortResolution && (await submitted.abortResolution)) {
+          if (submission.abortResolution && (await submission.abortResolution)) {
             return false;
           }
           if (current?.source !== "pi-native" && current?.source !== "remote") {

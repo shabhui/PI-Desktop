@@ -175,8 +175,30 @@ pub(crate) fn config_with_limit(
     Ok(config.to_string())
 }
 
+pub(crate) const MAX_PROVIDER_CONCURRENT_REQUESTS: u32 = 256;
+
+/// Reject values that could grow the dispatch queue without bound.
+pub(crate) fn validate_provider_concurrency_limit(value: Option<u32>) -> Result<()> {
+    if value.is_some_and(|limit| limit > MAX_PROVIDER_CONCURRENT_REQUESTS) {
+        anyhow::bail!(
+            "PROVIDER_INVALID: maxConcurrentRequests must not exceed {MAX_PROVIDER_CONCURRENT_REQUESTS}"
+        );
+    }
+    Ok(())
+}
+
+/// Zero is the settings clear sentinel; valid positive values are persisted.
+pub(crate) fn provider_concurrency_limit_value(value: u32) -> Option<serde_json::Value> {
+    (value > 0 && value <= MAX_PROVIDER_CONCURRENT_REQUESTS).then(|| serde_json::json!(value))
+}
+
+pub(crate) fn config_limit_concurrent_requests(raw: &str) -> Option<u32> {
+    config_limit_u32(raw, "maxConcurrentRequests")
+        .filter(|limit| (1..=MAX_PROVIDER_CONCURRENT_REQUESTS).contains(limit))
+}
+
 /// UI clear sentinel: zero context/output tokens or a non-positive temperature
-/// drop the override instead of storing a meaningless value.
+/// drops the override instead of storing a meaningless value.
 pub(crate) fn limit_u32_value(value: u32) -> Option<serde_json::Value> {
     (value > 0).then(|| serde_json::json!(value))
 }
@@ -220,6 +242,7 @@ pub(crate) struct LimitOverrides {
     pub(crate) context_window: Option<u32>,
     pub(crate) max_output_tokens: Option<u32>,
     pub(crate) temperature: Option<f64>,
+    pub(crate) max_concurrent_requests: Option<u32>,
 }
 
 pub(crate) fn build_provider_config_json(
@@ -228,6 +251,7 @@ pub(crate) fn build_provider_config_json(
     models: Option<&[ModelBinding]>,
     limits: &LimitOverrides,
 ) -> Result<String> {
+    validate_provider_concurrency_limit(limits.max_concurrent_requests)?;
     let mut config = serde_json::json!({});
     if let Some(value) = supports_reasoning {
         compatibility_object(&mut config)?
@@ -254,6 +278,12 @@ pub(crate) fn build_provider_config_json(
     if let Some(value) = limits.temperature.and_then(limit_temperature_value) {
         limits_object(&mut config)?.insert("temperature".into(), value);
     }
+    if let Some(value) = limits
+        .max_concurrent_requests
+        .and_then(provider_concurrency_limit_value)
+    {
+        limits_object(&mut config)?.insert("maxConcurrentRequests".into(), value);
+    }
     Ok(config.to_string())
 }
 
@@ -270,6 +300,7 @@ pub(crate) fn merge_provider_config_overrides(
         && limits.context_window.is_none()
         && limits.max_output_tokens.is_none()
         && limits.temperature.is_none()
+        && limits.max_concurrent_requests.is_none()
     {
         return Ok(None);
     }
@@ -291,6 +322,13 @@ pub(crate) fn merge_provider_config_overrides(
     }
     if let Some(value) = limits.temperature {
         next = config_with_limit(&next, "temperature", limit_temperature_value(value))?;
+    }
+    if let Some(value) = limits.max_concurrent_requests {
+        next = config_with_limit(
+            &next,
+            "maxConcurrentRequests",
+            provider_concurrency_limit_value(value),
+        )?;
     }
     Ok(Some(next))
 }

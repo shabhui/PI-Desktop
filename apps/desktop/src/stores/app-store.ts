@@ -219,6 +219,7 @@ export const useAppStore = create<AppState>((set, get) => {
     get,
     set,
     runtime: sessionRuntime,
+    getAgentStatus: api.getStatus,
     withoutRecordKey,
     sessionModeForPlanningState,
     openPlanArtifact,

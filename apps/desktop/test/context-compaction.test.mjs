@@ -27,6 +27,7 @@ const [
   hostRpc,
   hostPermissions,
   hostSessions,
+  hostFork,
   historyMutations,
   hostTranscripts,
   transcript,
@@ -39,6 +40,7 @@ const [
   contextBudget,
   delegationHistory,
   compactionTail,
+  compactionTool,
   modelRequestContext,
   checkpointUsers,
 ] = await Promise.all([
@@ -53,6 +55,7 @@ const [
   read("../../../crates/host-core/src/rpc/mod.rs"),
   read("../../../crates/host-core/src/permissions.rs"),
   read("../../../crates/host-core/src/sessions.rs"),
+  read("../../../crates/host-core/src/sessions/fork.rs"),
   read("../../../crates/host-core/src/sessions/history_mutations.rs"),
   read("../../../crates/host-core/src/transcripts.rs"),
   readTranscriptSource(),
@@ -65,6 +68,7 @@ const [
   read("../../../packages/agent-runtime/src/context-budget.ts"),
   read("../../../packages/agent-runtime/src/delegation-history.ts"),
   read("../../../packages/agent-runtime/src/compaction-tail.ts"),
+  read("../../../packages/agent-runtime/src/context-compaction-tool.ts"),
   read("../../../packages/agent-runtime/src/model-request-context.ts"),
   read("../../../packages/agent-runtime/src/checkpoint-users.ts"),
 ]);
@@ -132,13 +136,17 @@ test("the hard boundary is enforced by the host, with a model-side escape hatch"
   );
   assert.match(runtime, /runCompaction\(\s*"overflow",\s*true,\s*"active_turn",\s*this\.modelSwitch\.preview\(\(\) => this\.currentModelBinding\(\)\),?\s*\)/);
   assert.doesNotMatch(runtime, /fallback: "retained_tail"/);
-  // Codex's tool, verbatim and parameterless, plus its two-tier reminder.
   assert.match(runtime, /CONTEXT_COMPACTION_TOOL_NAME = "new_context"/);
-  assert.match(
-    runtime,
-    /"Start a new context window\. Does not clear, reset, or otherwise affect environment state\."/,
-  );
-  assert.match(runtime, /pendingModelCompaction = true/);
+  assert.match(runtime, /return buildContextCompactionTool\(\{/);
+  assert.match(compactionTool, /name: "new_context"/);
+  assert.match(compactionTool, /Start a new context window at the next turn boundary/);
+  assert.match(compactionTool, /Use action=preview/);
+  assert.match(compactionTool, /Omit the IDs to use the automatic boundary/);
+  assert.match(compactionTool, /focus: Type\.Optional\(Type\.String\(\{/);
+  assert.match(compactionTool, /fromMessageId: Type\.Optional\(Type\.String\(\)\)/);
+  assert.match(compactionTool, /throughMessageId: Type\.Optional\(Type\.String\(\)\)/);
+  assert.match(compactionTool, /details: \{ queued: false, error: \{ code: "CONTEXT_RANGE_INVALID" \} \}/);
+  assert.match(runtime, /pendingModelCompaction = range \?\? true/);
   assert.match(runtime, /function contextBudgetReminder\(/);
   assert.match(runtime, /function contextFallbackReminder\(/);
   assert.match(runtime, /contextReminderClaimed/);
@@ -215,10 +223,8 @@ test("every checkpoint is durable, not just the newest one", () => {
   assert.match(hostSessions, /compaction: compactions\.last\(\)\.cloned\(\)/);
   assert.match(hostSessions, /history_mutations::replace_canonical_history\(/);
   assert.match(historyMutations, /\.filter\(\|record\| compaction_valid_for_records\(record, records\)\)/);
-  assert.match(
-    hostSessions,
-    /\.filter_map\(\|record\| clone_compaction_for_fork\(record, &message_ids, &tool_call_ids\)\)/,
-  );
+  assert.match(hostFork, /snapshot\.checkpoints\([\s\S]+clone_compaction_for_fork\(record, &message_ids, &tool_call_ids\)/);
+  assert.match(hostFork, /writer\.checkpoint\(&record\)\?;[\s\S]+compactions\.push\(record\)/);
 });
 
 test("a checkpoint retains the selected policy's user messages within the shared budget", () => {
@@ -231,13 +237,16 @@ test("a checkpoint retains the selected policy's user messages within the shared
     /const messagesToSummarize = \[\s*\.\.\.preparation\.messagesToSummarize,\s*\.\.\.preparation\.turnPrefixMessages,\s*\.\.\.preparation\.retainedTail,\s*\]/,
   );
   assert.match(runtime, /turnPrefixMessages: \[\],\s*isSplitTurn: false/);
-  assert.match(runtime, /this\.coordinator\.retain\(messagesToSummarize, retentionMode === "active_turn"\)/);
+  assert.match(runtime, /retentionMode === "active_turn" && activeId && \/\^approved-\(plan\|goal\):\//);
+  assert.match(runtime, /this\.coordinator\.retain\(\s*messagesToSummarize\.filter\([^;]+message\.timestamp !== contract\.timestamp\),\s*retentionMode === "active_turn"/);
   const users = ["first", "last"].map((content, timestamp) => ({ role: "user", content, timestamp }));
   assert.deepEqual(retainedTailForContext(users, { retainedTailMode: "active_turn" }), [users[1]]);
   assert.deepEqual(retainedTailForContext(users, { retainedTailMode: "completed_turn" }), []);
   assert.deepEqual(retainedTailForContext(users, { retainedTailShape: "codex-users-v1" }), users);
   // Newest-first selection with the boundary message truncated, not dropped.
-  assert.match(runtime, /selectRetainedUserMessages\(candidates, retainedUserTokens\)/);
+  // The contract tail stays last so a restore that keeps only the final user
+  // message still sees the current plan/goal instruction.
+  assert.match(runtime, /retainedTail: \[\.\.\.selectRetainedUserMessages\(candidates, remaining\), \.\.\.contractTail\]/);
   assert.match(checkpointUsers, /truncateUserMessageForCheckpoint\(message, remaining\)/);
   assert.match(checkpointUsers, /return selected\.reverse\(\)/);
   // Full tool-result batches are no longer retained, so nothing bounds them.
@@ -265,13 +274,14 @@ test("compaction runs inline and only successful checkpoints reach persistence",
   assert.doesNotMatch(runtime, /pendingBackgroundCheckpoint/);
   assert.doesNotMatch(runtime, /BACKGROUND_COMPACTION_LIMIT_RATIO/);
   assert.doesNotMatch(runtime, /phase: "background"/);
-  assert.match(runtime, /prepareNextTurnWithContext: async \(turn, signal\) => \{\s*await this\.prepareUpcomingModelRequest\([\s\S]*?return \{ context: this\.rebuiltAgentContext\(\) \}/);
+  assert.match(runtime, /prepareNextTurnWithContext: async \(turn, signal\) => \{\s*if \(this\.pauseGate\) await this\.pauseAtBoundary\(\);\s*await this\.prepareUpcomingModelRequest\([\s\S]*?return \{ context: this\.rebuiltAgentContext\(\) \}/);
   const preparation = runtime.slice(runtime.indexOf("  private async prepareUpcomingModelRequest("),
     runtime.indexOf("  private checkFirstRequestBudget("));
   assert.match(preparation, /const binding = this\.modelSwitch\.preview\(/);
   assert.match(preparation, /await prepareModelRequestContext\(/);
   assert.match(preparation, /this\.contextBudget\(context\.messages, binding\.model, context\.tools\)/);
-  assert.match(preparation, /const compacted = await this\.runCompaction\("threshold", false, retention, binding\)/);
+  assert.match(preparation, /await this\.runCompaction\("threshold", false, retention, binding\)/);
+  assert.match(preparation, /await this\.runCompaction\("threshold", false, retention, binding, requestedFocus, requestedRange\)/);
   assert.match(modelRequestContext, /if \(!input\.requested && budget\.tokens < automaticCompactionThresholdFor\(budget\)\) return;/);
   assert.match(modelRequestContext, /outcome = await input\.compact\(\)/);
   const finalRequest = runtime.slice(runtime.indexOf("  private prepareModelRequest("),
@@ -280,7 +290,7 @@ test("compaction runs inline and only successful checkpoints reach persistence",
   assert.match(finalRequest, /const prepared = validateModelRequestContext\(/);
   assert.match(
     runtime,
-    /private async buildCheckpoint\(\s*signal: AbortSignal,\s*retentionMode: CompactionRetentionMode,\s*binding: RequestModelBinding = this\.currentModelBinding\(\),?\s*\)/,
+    /private async buildCheckpoint\(\s*signal: AbortSignal,\s*retentionMode: CompactionRetentionMode,\s*binding: RequestModelBinding = this\.currentModelBinding\(\),\s*summaryFocus\?: string,\s*requestedRange\?: ModelCompactionRange,?\s*\)/,
   );
   assert.match(runtime, /const persisted = build\.ok\s*&& await this\.persistCheckpoint\(/);
   assert.match(runtime, /if \(!build\.ok\) \{\s*this\.emitCompactionFailure\(/);

@@ -13,6 +13,7 @@ mod file_resources;
 mod keyboard;
 mod mcp_servers;
 mod mode_runs;
+mod model_request_settings;
 mod network_policy;
 mod network_proxy;
 mod notifications;
@@ -31,6 +32,7 @@ mod scheduled;
 mod scratch;
 mod secrets;
 mod session_artifacts;
+mod session_cleanup;
 mod session_collaboration;
 mod session_experts;
 mod session_goals;
@@ -104,6 +106,8 @@ async fn main() -> anyhow::Result<()> {
                 .join(".pi-desktop")
         });
 
+    let startup_started = std::time::Instant::now();
+    tracing::info!("host-core initialization started");
     std::fs::create_dir_all(&data_dir)?;
     std::fs::create_dir_all(data_dir.join("logs"))?;
     std::fs::create_dir_all(data_dir.join("plugins/installed"))?;
@@ -113,30 +117,33 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(data_dir.join("cache"))?;
     std::fs::create_dir_all(data_dir.join("scratch"))?;
 
-    let state = Arc::new(Mutex::new(AppState::open(&data_dir)?));
-    tracing::info!(path = %data_dir.display(), "host-core starting");
+    let opened = std::time::Instant::now();
+    let app = AppState::open(&data_dir)?;
+    tracing::info!(
+        elapsed_ms = opened.elapsed().as_millis() as u64,
+        "host-core state opened"
+    );
+    session_cleanup::prepare_startup(&app);
     {
-        // Sweep orphaned/stale session scratch dirs left behind by crashes or
-        // deletions that bypassed session.delete (D114).
-        let st = state.lock().await;
-        // Only sweep with a real session list: an empty fallback on a db
-        // error would wipe scratch dirs of sessions that still exist.
-        if let Ok(list) = sessions::list_sessions(&st.db) {
+        // Upstream's artifact and hashline sweeps run alongside the hardened
+        // scratch, visualization and review sweeps inside prepare_startup.
+        if let Ok(list) = sessions::list_sessions(&app.db) {
             let live: std::collections::HashSet<String> = list.into_iter().map(|s| s.id).collect();
-            scratch::sweep(&data_dir, &live);
-            // Visualization dirs are swept for orphans only, never by age
-            // (D671): live transcripts still reference their cards.
-            visualizations::sweep(&data_dir, &live);
-            review::sweep(&data_dir, &live);
-            session_artifacts::sweep(&st.db, &live);
+            session_artifacts::sweep(&app.db, &live);
             tools::hashline::sweep(&data_dir, &live);
         }
     }
+    let state = Arc::new(Mutex::new(app));
+    tokio::spawn(sessions::fork_search::resume(state.clone()));
     // Drop half-created worktrees, mark vanished ones, repair links after a
     // moved data directory, and remove orphans (ADR 0329).
     tokio::spawn(session_worktrees::lifecycle::reconcile(
         state.clone(),
         session_worktrees::git::GitRunner::default(),
     ));
+    tracing::info!(
+        elapsed_ms = startup_started.elapsed().as_millis() as u64,
+        "host-core entering RPC service"
+    );
     rpc::serve(state).await
 }

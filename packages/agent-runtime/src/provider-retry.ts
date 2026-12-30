@@ -9,7 +9,14 @@ import {
   type Model,
   type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
-import { matchesProviderRetryRule, PROVIDER_RETRY_MAX_RETRIES, type ProviderRetryRule } from "@pi-desktop/shared";
+import {
+  isStreamIdleTimeoutSeconds,
+  matchesProviderRetryRule,
+  MIN_STREAM_IDLE_SECONDS,
+  PROVIDER_RETRY_MAX_RETRIES,
+  STREAM_IDLE_TIMEOUT_MS,
+  type ProviderRetryRule,
+} from "@pi-desktop/shared";
 import {
   classifyAgentError,
   CLIENT_REQUEST_FAILURE,
@@ -698,13 +705,13 @@ export function createProviderRetryStream(
  * transient retry path re-runs the request instead of leaving the turn hung on
  * a connection the provider never closes.
  */
-export const STREAM_IDLE_TIMEOUT_DEFAULT_MS = 180_000;
+export const STREAM_IDLE_TIMEOUT_DEFAULT_MS = STREAM_IDLE_TIMEOUT_MS;
 
 /**
  * The smallest supported positive idle budget. `0` disables the watchdog;
  * otherwise the existing 30-second minimum applies to each network attempt.
  */
-export const STREAM_IDLE_TIMEOUT_FLOOR_MS = 30_000;
+export const STREAM_IDLE_TIMEOUT_FLOOR_MS = MIN_STREAM_IDLE_SECONDS * 1_000;
 
 /**
  * `PI_DESKTOP_STREAM_IDLE_TIMEOUT_MS` overrides the zero-event idle budget;
@@ -712,7 +719,8 @@ export const STREAM_IDLE_TIMEOUT_FLOOR_MS = 30_000;
  * `STREAM_IDLE_TIMEOUT_FLOOR_MS` (see above). A value that is not a number, or
  * is negative, keeps the default.
  */
-export function streamIdleTimeoutMs(): number {
+export function streamIdleTimeoutMs(seconds?: number): number {
+  if (isStreamIdleTimeoutSeconds(seconds)) return seconds * 1_000;
   const raw = process.env.PI_DESKTOP_STREAM_IDLE_TIMEOUT_MS;
   if (raw === undefined || raw.trim() === "") {
     return STREAM_IDLE_TIMEOUT_DEFAULT_MS;

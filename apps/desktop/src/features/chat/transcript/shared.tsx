@@ -592,8 +592,10 @@ export function MessageAttachmentImage({
   /** Inline placement inside the message prose; only the trailing list has a list parent. */
   inline?: boolean;
 }) {
-  const dataUrl = useReferencedImageDataUrl(attachment.ref, attachment.mimeType);
   const [anchor, setAnchor] = useState<ImageHoverAnchor | null>(null);
+  const dataUrl = useReferencedImageDataUrl(attachment.ref, attachment.mimeType, {
+    enabled: Boolean(anchor),
+  });
   const chipRef = useRef<HTMLSpanElement>(null);
   const openViewer = useTranscriptImageEntry(dataUrl
     ? { kind: "file", path: attachment.ref, mimeType: attachment.mimeType, alt: attachment.name }

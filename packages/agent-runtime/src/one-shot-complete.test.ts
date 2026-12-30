@@ -262,3 +262,25 @@ it.each([
     vi.useRealTimers();
   }
 });
+
+it("resolves Magpie for a standalone completion even without a session binding", async () => {
+  const row = { ...provider, name: "Magpie", vendorKey: "custom", modelId: "group/editor" };
+  const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({
+    data: [{ id: row.modelId, native_endpoints: ["/v1/messages"] }],
+  }));
+  const faux = createFauxCore({ api: "anthropic-messages", provider: "custom" });
+  faux.setResponses([fauxAssistantMessage("done")]);
+  const requests: string[][] = [];
+  try {
+    await completeOneShot(row, { messages: [{ role: "user", content: "hi", timestamp: 1 }] }, "off", {
+      stream: (model, context, options) => {
+        requests.push([model.api, model.id, model.baseUrl]);
+        return faux.streamSimple(model, normalizeContext(context), options);
+      },
+    });
+    expect(requests).toEqual([["anthropic-messages", "group/editor", "https://example.invalid"]]);
+    expect(row.apiStyle).toBe("responses");
+  } finally {
+    fetcher.mockRestore();
+  }
+});

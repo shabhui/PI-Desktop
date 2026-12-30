@@ -62,7 +62,128 @@ pub fn validate_execution_input(input: &Value) -> Result<()> {
             bail!("targetSessionId must be a nonempty string or null");
         }
     }
+    if let Some(value) = input.get("runOnSessionStop") {
+        if !value.is_boolean() {
+            bail!("runOnSessionStop must be a boolean");
+        }
+    }
     Ok(())
+}
+
+pub fn validate_run_on_session_stop(db: &Database, config: &Value, mode: &str) -> Result<()> {
+    if config.get("runOnSessionStop").and_then(Value::as_bool) != Some(true) {
+        return Ok(());
+    }
+    if config.get("sessionMode").and_then(Value::as_str) != Some("reuse") {
+        bail!("runOnSessionStop requires sessionMode reuse");
+    }
+    let Some(target_id) = config
+        .get("targetSessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        bail!("runOnSessionStop requires an existing targetSessionId");
+    };
+    let workspace = config
+        .get("workspacePath")
+        .and_then(Value::as_str)
+        .and_then(crate::db::canonical_project_path);
+    let Some(summary) = crate::sessions::session_summary(db, target_id)? else {
+        bail!("runOnSessionStop requires an existing targetSessionId");
+    };
+    if summary.scheduled_run {
+        bail!("runOnSessionStop requires a user conversation");
+    }
+    if summary.mode != mode {
+        bail!("targetSessionId must match the task mode");
+    }
+    let actual = summary
+        .project_path
+        .as_deref()
+        .and_then(crate::db::canonical_project_path);
+    if actual != workspace {
+        bail!("targetSessionId does not belong to this workspace");
+    }
+    if super::targeted_session(db, target_id, workspace.as_deref(), mode)?.is_none() {
+        bail!("runOnSessionStop requires a valid reusable conversation");
+    }
+    Ok(())
+}
+
+pub fn session_stop_target_valid(
+    db: &Database,
+    task: &super::ScheduledTask,
+    summary: &crate::sessions::SessionSummary,
+) -> Result<bool> {
+    if task.session_mode != "reuse" || task.target_session_id.as_deref() != Some(&summary.id) {
+        return Ok(false);
+    }
+    if summary.scheduled_run || summary.mode != task.mode {
+        return Ok(false);
+    }
+    let expected = task
+        .workspace_path
+        .as_deref()
+        .and_then(crate::db::canonical_project_path);
+    let actual = summary
+        .project_path
+        .as_deref()
+        .and_then(crate::db::canonical_project_path);
+    if expected != actual {
+        return Ok(false);
+    }
+    if task.mode == "ptc" && !crate::mode_runs::allows_builtin_agent_tools(db, &summary.id)? {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+pub fn session_stop_idle(db: &Database, session_id: &str) -> Result<bool> {
+    if crate::sessions::session_has_running_turn(db, session_id)? {
+        return Ok(false);
+    }
+    let queued: bool = db.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM turn_queue WHERE session_id = ?1)",
+        [session_id],
+        |row| row.get(0),
+    )?;
+    Ok(!queued)
+}
+
+pub fn due_for_session_stop(db: &Database, session_id: &str) -> Result<Vec<String>> {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "{} WHERE enabled != 0 AND CASE WHEN json_valid(config_json) THEN
+             json_type(config_json, '$.runOnSessionStop') = 'true'
+             AND json_extract(config_json, '$.sessionMode') = 'reuse'
+             AND json_type(config_json, '$.targetSessionId') = 'text'
+             AND trim(json_extract(config_json, '$.targetSessionId')) = ?1
+         END ORDER BY created_at DESC, id",
+        super::TASK_SELECT
+    );
+    let candidates = {
+        let mut stmt = db.conn().prepare_cached(&sql)?;
+        let rows = stmt.query_map(params![session_id], super::task_from_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if candidates.is_empty() || !session_stop_idle(db, session_id)? {
+        return Ok(Vec::new());
+    }
+    let Some(summary) = crate::sessions::session_summary(db, session_id)? else {
+        return Ok(Vec::new());
+    };
+    let mut ids = Vec::new();
+    for task in candidates {
+        if running(db, &task.id)? || !session_stop_target_valid(db, &task, &summary)? {
+            continue;
+        }
+        ids.push(task.id);
+    }
+    Ok(ids)
 }
 
 /// Ensures a workspace-scoped caller cannot target a session in another project.
@@ -171,6 +292,13 @@ pub(crate) fn configure_execution(config: &mut Value, input: &Value) {
             object.remove("targetSessionId");
         } else if let Some(id) = value.as_str() {
             object.insert("targetSessionId".into(), json!(id.trim()));
+        }
+    }
+    if let Some(enabled) = input.get("runOnSessionStop").and_then(Value::as_bool) {
+        if enabled {
+            object.insert("runOnSessionStop".into(), json!(true));
+        } else {
+            object.remove("runOnSessionStop");
         }
     }
 }

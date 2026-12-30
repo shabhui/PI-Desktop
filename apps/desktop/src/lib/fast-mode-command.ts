@@ -1,5 +1,5 @@
 import i18n from "i18next";
-import { fastModeBillingOn, type ProviderPublic } from "@pi-desktop/shared";
+import { fastModeBillingOn, magpieGateway, type ModelInfo, type ProviderPublic } from "@pi-desktop/shared";
 import { useAppStore } from "../stores/app-store";
 import { sameComposerModelId } from "./composer-models";
 import { isRemoteSession } from "./remote-session-safety";
@@ -10,7 +10,17 @@ import { inheritedSessionModelBinding } from "./session-model";
  * service tier. Model settings decide which models may use it.
  */
 
-type FastModeProvider = Pick<ProviderPublic, "apiStyle" | "models"> | undefined | null;
+type FastModeProvider = Pick<ProviderPublic, "id" | "name" | "baseUrl" | "authKind" | "apiStyle" | "models"> | undefined | null;
+
+function isMagpie(provider: NonNullable<FastModeProvider>) {
+  return provider.authKind !== "oauth" && !!magpieGateway(provider.name, provider.baseUrl, provider.id);
+}
+
+function modelStyle(provider: FastModeProvider, modelId?: string, catalog?: readonly ModelInfo[]) {
+  if (!provider || !isMagpie(provider)) return provider?.apiStyle;
+  const model = catalog?.find(row => row.providerId === provider.id && row.modelId === modelId);
+  return model?.discoveryState !== "unlisted" ? model?.magpieApiStyle : undefined;
+}
 
 function fastModeAllowed(provider: FastModeProvider, modelId: string | undefined): boolean {
   return !!modelId && provider?.models.some(
@@ -23,8 +33,9 @@ export function sessionFastModeActive(
   provider: FastModeProvider,
   modelId: string | undefined,
   target: { fastMode?: boolean } | null | undefined,
+  catalog?: readonly ModelInfo[],
 ): boolean {
-  return target?.fastMode === true && !!fastModeBillingOn(provider?.apiStyle) &&
+  return target?.fastMode === true && !!fastModeBillingOn(modelStyle(provider, modelId, catalog)) &&
     fastModeAllowed(provider, modelId);
 }
 
@@ -38,15 +49,28 @@ export async function toggleSessionFastMode(): Promise<void> {
   }
   const target = activeSession ?? store.draftConfiguration;
   const enabled = target?.fastMode !== true;
-  const selected = inheritedSessionModelBinding({
+  const selectionFor = (state: typeof store) => inheritedSessionModelBinding({
     draft: target,
-    settings: store.settings,
-    providers: store.providers,
-    recentModels: store.recentModels,
-    discovered: store.providers.flatMap((candidate) => store.providerModels[candidate.id] ?? []),
+    settings: state.settings,
+    providers: state.providers,
+    recentModels: state.recentModels,
+    discovered: state.providers.flatMap((candidate) => state.providerModels[candidate.id] ?? []),
   });
+  const selected = selectionFor(store);
   const provider = store.providers.find((candidate) => candidate.id === selected.providerId);
-  const billing = fastModeBillingOn(provider?.apiStyle);
+  let style = modelStyle(provider, selected.modelId, provider && store.providerModels[provider.id]);
+  if (!style && provider && isMagpie(provider) && fastModeAllowed(provider, selected.modelId)) {
+    // On cold start the Host cache contains model IDs without live protocol hints.
+    await store.loadProviderModels(provider.id);
+    const current = useAppStore.getState();
+    const currentTarget = current.activeSessionId
+      ? current.sessions.find(session => session.id === current.activeSessionId) : current.draftConfiguration;
+    if (current.activeSessionId !== store.activeSessionId || currentTarget !== target || !current.providers.includes(provider)) return;
+    const latest = selectionFor(current);
+    if (latest.providerId !== provider.id || latest.modelId !== selected.modelId) return;
+    style = modelStyle(provider, selected.modelId, current.providerModels[provider.id]);
+  }
+  const billing = fastModeBillingOn(style);
   // Without a configured model the switch does nothing, so `/fast` only
   // points to the setting; a stale stored switch stays inert at launch.
   if (!billing) {

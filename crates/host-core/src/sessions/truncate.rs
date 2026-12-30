@@ -90,6 +90,27 @@ pub fn truncate_from(
 }
 
 fn cut_suffix(db: &Database, session_id: &str, at: CutAt) -> Result<Option<TruncateFromResult>> {
+    let Some(plan) = plan_suffix(db, session_id, at)? else {
+        return Ok(None);
+    };
+    let kept_count = i64::try_from(plan.kept)?;
+    let discarded_count = i64::try_from(plan.ids.len() - plan.kept)?;
+    let aborted_turn_id = abort_running_turn(db, session_id)?;
+    commit_suffix(db, session_id, plan)?;
+    let _ = transcripts::remove_inflight(db.data_dir(), session_id);
+    Ok(Some(TruncateFromResult {
+        ok: true,
+        kept_count,
+        discarded_count,
+        aborted_turn_id,
+    }))
+}
+
+pub(super) fn plan_suffix(
+    db: &Database,
+    session_id: &str,
+    at: CutAt,
+) -> Result<Option<cut::SuffixCut>> {
     if session_summary(db, session_id)?.is_none() {
         return Ok(None);
     }
@@ -100,8 +121,11 @@ fn cut_suffix(db: &Database, session_id: &str, at: CutAt) -> Result<Option<Trunc
     if !index_mirrors(db, session_id, &plan.ids, plan.kept)? {
         return Ok(None);
     }
+    Ok(Some(plan))
+}
+
+pub(super) fn commit_suffix(db: &Database, session_id: &str, plan: cut::SuffixCut) -> Result<()> {
     let kept_count = i64::try_from(plan.kept)?;
-    let aborted_turn_id = abort_running_turn(db, session_id)?;
     history_mutations::invalidate_strategy_cache(db, session_id)?;
     // The file is replaced inside the open transaction: a failed index delete
     // leaves both untouched, and a crash before the commit leaves stale rows,
@@ -111,23 +135,22 @@ fn cut_suffix(db: &Database, session_id: &str, at: CutAt) -> Result<Option<Trunc
         .execute(params![session_id, kept_count])?;
     tx.prepare_cached("UPDATE sessions SET last_seq = ?1, updated_at = ?2 WHERE id = ?3")?
         .execute(params![kept_count, now_ms(), session_id])?;
-    cut::commit(db.data_dir(), session_id, &plan)?;
+    cut::commit(db.data_dir(), session_id, plan)?;
     tx.commit()?;
     crate::session_artifacts::prune_after_rewrite(db, session_id);
-    let _ = transcripts::remove_inflight(db.data_dir(), session_id);
-    Ok(Some(TruncateFromResult {
-        ok: true,
-        kept_count,
-        discarded_count: i64::try_from(plan.ids.len() - plan.kept)?,
-        aborted_turn_id,
-    }))
+    Ok(())
 }
 
 /// Whether the index holds exactly these messages in this order. Rows without
 /// a `user_round` also need the rewrite: artifact pruning would read them as
 /// hidden rounds and delete files the kept history still shows. So does a kept
 /// row still marked streaming: its settled text may have reached only the file.
-fn index_mirrors(db: &Database, session_id: &str, ids: &[String], kept: usize) -> Result<bool> {
+pub(super) fn index_mirrors(
+    db: &Database,
+    session_id: &str,
+    ids: &[String],
+    kept: usize,
+) -> Result<bool> {
     let last_seq: i64 = db
         .conn()
         .prepare_cached("SELECT last_seq FROM sessions WHERE id = ?1")?

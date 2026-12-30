@@ -199,7 +199,7 @@
 
 /* Focus deepens the lift; the shell never gains a stroke (D297). */
 .composer-shell:focus-within {
-  box-shadow: 0 7px 24px color-mix(in oklab, var(--ds-text-primary) 9%, transparent);
+  box-shadow: var(--ds-shadow-composer), var(--ds-composer-ring);
 }
 
 /* Native file-system drops get a target cue without changing shell geometry. */

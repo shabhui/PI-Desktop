@@ -159,6 +159,42 @@ fn handle_with_workspace_policy(
                 .get("automatic")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let session_stop = match params.get("trigger") {
+                None | Some(Value::Null) => false,
+                Some(Value::String(trigger)) if trigger == "sessionStop" => true,
+                Some(_) => {
+                    return Err(rpc_err(
+                        1002,
+                        "trigger must be sessionStop",
+                        "INVALID_PARAMS",
+                    ));
+                }
+            };
+            if session_stop && automatic {
+                return Err(rpc_err(
+                    1002,
+                    "automatic cannot be combined with the sessionStop trigger",
+                    "INVALID_PARAMS",
+                ));
+            }
+            let stop_session_id = if session_stop {
+                Some(
+                    params
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .ok_or_else(|| {
+                            rpc_err(
+                                1002,
+                                "sessionId required for sessionStop trigger",
+                                "INVALID_PARAMS",
+                            )
+                        })?,
+                )
+            } else {
+                None
+            };
             let now = crate::db::now_ms();
             if scheduled::automation::running(&st.db, id)
                 .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
@@ -177,6 +213,31 @@ fn handle_with_workspace_policy(
                         .any(|due| due == id))
             {
                 return Err(rpc_err(1002, "task is no longer due", "SCHEDULE_NOT_DUE"));
+            }
+            if let Some(stop_session_id) = stop_session_id {
+                let summary = sessions::session_summary(&st.db, stop_session_id)
+                    .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
+                    .ok_or_else(|| rpc_err(1007, "session not found", "SESSION_NOT_FOUND"))?;
+                let valid = task.enabled
+                    && task.run_on_session_stop
+                    && scheduled::automation::session_stop_target_valid(&st.db, &task, &summary)
+                        .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
+                if !valid {
+                    return Err(rpc_err(
+                        1002,
+                        "task is not armed for this conversation",
+                        "SCHEDULE_NOT_DUE",
+                    ));
+                }
+                if !scheduled::automation::session_stop_idle(&st.db, &summary.id)
+                    .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
+                {
+                    return Err(rpc_err(
+                        1008,
+                        "target conversation is busy",
+                        "SCHEDULE_TARGET_BUSY",
+                    ));
+                }
             }
             if automatic {
                 scheduled::automation::reschedule(&st.db, id, now)
@@ -223,9 +284,12 @@ fn handle_with_workspace_policy(
             let uses_task_execution_settings = task.permission_mode.is_some()
                 || task.thinking_level.is_some()
                 || (task.provider_id.is_some() && task.model_id.is_some());
-            let (reused, owns_session) =
+            let (reused, owns_session) = if let Some(stop_session_id) = stop_session_id {
+                (Some(stop_session_id.to_string()), false)
+            } else {
                 automation::resolve_run_session(&st.db, &task, options.project_path.as_deref())
-                    .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
+                    .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
+            };
             let starting_fresh = reused.is_none();
             let session_id = match reused {
                 Some(session_id) => session_id,
@@ -273,6 +337,17 @@ fn handle_with_workspace_policy(
         }
         "scheduled.due" => {
             let ids = scheduled::automation::due(&st.db, crate::db::now_ms())
+                .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
+            Ok(json!({ "ids": ids }))
+        }
+        "scheduled.sessionStopped" => {
+            let session_id = params
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| rpc_err(1002, "sessionId required", "INVALID_PARAMS"))?;
+            let ids = scheduled::automation::due_for_session_stop(&st.db, session_id)
                 .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
             Ok(json!({ "ids": ids }))
         }

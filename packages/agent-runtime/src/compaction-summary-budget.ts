@@ -1,4 +1,5 @@
-import type { Api, Model, StopReason } from "@earendil-works/pi-ai";
+import { getSupportedThinkingLevels, type Api, type Model, type StopReason } from "@earendil-works/pi-ai";
+import { nearestSupportedThinkingLevel, THINKING_LEVELS, type CompactionThinkingLevel } from "@pi-desktop/shared";
 import { compactionSummaryOutputBudget, estimatePromptTextTokens } from "./compaction-summary-input.js";
 import type { RuntimeThinkingLevel } from "./pi-runtime-types.js";
 
@@ -29,15 +30,16 @@ export const COMPACTION_FILE_APPENDIX_CAP_RATIO = 0.125;
 export const COMPACTION_SUMMARY_TARGET_MAX_TOKENS = 4_096;
 export const COMPACTION_SUMMARY_TARGET_RATIO = 0.6;
 
-/**
- * Reasoning the provider may spend on a summary when reasoning and the answer
- * share one output ceiling. The summary request never asks for more than `low`
- * effort, so these cover the two levels it can send.
- */
+export type SummaryThinking = Exclude<RuntimeThinkingLevel, "off">;
+
 export const COMPACTION_SUMMARY_REASONING_RESERVE_TOKENS = {
   minimal: 2_048,
   low: 4_096,
-} as const;
+  medium: 8_192,
+  high: 16_384,
+  xhigh: 24_576,
+  max: 32_768,
+} as const satisfies Record<SummaryThinking, number>;
 
 /**
  * APIs whose adapters add the thinking budget on top of `maxTokens`
@@ -101,15 +103,14 @@ export function summaryBodyBudget(
   return { bodyCap, target };
 }
 
-/**
- * Reasoning effort for a summary request: never above `low`, never enabled
- * on a model without reasoning, and off when the session is off.
- */
 export function summaryThinkingLevel(
   model: Pick<Model<Api>, "reasoning">,
   level: RuntimeThinkingLevel | undefined,
-): "minimal" | "low" | undefined {
-  if (!model.reasoning || !level || level === "off") return undefined;
+  preference: CompactionThinkingLevel = "auto",
+): SummaryThinking | undefined {
+  if (!model.reasoning || preference === "off") return undefined;
+  if (preference !== "auto") return preference;
+  if (!level || level === "off") return undefined;
   return level === "minimal" ? "minimal" : "low";
 }
 
@@ -117,7 +118,7 @@ export function summaryThinkingLevel(
 export const COMPACTION_SUMMARY_MIN_REASONING_BODY_TOKENS = 1_024;
 
 export type SummaryRequestPlan = {
-  thinking: "minimal" | "low" | undefined;
+  thinking: SummaryThinking | undefined;
   /** Visible body the reply is held to. */
   bodyCap: number;
   /** Output ceiling sent to the provider. */
@@ -129,26 +130,28 @@ export type SummaryRequestPlan = {
  * API shares the ceiling between reasoning and the answer gets the body cap
  * plus a reasoning reserve, so reasoning cannot consume the summary. When the
  * model's own output limit cannot hold both, the body shrinks to make room;
- * if that would leave less than a useful body, reasoning steps down to
- * `minimal` and then off. Anthropic and Bedrock add their thinking budget on
+ * if that would leave less than a useful body, reasoning steps down through
+ * supported levels. Anthropic and Bedrock add their thinking budget on
  * top of the body cap themselves.
  */
 export function summaryRequestPlan(
   model: Pick<Model<Api>, "api" | "reasoning">,
-  requested: "minimal" | "low" | undefined,
+  requested: SummaryThinking | undefined,
   bodyCap: number,
   legacyOutput: number,
+  supported?: readonly RuntimeThinkingLevel[],
 ): SummaryRequestPlan {
   const plain = Math.max(1, Math.min(bodyCap, legacyOutput));
-  if (!requested || ADDITIVE_THINKING_APIS.has(model.api)) {
-    return { thinking: requested, bodyCap: plain, maxTokens: plain };
-  }
-  const levels: Array<"minimal" | "low"> = requested === "low" ? ["low", "minimal"] : ["minimal"];
-  for (const level of levels) {
-    const room = legacyOutput - COMPACTION_SUMMARY_REASONING_RESERVE_TOKENS[level];
+  const additive = ADDITIVE_THINKING_APIS.has(model.api);
+  const start = requested && model.reasoning ? THINKING_LEVELS.indexOf(requested) : 0;
+  for (let index = start; index > 0; index -= 1) {
+    const level = THINKING_LEVELS[index];
+    if (level === "off" || (supported && !supported.includes(level))) continue;
+    const reserve = COMPACTION_SUMMARY_REASONING_RESERVE_TOKENS[level];
+    const room = legacyOutput - reserve;
     const body = Math.min(bodyCap, room);
     if (body >= Math.min(bodyCap, COMPACTION_SUMMARY_MIN_REASONING_BODY_TOKENS)) {
-      return { thinking: level, bodyCap: body, maxTokens: body + COMPACTION_SUMMARY_REASONING_RESERVE_TOKENS[level] };
+      return { thinking: level, bodyCap: body, maxTokens: additive ? body : body + reserve };
     }
   }
   return { thinking: undefined, bodyCap: plain, maxTokens: plain };
@@ -202,17 +205,30 @@ export class SummaryCorrectionAllowance {
 export type SummaryRequestBudget = {
   limits: CompactionSummaryLimits;
   correction: SummaryCorrectionAllowance;
+  compactionThinkingLevel?: CompactionThinkingLevel;
+  supportedThinkingLevels?: readonly RuntimeThinkingLevel[];
 };
 
 export function createSummaryRequestBudget(input: {
+  model?: Model<Api>;
+  compactionThinkingLevel?: CompactionThinkingLevel;
+  supportedThinkingLevels?: readonly RuntimeThinkingLevel[];
   contextWindow?: number;
   inputLimit?: number;
   hardLimit: number;
   requestHeadroom: number;
   modelMaxTokens?: number;
 }): SummaryRequestBudget {
+  const preference = input.compactionThinkingLevel ?? "auto";
+  const supported = input.model && preference !== "auto"
+    ? getSupportedThinkingLevels(input.model).filter(level => !input.supportedThinkingLevels || input.supportedThinkingLevels.includes(level))
+    : undefined;
   return {
     limits: compactionSummaryLimits(input),
     correction: new SummaryCorrectionAllowance(),
+    compactionThinkingLevel: supported && preference !== "off" && preference !== "auto"
+      ? nearestSupportedThinkingLevel(preference, supported)
+      : preference,
+    supportedThinkingLevels: supported,
   };
 }

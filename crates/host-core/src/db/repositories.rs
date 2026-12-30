@@ -376,6 +376,12 @@ impl Database {
         if conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? == 45 {
             super::session_goal_migration::migrate_v45_to_v46(&conn, path)?;
         }
+        conn.execute_batch(&format!(
+            "CREATE TEMP TRIGGER session_local_state_delete AFTER DELETE ON main.sessions
+             BEGIN
+                DELETE FROM kv WHERE key = OLD.id AND ns IN ('{SESSION_COMPACTION_FOCUS}', '{SESSION_FORK_SEARCH}');
+             END;"
+        ))?;
         let db = Self { conn, data_dir };
         db.boot_maintenance()?;
         crate::session_collaboration::recover(&db)?;

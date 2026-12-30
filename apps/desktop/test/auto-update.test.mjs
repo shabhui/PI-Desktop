@@ -45,7 +45,7 @@ const [
   loadStyles(),
   read("../package.json"),
   read("../../../scripts/build-desktop-release.mjs"),
-  read("../../../.github/workflows/release.yml"),
+  read("../../../personal-edition/upstream-workflows/release.yml"),
   read("../../../packages/i18n/src/locales/en/index.ts"),
   read("../../../packages/i18n/src/locales/zh-CN/index.ts"),
   read("../../../packages/shared/src/changelog.ts"),

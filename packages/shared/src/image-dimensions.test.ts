@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   imageExceedsInlineDimensions,
   MAX_INLINE_IMAGE_EDGE_PX,
@@ -49,6 +49,19 @@ function base64(bytes: Uint8Array): string {
 }
 
 describe("image dimension probe", () => {
+  it("reads a small header rather than the image payload for common uploads", () => {
+    const decode = vi.spyOn(globalThis, "atob");
+    try {
+      for (const bytes of [png(1600, 900), gif(1600, 900), jpeg(1600, 900, 128)]) {
+        const payload = new Uint8Array(1024 * 1024);
+        payload.set(bytes);
+        decode.mockClear();
+        expect(probeBase64ImageDimensions(base64(payload))).toEqual({ width: 1600, height: 900 });
+        expect(decode.mock.calls.reduce((total, [value]) => total + value.length, 0)).toBeLessThanOrEqual(1100);
+      }
+    } finally { decode.mockRestore(); }
+  });
+
   it("reads PNG, GIF, and JPEG headers", () => {
     expect(probeImageDimensions(png(780, 14182))).toEqual({ width: 780, height: 14182 });
     expect(probeImageDimensions(gif(320, 200))).toEqual({ width: 320, height: 200 });

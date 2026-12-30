@@ -8,6 +8,8 @@ use serde_json::Value;
 
 use crate::workspace::{resolve_tool_path_with_external, ContainedRoots};
 
+pub(crate) mod listings;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileId(u64, u128);
 

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, expect, it } from "vitest";
 import {
+  MAX_IMAGE_BYTES,
   readOpenableImage,
   resolveOpenablePath,
   resolveRealOpenablePath,
@@ -62,6 +63,34 @@ it("opens a canonicalized path under a root that is still an alias", async (ctx)
   expect(await resolveRealOpenablePath(canonicalAlias, aliasRoot, [])).toBe(
     canonicalAlias,
   );
+});
+
+it.runIf(process.platform === "win32")("previews the same rooted drive spelling without widening the allowed roots", async () => {
+  const workspace = await tempDir("pi-absolute-image-");
+  const outside = await tempDir("pi-outside-image-");
+  const image = "100% #1 [raw].png";
+  await writeFile(join(workspace, image), PNG);
+  await writeFile(join(outside, image), PNG);
+  for (const prefix of ["/", "\\"]) {
+    expect(await readOpenableImage(`${prefix}${workspace}/${image}`, workspace, [])).toMatchObject({
+      kind: "image", size: PNG.length,
+    });
+    expect(await readOpenableImage(prefix + join(outside, image), workspace, [])).toMatchObject({
+      kind: "missing", errorCode: "PATH_OUTSIDE_ALLOWED_ROOT",
+    });
+  }
+});
+
+it("returns the exact data URL across chunk boundaries and refuses oversized previews", async () => {
+  const workspace = await tempDir("pi-preview-");
+  const path = join(workspace, "large.png");
+  const bytes = Buffer.concat([PNG, Buffer.alloc(923_011, 137)]);
+  await writeFile(path, bytes);
+  const result = await readOpenableImage("large.png", workspace, []);
+  expect(result.kind).toBe("image");
+  expect(result.kind === "image" && result.dataUrl === "data:image/png;base64," + bytes.toString("base64")).toBe(true);
+  await writeFile(path, Buffer.alloc(MAX_IMAGE_BYTES + 1));
+  expect((await readOpenableImage("large.png", workspace, [])).kind).toBe("tooLarge");
 });
 
 it("stores a generated image reference that the reader can open", async (ctx) => {

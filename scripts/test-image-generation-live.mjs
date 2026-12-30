@@ -106,7 +106,7 @@ try {
         };
       if (method === "providers.getSecret") return { value: imageKey };
       if (method === "session.getScratchPath") return { path: join(directory, "scratch", "live") };
-      if (method === "session.get") return { session: {} };
+      if (method === "session.getMetadata") return { session: {} };
       throw new Error("Unexpected host method");
     },
   };

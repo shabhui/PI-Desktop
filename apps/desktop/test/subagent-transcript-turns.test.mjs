@@ -180,6 +180,43 @@ test("a call with no task argument degrades to an empty prompt", () => {
   assert.equal(transcript.turns[0].task, "");
 });
 
+test("a settled resumed turn exposes the latest delegation id for another continuation", () => {
+  const messages = [
+    taskCall("call-1", "Original prompt", {
+      toolResult: { details: { delegationId: "del-1", status: "completed" } }, toolStatus: "success",
+    }),
+    taskCall("call-2", "Follow-up prompt", {
+      toolArgs: { task: "Follow-up prompt", resume: "del-1" },
+      toolResult: { details: { delegationId: "del-2", status: "completed" } }, toolStatus: "success",
+    }),
+  ];
+  const transcript = buildSubagentTranscript(messages, "del-1");
+  assert.equal(transcript.turns[1].toolCallId, "call-2");
+  assert.equal(transcript.turns[1].delegationId, "del-2");
+  assert.equal(transcript.turns[1].status, "completed");
+});
+
+test("a continuation request explicitly reuses the prior delegation history", async () => {
+  const { buildSubagentResumePrompt } = await import("../src/lib/subagent-transcript.ts");
+  assert.equal(buildSubagentResumePrompt("explorer", "del-1", "Verify the new behavior."),
+    'Continue the existing explorer subagent delegation.\nUse Task with resume: "del-1" to continue its persisted history; do not start a new delegation.\nTask: Verify the new behavior.');
+});
+
+test("latest lifecycle settlement is reflected without fabricating interrupted-running resumability", () => {
+  const call = taskCall("call-1", "Inspect", {
+    toolResult: { details: { delegationId: "del-1", status: "running" } }, toolStatus: "success",
+  });
+  const settled = message("wait-1", "", {
+    role: "tool", toolName: "TaskWait", toolCallId: "wait-1", toolStatus: "success",
+    toolResult: { details: { delegations: [{ delegationId: "del-1", status: "timed_out" }] } },
+  });
+  assert.equal(buildSubagentTranscript([call, settled], "del-1").turns[0].status, "timed_out");
+  const interrupted = { ...settled, toolResult: { details: {
+    status: "interrupted", delegations: [{ delegationId: "del-1", status: "running" }],
+  } } };
+  assert.equal(buildSubagentTranscript([call, interrupted], "del-1").turns[0].status, "running");
+});
+
 test("a delegation turn uses the shared process layout and keeps its answer separate", () => {
   const child = { parentToolCallId: "task-1", turnId: "parent-turn" };
   const messages = [

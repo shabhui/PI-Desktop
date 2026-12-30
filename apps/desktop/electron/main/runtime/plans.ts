@@ -72,6 +72,7 @@ export type PlanRuntimeDependencies = {
   resolveAgentRuntimeLaunch: (...args: any[]) => Promise<any>;
   isQuitting: () => boolean;
   onTurnSettled?: (sessionId: string, turnId: string) => Promise<void>;
+  onSessionStopped?: (sessionId: string, turnId: string) => Promise<void>;
   /**
    * Every finalized turn, whether or not its durable end persisted. Mode runs
    * release their claim here so a failed persistence cannot strand a run.
@@ -109,6 +110,7 @@ export function createPlanRuntime({
   resolveAgentRuntimeLaunch,
   isQuitting,
   onTurnSettled,
+  onSessionStopped,
   onTurnEnded,
   onTurnStarted,
   onTurnFinalized,
@@ -222,6 +224,9 @@ function finishTurn(
   // Keyed by this turn, not just the session: a second task may already have
   // dispatched into the same session, and its run must survive this finish.
   const runId = peekScheduledRun(scheduledRunsBySession, id, turnId);
+  const turnHost = runtimeState.host;
+  const scheduled = !!runId || scheduledRunsBySession.has(id);
+  let sessionStopped = false;
   const wasPlanSubmission = planSubmissionTurnIds.has(finalizationKey);
   const recoverInflight = options.recoverInflight === true;
   // A user Stop locked before the crash owns the outcome: the turn ends as an
@@ -286,6 +291,8 @@ function finishTurn(
             }
           });
           settledTurnId = turnId;
+          sessionStopped = result.ok && current && !scheduled && !wasPlanSubmission && !pending &&
+            !bridge?.queue?.list(id).length && !hasActiveBackgroundSubagents(runtimeState, id);
           if (result.notification) {
             sendToRenderer(IPC.event.notificationChanged, {
               notification: result.notification,
@@ -356,6 +363,7 @@ function finishTurn(
       // has settled. Ownership is checked by identity, so this teardown can
       // never release a newer turn.
       const owned = activeTurns.get(id) === turnId;
+      if (!owned) sessionStopped = false;
       if (owned) activeTurns.delete(id);
       if (terminal && owned) sendToRenderer(IPC.event.agentMessage, terminal);
       onTurnFinalized?.(id, turnId);
@@ -435,6 +443,11 @@ function finishTurn(
           sessionId: id,
           data: String(error),
         });
+      });
+    }
+    if (onSessionStopped && sessionStopped && !isQuitting() && runtimeState.host === turnHost && !activeTurns.has(id)) {
+      void onSessionStopped(id, turnId).catch((error: unknown) => {
+        logger.app("runtime", "warn", "session-stop dispatch failed", { sessionId: id, data: String(error) });
       });
     }
   };

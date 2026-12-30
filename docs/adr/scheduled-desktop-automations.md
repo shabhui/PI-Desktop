@@ -27,6 +27,18 @@ and Goal denied, and reuse a saved provider and model or resolve the app default
 execution time, while the task's project survives a foreground workspace change.
 Scheduled is reachable from a footer clock action and global search.
 
+### Session-stop dispatch
+
+A task may opt into an additional event trigger for one explicitly selected
+user conversation in reuse mode. Main observes a durably settled turn after
+releasing its queue and ownership. It does not listen to individual stream
+events or poll all sessions. Pending background work, another queued or live
+turn, a replaced Host, shutdown and automation-owned turns suppress dispatch.
+Scheduled claims are checked before release to prevent a task triggering itself.
+Host lists eligible task IDs and revalidates each exact target at admission.
+This trigger never falls back to another chat, advances a clock or catches up
+after downtime. It uses the ordinary trusted prompt, turn and run ledger.
+
 ### Calendar provenance
 
 The optional `calendarConfigured` key records explicit Daily or Weekly intent

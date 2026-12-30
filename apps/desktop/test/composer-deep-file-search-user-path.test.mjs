@@ -187,6 +187,16 @@ window.deepFileSearchProbe = async () => {
   check(searches.length === 5, "a complete index must not search: " + searches.map(search => search.query).join(", "));
   check(!noteShown(), "a complete index has no truncation note");
 
+  await type("");
+  useAppStore.setState({ workspace: { path: "/cold", name: "cold" } });
+  await type("@src/deep/");
+  await until(() => searches.at(-1)?.query === "src/deep/", "direct path did not start a scoped search");
+  const direct = "src/deep/child.ts";
+  searches.at(-1).resolve({ entries: [{ path: direct, kind: "file" }], truncated: false });
+  await until(() => rows()[0] === direct, "direct path search required a previous shallow index");
+  editor().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  await until(() => draft.fileReferencesRef.current.some((reference) => reference.path === direct), "direct file not attached");
+
   flushSync(() => rootNode.unmount());
   return { passed: true, queries: searches.map((search) => search.query) };
 };
@@ -259,7 +269,7 @@ app.whenReady().then(async () => {
     assert.ok(line, output.slice(-6000));
     const result = JSON.parse(line.slice("DEEP_FILE_SEARCH_PROBE ".length));
     assert.equal(result.passed, true);
-    assert.deepEqual(result.queries, ["FeatureController", "Feat", "Save", "Missing", "Broken"]);
+    assert.deepEqual(result.queries, ["FeatureController", "Feat", "Save", "Missing", "Broken", "src/deep/"]);
   } finally {
     await rm(temp, { recursive: true, force: true });
   }

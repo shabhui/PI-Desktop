@@ -56,12 +56,28 @@ describe("compactionSummaryLimits (#3099)", () => {
 });
 
 describe("summary request output ceiling", () => {
-  it("never asks for more than low reasoning", () => {
+  it("keeps automatic summaries at or below low reasoning", () => {
     expect(summaryThinkingLevel({ reasoning: true }, "xhigh")).toBe("low");
     expect(summaryThinkingLevel({ reasoning: true }, "high")).toBe("low");
     expect(summaryThinkingLevel({ reasoning: true }, "minimal")).toBe("minimal");
     expect(summaryThinkingLevel({ reasoning: true }, "off")).toBeUndefined();
     expect(summaryThinkingLevel({ reasoning: false }, "high")).toBeUndefined();
+  });
+
+  it("applies independent summary effort, stepping down when the answer would not fit", () => {
+    const model = { api: "openai-completions", reasoning: true } as const;
+    expect(summaryThinkingLevel(model, "off", "high")).toBe("high");
+    expect(summaryThinkingLevel(model, "max", "auto")).toBe("low");
+    expect(summaryThinkingLevel(model, "high", "off")).toBeUndefined();
+    expect(summaryThinkingLevel({ reasoning: false }, "high", "high")).toBeUndefined();
+    for (const level of ["medium", "high", "xhigh", "max"] as const) {
+      const plan = summaryRequestPlan(model, level, 7_168, 53_000);
+      expect(plan.thinking).toBe(level);
+      expect(plan.maxTokens).toBeLessThanOrEqual(53_000);
+      expect(plan.maxTokens).toBeGreaterThan(plan.bodyCap);
+      expect(summaryRequestPlan(model, level, 7_168, 8_192).thinking).toBe("low");
+    }
+    expect(summaryRequestPlan(model, "high", 7_168, 8_192, ["high", "off"]).thinking).toBeUndefined();
   });
 
   it("reserves reasoning on top of the body only where reasoning shares the ceiling", () => {

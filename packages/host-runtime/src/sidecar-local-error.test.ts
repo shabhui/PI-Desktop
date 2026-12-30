@@ -44,3 +44,23 @@ it.each(["context-validation", "context-estimation", "request-preparation"])(
     expect(await sidecar.call("ping", {})).toEqual({ ok: true });
   },
 );
+
+it("passes session identity to model authorization and adds only session-bound vendor auth", async () => {
+  const sidecar = new AgentSidecar({ launch: { command: process.execPath, args: ["-e", ""] }, onStderr: () => {} });
+  sidecars.push(sidecar);
+  let authorization: unknown;
+  sidecar.setSubagentModelResolver(async (key, sessionId) => {
+    authorization = { key, sessionId };
+    return { id: "authorized-account", modelId: "child" };
+  });
+  const receiver = sidecar as unknown as {
+    resolveSubagentModel: (params: Record<string, unknown>) => Promise<unknown>;
+    resolveVendorAuth: (params: Record<string, unknown>) => Promise<unknown>;
+  };
+  expect(await receiver.resolveSubagentModel({ key: "vendor/child", sessionId: "parent-session" })).toEqual({ id: "authorized-account", modelId: "child" });
+  expect(authorization).toEqual({ key: "vendor/child", sessionId: "parent-session" });
+  sidecar.setVendorAuthResolver(async () => ({ apiKey: "synthetic-short-lived" }));
+  sidecar.addVendorAuthBinding("parent-session", "authorized-account");
+  expect(await receiver.resolveVendorAuth({ sessionId: "parent-session", providerId: "authorized-account" })).toEqual({ apiKey: "synthetic-short-lived" });
+  await expect(receiver.resolveVendorAuth({ sessionId: "other-session", providerId: "authorized-account" })).rejects.toThrow();
+});

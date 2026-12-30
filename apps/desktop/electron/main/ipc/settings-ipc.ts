@@ -1,6 +1,8 @@
 import {
   IPC,
   isSubagentStyle,
+  normalizeSubagentConcurrencyLimit,
+  normalizeModelRequestSettings,
   type UpdateChannel,
   type UpdatePreference,
 } from "@pi-desktop/shared";
@@ -150,9 +152,12 @@ export function registerSettingsIpc({
           dataDir,
           networkProxy: currentNetworkProxy(),
           systemProxyRelayUrl: currentSystemProxyRelayUrl(),
+          maxSubagentConcurrency: normalizeSubagentConcurrencyLimit(prospectiveSettings.maxSubagentConcurrency),
+          ...normalizeModelRequestSettings(prospectiveSettings),
         });
       } catch {
-        // Sidecar will pick up PI_DESKTOP_PROXY_JSON on the next spawn.
+        // Proxy defaults return on respawn; session launch also forwards the saved limit.
+        console.warn("[settings] Runtime configuration update failed; saved settings will apply on the next session launch.");
       }
     }
     applyApplicationMenuSettings(

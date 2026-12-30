@@ -91,6 +91,8 @@ export type PendingPlanRefreshResult = "pending" | "terminal" | "unavailable";
 
 export type SessionHistoryWindow = {
   messageStart: number;
+  /** Exclusive physical end from host; independent of renderer message deduplication. */
+  messageEnd?: number;
   hasMoreBefore: boolean;
   /** A display-capped tail is not canonical action input, even in a short chat. */
   contentLimited?: boolean;
@@ -294,7 +296,7 @@ export type AppState = {
   sendFirstQueuedNow: (sessionId: string) => Promise<void>;
   refreshQueuedPrompts: (sessionId: string) => Promise<void>;
   applyQueueChanged: (event: AgentQueueChangedEvent) => void;
-  compactContext: () => Promise<void>;
+  compactContext: () => Promise<boolean>;
   retryAssistantMessage: (messageId: string) => Promise<void>;
   /** Read canonical text before opening a user-message editor. */
   prepareUserMessageEdit: (messageId: string, signal?: AbortSignal) => Promise<UiMessage | null>;
@@ -407,6 +409,8 @@ export type AppState = {
   restorePendingInteractive: (sessionId: string) => Promise<void>;
   refreshPlanCheckpoints: () => Promise<void>;
   handleAgentEvent: (envelope: AgentEventEnvelope) => void;
+  /** Reconcile session busy indicators with live runtime status after recovery. */
+  reconcileAgentRuntime: () => Promise<void>;
   handlePlansChanged: (event: PlanningStateEvent) => void;
   setPage: (page: AppState["page"], opts?: { record?: boolean }) => void;
   /** Show a sidebar plugin view as the center page, recorded in history. */

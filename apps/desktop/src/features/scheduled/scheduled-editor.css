@@ -5,6 +5,14 @@
   gap: 16px 24px;
 }
 .scheduled-fields > * { min-width: 0; max-width: 100%; }
+.scheduled-target { align-items: flex-end; }
+.scheduled-target .settings-menu-select-anchor { max-width: 100%; }
+.scheduled-stop-trigger {
+  display: flex;
+  align-items: center;
+  min-height: var(--ds-field-height);
+  gap: 4px;
+}
 .scheduled-fields .settings-menu-select-trigger {
   /* The editor is a form: its dropdowns are fields, so they take the shared
      field metric rather than the compact Settings-row pill size. */

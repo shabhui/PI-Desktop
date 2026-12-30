@@ -632,6 +632,27 @@
   width: min(100%, 420px);
 }
 
+.context-focus-action {
+  margin-top: 8px;
+  align-self: flex-start;
+}
+
+.compaction-focus-dialog {
+  width: min(100%, 500px);
+  max-height: 86vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.compaction-focus-dialog .field-textarea {
+  width: 100%;
+  resize: vertical;
+}
+
+.compaction-focus-dialog [role="alert"] {
+  color: var(--ds-error);
+}
+
 .session-rename-dialog-head {
   display: flex;
   align-items: flex-start;

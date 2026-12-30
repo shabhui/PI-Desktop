@@ -39,6 +39,8 @@ export type CloseBehavior = "ask" | "tray" | "quit";
 
 export type TranscriptDisplayMode = "command-first" | "fully-folded";
 
+export type CompactionThinkingLevel = "auto" | ThinkingLevel;
+
 /**
  * How subagents are presented in the transcript (issue #2549).
  *
@@ -103,6 +105,9 @@ export type AppSettings = {
    * Absent and false use the bounded ten-retry policy.
    */
   infiniteProviderRetry?: boolean;
+  streamIdleTimeoutSeconds?: number;
+  /** Per-parent running delegate limit, 1–64; absent means 10. Lowering never stops running work. */
+  maxSubagentConcurrency?: number;
   /** Opt-in local background result delivery; absent means disabled. */
   backgroundJobContinuationEnabled?: boolean;
   /** Allow Agent mode to call TypeSafe Jev for explicit structured classifications. */
@@ -246,6 +251,7 @@ export type AppSettings = {
    */
   contextCompaction?: ContextCompactionSettings;
   contextStrategy?: string;
+  compactionThinkingLevel?: CompactionThinkingLevel;
   /** User overrides for the shared application shortcut map. */
   keybindings?: KeybindingOverrides;
   /** Unlocks the devtools console (settings button, F12, macOS View menu). */

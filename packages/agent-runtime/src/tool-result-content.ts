@@ -9,6 +9,42 @@
 
 import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import { isRecord } from "./agent-messages.js";
+import { isReadVideoMimeType, mediaBytes } from "./media-content.js";
+import { toolResultForEvent, toolTextWithoutMedia } from "./tool-media-projection.js";
+export { toolEventForEmission, toolResultForEvent } from "./tool-media-projection.js";
+
+type ReadVideoResult = {
+  content: ToolResultMessage["content"];
+  details: { path?: string; fileBytes?: number };
+  isError: false;
+};
+
+/** Call only on successful local builtin Read results. The Host owns path
+ * permission and container validation. Never copy arbitrary Host text or
+ * details: older versions could mirror binary bytes in either field. */
+export function readVideoToolResult(raw: unknown): ReadVideoResult | undefined {
+  if (!isRecord(raw) || !("videos" in raw)) return undefined;
+  const { path, root, fileBytes, videos } = raw;
+  const local = typeof path === "string" && path.length <= 4096 && !/[\r\n\0]/.test(path) &&
+    !/^(?:[a-z][a-z0-9+.-]+:|[\\/]{2})/i.test(path) && !/(?:^|[\\/])\.\.[\\/]/.test(path) &&
+    /\.(?:mp4|webm)$/i.test(path);
+  const video: unknown = Array.isArray(videos) && videos.length === 1 ? videos[0] : undefined;
+  if (!local || (root !== undefined && root !== "workspace" && root !== "scratch") ||
+      !isRecord(video) || !isReadVideoMimeType(video.mimeType) || !path.toLowerCase().endsWith(`.${video.mimeType.slice(6)}`) ||
+      typeof video.data !== "string" || typeof fileBytes !== "number" || fileBytes <= 0 || mediaBytes(video.data) !== fileBytes) {
+    return {
+      content: [{ type: "text", text: `[Video omitted${local ? `: ${path}` : ""}.]` }],
+      details: local ? { path } : {}, isError: false,
+    };
+  }
+  return {
+    content: [
+      { type: "text", text: `Video file ${path} (${fileBytes} bytes, ${video.mimeType}).` },
+      { type: "image", mimeType: video.mimeType, data: video.data },
+    ],
+    details: { path, fileBytes }, isError: false,
+  };
+}
 
 /**
  * Model-visible text for one host tool content block. Besides plain `text`
@@ -53,7 +89,7 @@ function appendContentBlocks(
     if (!isRecord(block)) continue;
     const blockText = hostContentBlockText(block);
     if (blockText !== undefined) {
-      blocks.push({ type: "text", text: blockText });
+      blocks.push({ type: "text", text: toolTextWithoutMedia(blockText) });
     } else if (
       block.type === "image" &&
       typeof block.data === "string" &&
@@ -84,19 +120,22 @@ export function restoredToolResultContent(
   } else if (Array.isArray(raw)) {
     appendContentBlocks(blocks, raw);
   } else if (typeof raw === "string" && raw.trim()) {
-    blocks.push({ type: "text", text: raw });
+    blocks.push({ type: "text", text: toolTextWithoutMedia(raw) });
   } else if (raw !== undefined && raw !== null) {
     const rawObject = isRecord(raw) ? raw : undefined;
+    const video = rawObject?.path && rawObject.fileBytes !== undefined ? readVideoToolResult(rawObject) : undefined;
+    if (video) return video.content;
     const images = rawObject?.images;
     if (rawObject && Array.isArray(images)) {
       const rest = { ...rawObject };
       delete rest.images;
-      blocks.push({ type: "text", text: safeJson(rest) });
+      blocks.push({ type: "text", text: safeJson(toolResultForEvent(rest)) });
       for (const image of images) {
         if (
           isRecord(image) &&
           typeof image.data === "string" &&
-          typeof image.mimeType === "string"
+          typeof image.mimeType === "string" &&
+          /^image\//i.test(image.mimeType)
         ) {
           blocks.push({
             type: "image",
@@ -106,7 +145,7 @@ export function restoredToolResultContent(
         }
       }
     } else {
-      blocks.push({ type: "text", text: safeJson(raw) });
+      blocks.push({ type: "text", text: safeJson(toolResultForEvent(raw)) });
     }
   }
   return blocks;

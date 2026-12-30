@@ -45,24 +45,6 @@ export function StartupRecovery({
   if (phase === "starting") return null;
   const stalled = phase === "stalled";
 
-  /**
-   * The version the main process knows. Read from main instead of the store,
-   * because the store only learns it after a successful startup — which is
-   * exactly what did not happen. Bounded, so a wedged bridge cannot hang the
-   * copy action it is meant to serve.
-   */
-  const appVersionFromMain = async (): Promise<string | null> => {
-    try {
-      const info = await Promise.race([
-        api.getVersion(),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
-      ]);
-      return info?.version ?? null;
-    } catch {
-      return null;
-    }
-  };
-
   const copyDiagnostics = async () => {
     const state = useAppStore.getState();
     const report = buildStartupDiagnostics({
@@ -70,7 +52,7 @@ export function StartupRecovery({
       elapsedMs: waitedMs(),
       platform: window.piDesktop?.platform ?? "unknown",
       locale: i18n.resolvedLanguage ?? i18n.language ?? null,
-      appVersion: state.version?.version ?? (await appVersionFromMain()),
+      appVersion: state.version?.version,
       error: state.error ?? null,
       downComponent: down?.component ?? null,
       downMessage: down?.message ?? null,

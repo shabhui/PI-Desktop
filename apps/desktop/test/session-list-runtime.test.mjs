@@ -44,6 +44,7 @@ test("session listing returns the current host-owned running IDs after its reads
     activeTurns,
     sessionCapabilityContext: async () => ({ providers: [], defaults: {} }),
     enrichSession: (session) => session,
+    enrichSessions: (sessions) => sessions,
   });
   const pending = handlers.get(IPC.invoke.sessionList)();
   activeTurns.delete("completed-during-read");

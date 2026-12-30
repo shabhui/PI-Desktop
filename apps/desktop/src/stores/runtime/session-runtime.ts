@@ -41,6 +41,7 @@ const TASK_PROOF_MAX_PER_ROW = 8 * 1024;
 const TASK_PROOF_PAGE_CHAR_BUDGET = 1024 * 1024;
 export const SESSION_TRANSCRIPT_PAGE_SIZE = 100;
 export const SESSION_TRANSCRIPT_CONTENT_LIMIT = 64 * 1024;
+const MAX_COLD_TRANSCRIPT_ROWS = 1000;
 
 function localHistory(session: SessionSummary) {
   return session.createdAt && !session.remoteWorkspace && !isRemoteSession(session) &&
@@ -192,6 +193,10 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
     let bytes = 0;
     for (const [id, rows] of sessionTranscriptCache) {
       if (owned(id, state)) continue;
+      if (rows.length > MAX_COLD_TRANSCRIPT_ROWS && !liveSessionTranscripts.has(id)) {
+        evict(id);
+        continue;
+      }
       const size = estimateTranscriptBytes(rows);
       if (!liveSessionTranscripts.has(id)) {
         if (size > IDLE_TRANSCRIPT_BYTES) {
@@ -266,8 +271,9 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
     const replacing = sessionTranscriptCache.delete(id);
     sessionTranscriptCache.set(id, normalized);
     if (window) sessionHistoryCache.set(id, window);
+    const state = get();
     // A streamed replacement of an owned snapshot adds no idle cache pressure.
-    if (!replacing || !owned(id, get())) trimIdleTranscripts();
+    if (!replacing || !owned(id, state)) trimIdleTranscripts();
   }
 
   function loadSessionDetail(
@@ -297,6 +303,7 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
             !liveSessionTranscripts.has(id) && !state.runningSessions[id]) return detail;
           cacheSessionTranscript(id, messages, {
             messageStart: detail.session.messageStart ?? 0,
+            ...(detail.session.messageEnd === undefined ? {} : { messageEnd: detail.session.messageEnd }),
             hasMoreBefore: detail.session.hasMoreBefore === true,
             contentLimited: options?.contentLimit !== undefined,
           });
@@ -460,7 +467,7 @@ export function createSessionRuntime({ get, set }: StoreAccess): SessionRuntime 
           content:
             typeof event.result === "string"
               ? event.result
-              : JSON.stringify(event.result, null, 2),
+              : formatToolValue(event.result),
           createdAt: toolStart?.createdAt ?? completedAt,
           toolCallId: event.toolCallId,
           ...(toolStart?.toolName ? { toolName: toolStart.toolName } : {}),

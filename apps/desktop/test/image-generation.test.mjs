@@ -36,7 +36,7 @@ test("configure, batch generate, edit a result, replace binding, clear; files su
   const sessionReads = [];
   const host = {
     call: async (method, params) => {
-      if (method === "session.get") sessionReads.push(params);
+      if (method === "session.getMetadata") sessionReads.push(params);
       if (method === "settings.get") return structuredClone(settings);
       if (method === "providers.get")
         return {
@@ -50,7 +50,7 @@ test("configure, batch generate, edit a result, replace binding, clear; files su
         };
       if (method === "providers.getSecret") return { value: "fixture-key" };
       if (method === "session.getScratchPath") return { path: join(dataDir, "scratch", "session") };
-      if (method === "session.get") return { session: {} };
+      if (method === "session.getMetadata") return { session: {} };
       throw new Error(method);
     },
   };
@@ -67,7 +67,7 @@ test("configure, batch generate, edit a result, replace binding, clear; files su
   assert.equal(batch.content.results.length, 3);
   // Only session metadata is needed; never pull the whole transcript.
   assert.ok(sessionReads.length > 0);
-  for (const params of sessionReads) assert.deepEqual(params, { id: "session", messageLimit: 1 });
+  for (const params of sessionReads) assert.deepEqual(params, { id: "session" });
   for (const image of batch.content.results) assert.deepEqual(await readFile(image.path), png);
   assert.ok(
     requests.every(
@@ -190,7 +190,7 @@ test("a signed-in Codex account generates and edits through its own image routes
           },
         };
       if (method === "session.getScratchPath") return { path: join(dataDir, "scratch", "session") };
-      if (method === "session.get") return { session: {} };
+      if (method === "session.getMetadata") return { session: {} };
       throw new Error(method);
     },
   };

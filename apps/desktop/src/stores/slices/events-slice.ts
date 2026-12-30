@@ -1,4 +1,5 @@
 import { mergeModelSwitchStatus } from "../../lib/model-switch-status";
+import { resolvedWindowPatch } from "../runtime/magpie-window";
 import { projectPlanHistory } from "../../lib/plan-history";
 import i18n from "i18next";
 import {
@@ -15,6 +16,7 @@ import {
 } from "../../lib/session-transcript-updates";
 import type {
   AgentEventEnvelope,
+  AgentStatus,
   PlanningStateEvent,
   PlanProposal,
   SessionTodoSnapshot,
@@ -52,6 +54,7 @@ import { useExpertsStore } from "../../features/experts/experts-store";
 
 export type EventsSliceDependencies = StoreAccess & {
   runtime: SessionRuntime;
+  getAgentStatus?: (sessionId: string) => Promise<{ status: AgentStatus }>;
   withoutRecordKey: <T>(record: Record<string, T>, key: string) => Record<string, T>;
   sessionModeForPlanningState: (
     state: AppState["planningStates"][string],
@@ -106,6 +109,7 @@ export function createEventsSlice({
   get,
   set,
   runtime,
+  getAgentStatus,
   withoutRecordKey,
   sessionModeForPlanningState,
   openPlanArtifact,
@@ -115,9 +119,11 @@ export function createEventsSlice({
   withCompactionMark,
 }: EventsSliceDependencies): Pick<
   AppState,
-  "handlePlansChanged" | "handleAgentEvent" | "applyTodosChanged"
+  "handlePlansChanged" | "handleAgentEvent" | "applyTodosChanged" | "reconcileAgentRuntime"
 > {
   let flushingStreamUpdates = false;
+  let recoveryGeneration = 0;
+  const turnEventGenerations = new Map<string, number>();
   const streamUpdates = createFrameBatcher<AgentEventEnvelope>((envelopes) => {
     flushingStreamUpdates = true;
     try {
@@ -128,6 +134,60 @@ export function createEventsSlice({
       flushingStreamUpdates = false;
     }
   });
+
+  const reconcileAgentRuntime = async (): Promise<void> => {
+    if (!getAgentStatus) return;
+    const requestGeneration = ++recoveryGeneration;
+    const snapshot = get();
+    const sessionIds = new Set(
+      Object.entries(snapshot.runningSessions)
+        .filter(([, running]) => running)
+        .map(([sessionId]) => sessionId),
+    );
+    if (snapshot.activeSessionId && snapshot.isRunning) sessionIds.add(snapshot.activeSessionId);
+    const candidates = [...sessionIds].map((sessionId) => ({
+      sessionId,
+      eventGeneration: turnEventGenerations.get(sessionId) ?? 0,
+    }));
+    const results = await Promise.all(candidates.map(async (candidate) => {
+      try {
+        const { status } = await getAgentStatus(candidate.sessionId);
+        return status.sessionId === candidate.sessionId && typeof status.isRunning === "boolean"
+          ? { candidate, status }
+          : { candidate };
+      } catch {
+        return { candidate };
+      }
+    }));
+    if (requestGeneration !== recoveryGeneration) return;
+
+    const settledSessions: string[] = [];
+    set((state) => {
+      let runningSessions = state.runningSessions;
+      let agentStatuses = state.agentStatuses;
+      let isRunning = state.isRunning;
+      let changed = false;
+      for (const { candidate, status } of results) {
+        if (!status || (turnEventGenerations.get(candidate.sessionId) ?? 0) !== candidate.eventGeneration) continue;
+        const wasRunning = state.runningSessions[candidate.sessionId] === true ||
+          (state.activeSessionId === candidate.sessionId && state.isRunning);
+        if (!wasRunning) continue;
+        if (runningSessions === state.runningSessions) runningSessions = { ...runningSessions };
+        runningSessions[candidate.sessionId] = status.isRunning;
+        changed = true;
+        if (status.isRunning) {
+          if (agentStatuses === state.agentStatuses) agentStatuses = { ...agentStatuses };
+          agentStatuses[candidate.sessionId] = status;
+        } else {
+          agentStatuses = withoutRecordKey(agentStatuses, candidate.sessionId);
+          settledSessions.push(candidate.sessionId);
+        }
+        if (state.activeSessionId === candidate.sessionId) isRunning = status.isRunning;
+      }
+      return changed ? { runningSessions, agentStatuses, isRunning } : state;
+    });
+    for (const sessionId of settledSessions) void flushPendingSessionConfiguration(sessionId);
+  };
 
   // Only full host proposals certify approval. The live approval bar's
   // legacy state-only fallbacks must not become authoritative history.
@@ -191,6 +251,7 @@ export function createEventsSlice({
   };
 
   return {
+    reconcileAgentRuntime,
     applyTodosChanged: (snapshot: SessionTodoSnapshot) => {
       if (!isSessionTodoSnapshot(snapshot)) return;
       set((state) => {
@@ -299,6 +360,14 @@ export function createEventsSlice({
       }
       if ((event.type === "agent_end" || event.type === "error") &&
           currentTurnId && envelope.turnId && envelope.turnId !== currentTurnId) return;
+      if (
+        event.type === "agent_start" || event.type === "turn_start" ||
+        event.type === "compaction_start" || event.type === "agent_end" ||
+        event.type === "error" || event.type === "status"
+      ) {
+        const previousGeneration = turnEventGenerations.get(envelope.sessionId) ?? 0;
+        turnEventGenerations.set(envelope.sessionId, previousGeneration + 1);
+      }
       if (event.type === "agent_end" || event.type === "error") {
         runtime.submittedComposerDrafts.delete(envelope.sessionId);
       }
@@ -384,7 +453,8 @@ export function createEventsSlice({
           const settled = !!turnId && state.latestTurnResults[envelope.sessionId]?.turnId === turnId;
           const modelSwitch = settled ? undefined : incoming && incoming.turnId === turnId && status.isRunning
             ? mergeModelSwitchStatus(current, incoming) : current;
-          return { agentStatuses: { ...state.agentStatuses,
+          return { ...(!settled && status.magpieWindow?.modelId === status.modelId
+            ? resolvedWindowPatch(state, status.magpieWindow) : {}), agentStatuses: { ...state.agentStatuses,
             [envelope.sessionId]: { ...status, ...(turnId ? { currentTurnId: turnId } : {}),
               ...(modelSwitch ? { modelSwitch } : {}) },
           } };
@@ -714,7 +784,7 @@ export function createEventsSlice({
               content:
                 typeof event.result === "string"
                   ? event.result
-                  : JSON.stringify(event.result, null, 2),
+                  : formatToolValue(event.result),
               createdAt: toolStart?.createdAt ?? completedAt,
               toolCallId: event.toolCallId,
               ...(toolStart?.toolName ? { toolName: toolStart.toolName } : {}),

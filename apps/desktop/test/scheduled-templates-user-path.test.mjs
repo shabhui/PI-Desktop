@@ -32,6 +32,11 @@ api.listScheduled = () => new Promise((resolve, reject) => {
   pendingList = { resolve, reject };
 });
 api.listScheduledRuns = async () => ({ runs: [] });
+api.listSessions = async () => ({ sessions: [
+  { id: "chat-1", projectPath: "/workspace/demo", mode: "agent", title: "Working chat", updatedAt: "2026-01-01" },
+  { id: "other", projectPath: "/workspace/other", mode: "agent", title: "Other project" },
+  { id: "run", projectPath: "/workspace/demo", mode: "agent", title: "Task run", scheduledRun: true },
+] });
 api.listProjects = async () => ({ projects: [] });
 api.createScheduled = async (draft) => {
   calls.create.push(draft);
@@ -73,6 +78,20 @@ const cards = () => [...document.querySelectorAll(".scheduled-template-card")];
 const form = () => document.querySelector("form.dest-create");
 const buttonByText = (text) => [...document.querySelectorAll("button")]
   .find((button) => button.textContent.trim() === text);
+const stopTrigger = () => form()?.querySelector('input[type="checkbox"][aria-label="Run when this conversation stops"]');
+async function selectOption(label, value) {
+  const trigger = form().querySelector('button[aria-label="' + label + '"]');
+  check(trigger, "missing menu: " + label);
+  trigger.scrollIntoView({ block: "center" });
+  flushSync(() => trigger.click());
+  const options = Array.from(document.querySelectorAll('[role="option"]'));
+  const option = options.find(candidate => candidate.textContent.trim() === value);
+  check(option, "missing choice " + value);
+  if (label === "Target session") {
+    check(options.every(candidate => !/Other project|Task run/.test(candidate.textContent)), "ineligible session offered");
+  }
+  flushSync(() => option.click());
+}
 
 window.scheduledTemplatesProbe = async () => {
   flushSync(() => rootNode.render(<ScheduledPage />));
@@ -153,10 +172,38 @@ window.scheduledTemplatesProbe = async () => {
   await until(() => pendingList !== null && pendingList !== listBeforeSave,
     "saving did not refresh the task list");
   pendingList.resolve({ tasks: [saved] });
-  await until(() => cards().length === 0 && document.querySelector(".scheduled-task") !== null,
+  await until(() => cards().length === 0 && document.querySelector(".scheduled-task") !== null && buttonByText("Edit task"),
     "the created task did not replace the template cards");
   check(!document.querySelector("form.dest-create"), "the editor stayed open after a successful save");
 
+  flushSync(() => buttonByText("Edit task").click());
+  await until(() => form() !== null, "the edit form did not open");
+  check(!stopTrigger(), "per-run tasks offered a stop trigger");
+  await selectOption("Conversation", "Reuse one conversation");
+  check(stopTrigger()?.disabled, "Auto must not trigger on an arbitrary conversation");
+  await selectOption("Target session", "Working chat");
+  check(!stopTrigger().disabled && !stopTrigger().checked, "explicit target should unlock an opt-in trigger");
+  flushSync(() => stopTrigger().click());
+  const beforeUpdate = pendingList;
+  flushSync(() => form().querySelector('button[type=submit]').click());
+  await until(() => calls.update.length === 1 && pendingList !== beforeUpdate, "trigger was not persisted");
+  const armed = calls.update[0];
+  check(armed.sessionMode === "reuse" && armed.targetSessionId === "chat-1" && armed.runOnSessionStop === true,
+    "stop trigger target missing");
+  check(armed.cadence === "weekly" && armed.schedule.hour === 19, "arming changed the scheduled time");
+  pendingList.resolve({ tasks: [{ ...saved, ...armed }] });
+  await until(() => !form() && buttonByText("Edit task"), "edit did not settle");
+  flushSync(() => buttonByText("Edit task").click());
+  await until(() => stopTrigger()?.checked, "stop trigger did not survive reopen");
+  await selectOption("Target session", "Auto (host default)");
+  check(!stopTrigger().checked && stopTrigger().disabled, "clearing a target must disarm the trigger");
+  const beforeClear = pendingList;
+  flushSync(() => form().querySelector('button[type=submit]').click());
+  await until(() => calls.update.length === 2 && pendingList !== beforeClear, "disarming was not saved");
+  check(calls.update[1].runOnSessionStop === false && calls.update[1].targetSessionId === null,
+    "stale stop trigger was left armed");
+  pendingList.resolve({ tasks: [saved] });
+  await until(() => !form(), "clear did not settle");
   flushSync(() => rootNode.unmount());
   return { passed: true };
 };

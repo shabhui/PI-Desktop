@@ -839,6 +839,32 @@ globalThis.composerPasteProbe = async (screenshotOnly = false, fileReferencesOnl
     const wide = createFileReference(imageReference.path.replace(/[^/\\]+$/, "wide-fixture.png"), "wide.png", "paste-a", {
       kind: "image", mimeType: "image/png", token: "\ueffe",
     });
+    const readPreview = api.fsReadImageDataUrl;
+    const previewReads: string[] = [];
+    const galleryFiles = Array.from({ length: 20 }, (_, index) => new File(
+      [image], `gallery-${index}.png`, { type: "image/png" },
+    ));
+    api.fsReadImageDataUrl = (...args) => {
+      previewReads.push(args[0]);
+      return readPreview(...args);
+    };
+    try {
+      flushSync(() => controller.applyEditorDraft("", [], 0));
+      await dispatchPaste(editor, "", galleryFiles);
+      await new Promise(requestAnimationFrame);
+      const gallery = controller.fileReferences;
+      assert(gallery.length === galleryFiles.length && gallery.every((reference, index) =>
+        reference.kind === "image" && reference.name === galleryFiles[index].name && reference.token),
+      "multi-image paste lost or reordered attachments");
+      assert(previewReads.length === 0, `inserting 20 chips started ${previewReads.length} unrequested image reads`);
+      flushSync(() => imageChipByToken(gallery[9].token!)!.click());
+      await previewReady();
+      assert(previewReads.length === 1 && previewReads[0] === gallery[9].path, "opening a chip read unrelated images");
+      flushSync(() => button(i18n.t("chat.imagePreview.next")).click());
+      await previewReady();
+      assert(previewReads.length === 2 && previewReads[1] === gallery[10].path, "navigation must read only the selected image");
+      close();
+    } finally { api.fsReadImageDataUrl = readPreview; }
     flushSync(() => controller.applyEditorDraft(`${beforePreview}${wide.token}`, [imageReference, wide], 7));
     flushSync(() => imageChipByToken(imageReference.token!)!.click());
     await previewReady();
@@ -1175,6 +1201,7 @@ globalThis.composerPasteProbe = async (screenshotOnly = false, fileReferencesOnl
       imageOnly: true,
       nativeImageFile: true,
       imagePreviewAndKeyboard: true,
+      boundedImagePasteAndLazyPreview: true,
       centeredImageGallery: true,
       imageDragAndReset: true,
       inlineImageChips: true,

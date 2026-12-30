@@ -1,4 +1,4 @@
-import { useCallback, useRef, type RefObject } from "react";
+import { useCallback, useEffect, useRef, type RefObject } from "react";
 import { ImageHoverCard } from "../../../components/ImageHoverCard";
 import type { ComposerImagePreviewController } from "./hooks/useComposerImagePreview";
 import { useComposerImageHover } from "./hooks/useComposerImageHover";
@@ -12,9 +12,6 @@ export function ComposerImageHover({ controller, editorRef }: {
   editorRef: RefObject<HTMLDivElement | null>;
 }) {
   const images = controller.images;
-  // The controller hands back a fresh `images` array on every render, so keep
-  // the lookup stable: the hover listeners must not detach while the pointer
-  // still rests on a chip.
   const imagesRef = useRef(images);
   imagesRef.current = images;
   const idForToken = useCallback(
@@ -24,10 +21,15 @@ export function ComposerImageHover({ controller, editorRef }: {
   const hover = useComposerImageHover(editorRef, idForToken);
   // The modal already shows the image; a card behind it would be noise.
   const target = controller.preview ? null : hover;
-  const source = target ? controller.sources?.get(target.id) : undefined;
+  const { setHoveredId } = controller;
+  useEffect(() => {
+    if (!target) return;
+    setHoveredId(target.id);
+    return () => setHoveredId(null);
+  }, [target, setHoveredId]);
   return (
     <ImageHoverCard
-      src={source?.status === "ready" ? source.src : null}
+      src={target && controller.hover?.id === target.id ? controller.hover.src : null}
       anchor={target?.anchor ?? null}
     />
   );

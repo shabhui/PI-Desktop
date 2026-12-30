@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
-import { readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { opendir, realpath } from "node:fs/promises";
+import { isAbsolute, join, relative, sep } from "node:path";
 import {
   fuzzyMatchPath,
   selectBestMatches,
@@ -114,13 +114,17 @@ async function walkFiles(
       break;
     }
     const rel = queue[next]!;
-    let dirents;
+    let directory;
     try {
-      dirents = await readdir(join(root, rel), { withFileTypes: true });
+      directory = await opendir(join(root, rel), { bufferSize: 128 });
     } catch {
       continue;
     }
-    for (const dirent of dirents) {
+    for await (const dirent of directory) {
+      if (Date.now() > deadline || files.length + dirs.length >= budget) {
+        exhausted = true;
+        return { files, dirs, exhausted };
+      }
       if (isIgnoredName(dirent.name)) continue;
       const childRel = rel ? `${rel}/${dirent.name}` : dirent.name;
       // Symlinks are skipped: the snapshot must never cycle or leave root.
@@ -129,11 +133,6 @@ async function walkFiles(
         queue.push(childRel);
       } else if (dirent.isFile()) {
         files.push(childRel);
-      }
-      if (files.length + dirs.length >= budget) {
-        exhausted = true;
-        queue.length = 0;
-        break;
       }
     }
   }
@@ -190,7 +189,7 @@ async function buildSlot(root: string): Promise<CacheSlot> {
     const files = viaGit.filter((p) => !hasIgnoredSegment(p));
     listing = toListing(files, dirsFromFilePaths(files), true);
   } else {
-    listing = await walkListing(root, FS_INDEX_MAX_ENTRIES + 1);
+    listing = await walkListing(root, FS_INDEX_MAX_ENTRIES + 1, Date.now() + SEARCH_WALK_TIMEOUT_MS);
   }
   const { entries, complete } = listing;
   const index =
@@ -251,14 +250,48 @@ export async function searchWorkspaceFiles(
   query: string,
   limit = FS_SEARCH_MAX_RESULTS,
 ): Promise<FsIndexResult> {
-  const needle = query.trim().slice(0, FS_SEARCH_MAX_QUERY);
+  const raw = query.trim().slice(0, FS_SEARCH_MAX_QUERY);
+  const needle = sep === "\\" ? raw.replaceAll("\\", "/") : raw;
   if (!needle) return { entries: [], truncated: false };
-  const listing = await getWorkspaceFileListing(root);
-  const best = selectBestMatches(matchEntries(listing.entries, needle), limit, (hit) => ({
-    score: hit.score,
-    text: hit.entry.path,
-  }));
-  return { entries: best.map((hit) => hit.entry), truncated: !listing.complete };
+  const prefixEnd = needle.lastIndexOf("/");
+  if (prefixEnd > 0 && !isAbsolute(raw)) {
+    const prefix = needle.slice(0, prefixEnd);
+    const segments = prefix.split("/");
+    if (segments.every((part) => part !== "" && part !== "." && part !== ".." && !isIgnoredName(part))) {
+      const canonicalRoot = await realpath(root).catch(() => undefined);
+      if (canonicalRoot) {
+        const directory = join(canonicalRoot, prefix);
+        const canonicalDirectory = await realpath(directory).catch(() => undefined);
+        const actualPrefix = canonicalDirectory && relative(canonicalRoot, canonicalDirectory).split(sep).join("/");
+        if (canonicalDirectory && actualPrefix && (sep === "\\"
+          ? actualPrefix.toLowerCase() === prefix.toLowerCase()
+          : actualPrefix === prefix)) {
+          return rankListing(await getWorkspaceFileListing(canonicalDirectory), needle.slice(prefixEnd + 1), prefix, limit);
+        }
+      }
+    }
+  }
+  return rankListing(await getWorkspaceFileListing(root), needle, "", limit);
+}
+
+async function rankListing(listing: Listing, needle: string, prefix: string, limit: number): Promise<FsIndexResult> {
+  const best = needle ? await rankMatches(listing.entries, needle, limit) : listing.entries.slice(0, limit);
+  return {
+    entries: prefix ? best.map((entry) => ({ ...entry, path: `${prefix}/${entry.path}` })) : best,
+    truncated: !listing.complete,
+  };
+}
+
+async function rankMatches(entries: FsIndexEntry[], query: string, limit: number): Promise<FsIndexEntry[]> {
+  const score = (hit: { entry: FsIndexEntry; score: number }) => ({ score: hit.score, text: hit.entry.path });
+  const batchSize = 4096;
+  let best: Array<{ entry: FsIndexEntry; score: number }> = [];
+  for (let offset = 0; offset < entries.length; offset += batchSize) {
+    if (offset > 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    const batch = selectBestMatches(matchEntries(entries.slice(offset, offset + batchSize), query), limit, score);
+    best = selectBestMatches([...best, ...batch], limit, score);
+  }
+  return best.map(({ entry }) => entry);
 }
 
 function* matchEntries(

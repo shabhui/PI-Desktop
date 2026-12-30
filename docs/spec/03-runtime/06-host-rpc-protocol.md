@@ -55,6 +55,11 @@ ID mutations use the same session operation lock, rewrite fence and runtime
 disposal boundary. Their outbox drain must confirm all target-session entries
 were written; failure preserves the queue and rejects the mutation. Smart-stop
 restores a draft only after Host confirmation, and exposes failures.
+For a verifiable pending suffix the Host inspects at most 16 canonical rows,
+keeps verified prefix bytes and index rows, and only deletes the suffix. It
+stages large prefix copies off the application lock and rechecks the revision,
+index, ownership and any in-flight reply before swapping. Noncanonical or
+ambiguous histories retain the full verification and rewrite fallback.
 
 
 ## 1. Goal
@@ -95,16 +100,45 @@ host and is handled by the normal Electron supervision path.
 ### 2.1 Runtime admission and backpressure
 
 Host-core does not create an unbounded task or subprocess for every request.
-The RPC dispatcher caps active requests at 32. `tools.execute` then enters a
-bounded execution budget:
+The RPC dispatcher has four independent, bounded admission lanes:
 
-- 16 total tool executions
-- 4 concurrent `Bash` processes globally, 2 per session
-- 8 read/search tools globally
-- 2 mutating tools globally, 1 per session
-- 4 plugin tools globally
-- 4 tool executions per session
-- 64 queued tool executions globally
+- 80 `tools.execute` handlers, matching 16 active + 64 queued tool capacity.
+  Permission and pre-admission waits also occupy a handler slot.
+- 32 active file-batch metadata handlers for `tools.fileBatchCapabilities`,
+  `tools.fileBatchRegister`, and `tools.fileBatchSeal`, with 64 total admitted
+  requests including waiters.
+- 8 cleanup/control handlers, exclusively for `tools.abort`,
+  `tools.fileBatchClose`, `tools.fileBatchAbandon`, and `permissions.resolve`.
+- 32 active ordinary handlers for all remaining methods, including health,
+  with 64 total admitted requests including waiters.
+
+Each lane returns RPC `HOST_OVERLOADED` when its bounded capacity is exhausted.
+Ordinary and file-batch active limits prevent one lane's waiters from occupying
+the other's handler slots. A total permit covers each admitted request through
+its handler, deadline, durable-write commit, and response emission. Tool
+saturation cannot consume cleanup/control or ordinary capacity; file-batch
+saturation cannot consume ordinary or cleanup/control capacity. The control
+reserve is an exact method allowlist, not a general bypass.
+
+Cancellation registration is owned by the execute future. Completion, timeout,
+or future drop removes that registration and its pending permission ownership;
+deferred cleanup cannot remove a newer call reusing the same ID. File-identity
+lookup waits are cancellable and separately bounded to 8 blocking workers. A
+cancelled lookup retains its lookup permit until the OS operation actually
+ends; blocking file execution similarly retains its resource lease.
+
+`tools.execute` then enters the existing bounded execution budget:
+
+ - 16 total tool executions
+ - 4 concurrent `Bash` processes globally
+ - 8 read/search tools globally
+ - 4 mutating tools globally; identified local `Write`/`Edit` calls with
+   validated batch tickets may use up to 4 mutation slots per session, while
+   conservative mutations remain limited to 1 per session
+ - 4 plugin tools globally
+ - Per session: 4 `Bash`/plugin calls combined; up to 8 `Read`/mutation calls
+   combined, subject to the global and per-class limits above
+ - 64 queued tool executions globally
 
 Permission prompts do not consume an execution slot. A full queue returns
 `HOST_OVERLOADED` with retryable semantics in the tool result instead of
@@ -118,6 +152,16 @@ Dropping a waiting admission future or letting it time out removes its queue
 entry and releases any reservation made before the caller receives its permit. The health counters report only
 fully admitted reservations, including those awaiting delivery to the caller;
 `queued` counts only requests still waiting for capacity.
+
+Before writing `tools.execute` to the local Host, `HostProcess` paces file
+calls to 16 outstanding per child, including at most four Glob/Grep calls.
+Up to 512 unsent calls or 32 MiB of serialized parameters may wait for up to
+30 seconds, bounded by an explicit shorter caller deadline. Queue overflow
+returns `HOST_OVERLOADED` and expiry returns `TOOL_TIMEOUT` before dispatch.
+Within a batch, file calls are sent in registration order except that a
+`Read` may pass earlier unsent read-only calls. Mutations retain their order.
+Aborting an unsent call removes it locally. Control RPCs and health probes
+bypass this window. Host permission and resource checks still apply on receipt.
 
 Electron's `HostProcess` treats an explicit `HOST_OVERLOADED` response as
 retryable backpressure for renderer-facing calls. It waits 50, 100, 200, and
@@ -450,13 +494,31 @@ to later refresh and inference; the vendor picker does not collect them.
   transcript, truncated inclusively at the selected message when supplied.
   The child inherits project/provider/model/mode/thinking and
   permission configuration, receives new message/tool-call ids, and starts
-  without turns, notifications, artifacts, grants, or scratch data.
+  without turns, notifications, artifacts, grants, or unrelated scratch data.
   Missing sources or anchors return `NOT_FOUND`. While a Desktop source runs,
   only a completed assistant prefix containing no indexed messages owned by a
   running turn is allowed. This check and publication share the host RPC lock.
   Whole-session, non-assistant, streaming/error, or live-turn anchors return
   `CONFLICT`, normalized by Electron to `AGENT_BUSY`. The source turn continues
-  without sharing runtime state with the child.
+  without sharing runtime state with the child. Snapshot preparation runs off
+  the application lock; the Host refuses a stale file generation with
+  `CONFLICT` instead of publishing it. Verified appends after a completed
+  anchor are allowed. Desktop, extension and remote fork callers send
+  `displayWindow: true` to receive the last 100 rows with 64 KiB display
+  limits, paging offsets and no model-only retained tails. The independent
+  child still contains the complete selected prefix. Other clients retain
+  the full response by default. Never retry this mutation to page the reply.
+- `session.getMetadata({ id })` — returns the decorated summary or null, with
+  no transcript or checkpoint read. Use it for activation, session model and
+  workspace lookups that do not consume history. This includes attachment
+  ownership, file previews, drag/drop and generated-image project roots.
+- `session.getCompactionFocus({ sessionId })` and
+  `session.setCompactionFocus({ sessionId, focus })` — return the per-session
+  `{ focus: string }` or `NOT_FOUND` for a missing session. No preference
+  means an empty string. The setter rejects invalid types, NUL and more than
+  2,000 UTF-16 units, trims the value and removes an empty value. Only the
+  getter is admitted by the sidecar proxy. No focus field is added to the
+  session list, transcript, general session reads or shared settings.
 - `session.get` — accepts an optional renderer read window:
   `messageBefore` is the exclusive zero-based end offset, `messageLimit` is
   the positive page size, and `contentLimit` is the positive character budget
@@ -473,10 +535,22 @@ to later refresh and inference; the vendor picker does not collect them.
   message retains its complete text; neighboring text and tool fields stay
   capped. Bounded reads also return exclusive physical `messageEnd` and
   `hasMoreAfter` to support contiguous forward pages (ADR session-content-search).
+  A display cap also omits checkpoint retained tails and oversized opaque
+  provider replay, bounds checkpoint summaries and attachment excerpts, and
+  keeps the hidden-system marker without oversized model-only JSON. Lossless
+  model and archive reads do not use this projection.
   When the selected message has `parentToolCallId`, optional `navigationParent`
   contains the latest matching Task tool-call projection from the same canonical
   transcript. It is capped separately and does not widen the window or alter its
   cursors. Ordinary and uncapped reads omit this navigation-only field.
+  A revision-pinned tail uses `messageRevision: null`, then the returned
+  revision and exclusive `messageBefore` on each continuation. Desktop's
+  `actionHistory: true` projection requires a revision window. It preserves
+  user and assistant text and stable IDs but bounds tool previews to 8192
+  characters and omits checkpoint retained tails. Each window reads at most
+  the requested message count and targets 8 MiB of stored lines, always
+  admitting at least one remaining row. Consumers must advance by the actual
+  `messageStart`. Display previews must never be used to rewrite history.
 - `session.containsMessage({ id, messageId }) -> { contains }` — exact
   transcript message-id lookup through the indexed message identities,
   independent of history page boundaries. A missing session returns
@@ -578,7 +652,11 @@ to later refresh and inference; the vendor picker does not collect them.
 - `session.appendCompaction` — sidecar-only append of the newest typed
   model-context checkpoint. It requires non-empty checkpoint/summary/boundary
   ids and non-negative `tokensBefore`; it does not insert a message/search row
-  or change the visible transcript projection
+  or change the visible transcript projection. A model-selected prefix records
+  its inclusive `throughMessageId` and opaque
+  `details.compactedRange: { fromMessageId, throughMessageId }`. Range validation,
+  revalidation, summary generation, and untouched-suffix model reconstruction
+  belong to the Sidecar; this adds no Host method or protocol-version change.
 - `session.replaceMessages` — atomic transcript rewrite (temp-file rename +
   one index transaction, D119) used by message delete and unanswered
   renderer smart-stop undo; it preserves the
@@ -819,6 +897,13 @@ and submission reject `kind: "goal"` with `PLAN_GOAL_ACTIVATION_DISABLED`.
   and updates support explicit PTC. [Cloud restore](22-config-sync.md) uses
   a separate portable representation.
 - `scheduled.run` / `scheduled.finishRun` / `scheduled.listRuns`
+- `scheduled.sessionStopped({ sessionId })` → `{ ids }` lists eligible
+  enabled tasks opting into `runOnSessionStop` for that idle user chat.
+  Main admits each using `scheduled.run({ id, trigger: "sessionStop",
+  sessionId, automatic: false })`. The Host rechecks the exact target, mode,
+  project, enabled state and overlap. This event never creates a replacement
+  conversation or reschedules the task. The clock's `automatic: true` is
+  separate. No renderer channel can synthesize a stop event.
 
 `config_json.sessionMode` is `perRun` or `reuse`; only `reuse` uses the
 optional `targetSessionId` accepted by `scheduled.create` / `scheduled.update`
@@ -826,7 +911,7 @@ and projected by `scheduled.list` onto `ScheduledTask`. Passing `null` clears
 the pin; `perRun` ignores it. Create/update validate the target against the
 task's workspace, and a workspace-scoped caller (`allow_workspace_override ==
 false`, e.g. mobile/LAN/tools) cannot pin a session outside its own workspace.
-`scheduled.run` revalidates at dispatch: a deleted, cross-project or
+For clock and manual runs `scheduled.run` revalidates at dispatch: a deleted, cross-project or
 mode-incompatible target falls back to Auto in the task's workspace. Clearing
 the pin likewise resumes Auto reuse of the newest scheduler-owned run
 (`COALESCE(owns_session, 1) = 1`) instead of continuing to write into the
@@ -977,11 +1062,14 @@ resource exhaustion (`EAGAIN` / `WouldBlock`) with bounded backoff, never
 retries a command after it has started, and reaps timed-out children before
 releasing the execution slot.
 Admitted `Read`, `Glob`, `Grep`, `Write`, and `Edit` calls run their
-synchronous filesystem work, including the `rg` child wait, on Tokio's blocking
-pool rather than on an async worker, so a long traversal cannot delay unrelated
-RPCs. The read and mutation class limits above also bound those blocking
-threads. Results and error codes are unchanged; a blocking task that panics
-returns `INTERNAL` instead of dropping the response.
+synchronous filesystem work on Tokio's blocking pool rather than on an async
+worker, so a long traversal cannot delay unrelated RPCs. The read and mutation
+class limits above also bound those blocking threads. The `rg` subprocess uses
+cancellable async pipe reads and exit waiting from that blocking body. Dropping
+the execution waiter terminates and reaps it before the body's file lease is
+released; an abort never falls back to another search. Results and error codes
+are unchanged; a blocking task that panics returns `INTERNAL` instead of dropping
+the response.
 
 `session.appendMessage` is idempotent by message id. For a trusted TaskReport
 retry only, `retryFromTurnId` (and optional bounded `retryFromTurnIds` when
@@ -1615,9 +1703,12 @@ Tool outcomes (`TOOL_DENIED`, `TOOL_TIMEOUT`, `PATH_OUTSIDE_WORKSPACE`,
 
 ## 8. Concurrency / ordering
 
-1. Requests may be concurrent within the dispatcher cap. Read/search tools may
-   run in parallel; `Write`/`Edit` are bounded and FIFO-ordered per session,
-   with at most one mutation in flight for a session.
+1. Requests may be concurrent within the dispatcher cap. Read/search tools may run in
+   parallel when their Host resources are compatible. Identified local Write/Edit
+   calls with validated file-batch tickets may execute up to four per session and
+   four globally when Host identities prove independence; conflicting files and
+   aliases serialize. Unidentified or uncoordinated mutations remain single-flight
+   per session.
 2. Different sessions may continue concurrently across retained project tabs;
    each resolves its own project root and grants
 3. Notifications may arrive anytime after handshake
@@ -1634,9 +1725,10 @@ Tool outcomes (`TOOL_DENIED`, `TOOL_TIMEOUT`, `PATH_OUTSIDE_WORKSPACE`,
    pending interruption keeps the session's contract mode and an
    already-approved queued/running interruption keeps Agent.
 8. A session fork is one host-owned snapshot operation. The source transcript
-   is never rewritten, and a handled child write/index failure leaves no
+   is never rewritten, and a handled child publication failure leaves no
    visible session or orphan transcript file. A process crash follows D119's
-   existing orphan-transcript recovery policy.
+   existing orphan-transcript recovery policy. Large forks can finish derived
+   full-text indexing after the child is visible (ADR 0023).
 9. A message-scoped fork is identical except that the canonical snapshot ends
    inclusively at `throughMessageId`. It still remaps message/tool-call ids and
    creates no runtime or revision state, so later child reseed/cache state is

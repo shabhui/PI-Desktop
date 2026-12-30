@@ -11,7 +11,9 @@ import type {
   Model,
   SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
-import { addUsage, type MessageUsage, type ProviderRetryRule, type ThinkingLevel } from "@pi-desktop/shared";
+import { addUsage, magpieGateway, type MessageUsage, type ProviderRetryRule, type ThinkingLevel } from "@pi-desktop/shared";
+import { modelConfigWithMagpieLimits } from "./magpie-sync.js";
+import { genericModelConfig } from "./model-capabilities.js";
 import { accountModelStream } from "./request-usage.js";
 import { requestThinkingLevel } from "./thinking-level.js";
 import { classifyAgentError } from "./agent-errors.js";
@@ -225,6 +227,17 @@ export async function completeOneShot(
   thinkingLevel: ThinkingLevel,
   options: OneShotCompleteOptions = {},
 ): Promise<OneShotCompleteResult> {
+  if (!provider.extensionAgentKey && provider.authKind !== "oauth" &&
+      provider.modelConfig?.magpieTransport?.modelId !== provider.modelId &&
+      magpieGateway(provider.name, provider.baseUrl, provider.id)) {
+    const original = provider.modelConfig ?? {
+      ...genericModelConfig(provider.modelId, provider.baseUrl),
+      reasoning: provider.supportsReasoning,
+      supportedThinkingLevels: provider.supportedThinkingLevels,
+    };
+    const modelConfig = await modelConfigWithMagpieLimits(provider, provider.modelId, original);
+    if (modelConfig !== original) provider = { ...provider, modelConfig };
+  }
   const model = buildProviderModel(provider);
   const models = createProviderModels(provider, model);
   const streamSimple = options.stream ?? ((requestModel, requestContext, streamOptions) =>

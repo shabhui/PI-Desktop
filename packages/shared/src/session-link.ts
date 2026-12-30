@@ -23,11 +23,11 @@ const SESSION_LINK_ID = /^[A-Za-z0-9_-]{1,64}$/;
  * (`remote:…`) or a deeper path, so nothing is referenced at all.
  */
 const SESSION_LINK_PATTERN =
-  /pi-desktop:\/\/session\/([A-Za-z0-9_-]{1,64})(?![A-Za-z0-9_:/-])/g;
+  /pi-desktop:\/\/session\/([A-Za-z0-9_-]{1,64})(?![A-Za-z0-9_:/-])(?:\?history=(full)(?![A-Za-z0-9_-]))?/g;
 
 /** The link a session row copies and a Composer draft accepts. */
-export function formatSessionLink(sessionId: string): string {
-  return `${SESSION_LINK_SCHEME}://${SESSION_LINK_HOST}/${sessionId}`;
+export function formatSessionLink(sessionId: string, fullHistory = false): string {
+  return `${SESSION_LINK_SCHEME}://${SESSION_LINK_HOST}/${sessionId}${fullHistory ? "?history=full" : ""}`;
 }
 
 /**
@@ -122,19 +122,19 @@ export function parseSessionLinkToken(text: string): string | null {
   const trimmed = text.trim();
   if (!trimmed.startsWith(`${SESSION_LINK_SCHEME}://${SESSION_LINK_HOST}/`)) return null;
   const ids = parseSessionLinks(trimmed);
-  return ids.length === 1 && trimmed.endsWith(ids[0]) ? ids[0] : null;
+  return ids.length === 1 && (trimmed === formatSessionLink(ids[0]) || trimmed === formatSessionLink(ids[0], true)) ? ids[0] : null;
 }
 
 /** Every session link in `text` with the span it occupies, in text order. */
 export function sessionLinkSpans(
   text: string,
-): Array<{ id: string; start: number; end: number }> {
+): Array<{ id: string; start: number; end: number; fullHistory?: true }> {
   if (!text?.includes(`${SESSION_LINK_SCHEME}://`)) return [];
-  const spans: Array<{ id: string; start: number; end: number }> = [];
+  const spans: ReturnType<typeof sessionLinkSpans> = [];
   for (const match of text.matchAll(SESSION_LINK_PATTERN)) {
     const id = match[1];
     if (!SESSION_LINK_ID.test(id) || match.index === undefined) continue;
-    spans.push({ id, start: match.index, end: match.index + match[0].length });
+    spans.push({ id, start: match.index, end: match.index + match[0].length, ...(match[2] ? { fullHistory: true } : {}) });
   }
   return spans;
 }

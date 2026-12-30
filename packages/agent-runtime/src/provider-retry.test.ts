@@ -1427,6 +1427,9 @@ describe("stream idle watchdog", () => {
       expect(streamIdleTimeoutMs()).toBe(STREAM_IDLE_TIMEOUT_DEFAULT_MS);
       process.env.PI_DESKTOP_STREAM_IDLE_TIMEOUT_MS = "45000";
       expect(streamIdleTimeoutMs()).toBe(45_000);
+      expect(streamIdleTimeoutMs(0)).toBe(0);
+      expect(streamIdleTimeoutMs(600)).toBe(600_000);
+      expect(streamIdleTimeoutMs(1)).toBe(45_000);
       process.env.PI_DESKTOP_STREAM_IDLE_TIMEOUT_MS = "0";
       expect(streamIdleTimeoutMs()).toBe(0);
       process.env.PI_DESKTOP_STREAM_IDLE_TIMEOUT_MS = "not-a-number";

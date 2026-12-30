@@ -286,8 +286,12 @@ callback only covers an established response.
 
 The main turn's idle watchdog measures each active provider attempt separately;
 retry backoff is outside that clock. Its default is 180 seconds with no provider
-events. `PI_DESKTOP_STREAM_IDLE_TIMEOUT_MS` keeps the 30-second positive minimum,
-and `0` disables the watchdog. A genuine stall aborts that attempt before recovery
+events. A saved `streamIdleTimeoutSeconds` of 30–3600 whole seconds takes
+precedence over `PI_DESKTOP_STREAM_IDLE_TIMEOUT_MS`; without a preference the
+environment setting keeps its 30-second positive minimum. Zero disables the
+watchdog. Changes apply to subsequent attempts, not the stream already in flight.
+This is not a deadline for the whole turn or an autonomous delegate.
+A genuine stall aborts that attempt before recovery
 starts another one. It does not abort the retry loop's user-owned signal or spend
 an additional retry merely because a requested backoff elapsed.
 
@@ -440,13 +444,17 @@ abort, the message requested no tools (no `toolCall` content part), and the
 visible text is blank after trimming. Reasoning content does not exempt a turn
 — a thinking-only turn is exactly the case that needs recovery.
 
-Recovery mirrors §5d and is bounded the same way: at most one re-run per run.
+Recovery uses the lifecycle of §5d, but does not consume a provider retry or
+stop after a fixed number of ordinary empty replies. Retry once immediately,
+then wait 1, 2, 4 and at most 8 seconds between retries. Backoff is visible as
+`recovering`. Pause parks the turn; Stop interrupts the wait without starting
+another request. Provider failures still follow their own retry policy.
 The silent assistant is dropped from the model context (`continue()`
 refuses a transcript ending in an assistant message, and an empty one is not
 worth resending), a short no-output instruction is appended to the system
-prompt for that one continuation, and the bubble id is reused so a recovered
+prompt for each continuation, and the bubble id is reused so a recovered
 turn leaves no empty row behind. The silent attempt's `turn_end` and
-`agent_end` are suppressed; the re-run emits the single terminal lifecycle.
+`agent_end` are suppressed; only a settled response or stop closes the turn.
 
 Recovery is armed inside `message_end` and carried out once the loop is idle,
 so it belongs to every entry point that drives the loop — a user prompt and an
@@ -467,9 +475,10 @@ and this run has already ended. It is removed afterwards unless a path-scoped
 instruction reload rewrote the prompt meanwhile, in which case the newer
 rebuild wins.
 
-If the re-run is silent too, the turn ends as a visible assistant error with
-retriable `EMPTY_MODEL_RESPONSE`, which gives the transcript its normal retry
-action. No empty assistant message is persisted in either case.
+Repeated silence never persists empty attempts or emits a new
+`EMPTY_MODEL_RESPONSE`. Reissuing requests can incur additional usage. The
+legacy error code remains readable in existing conversations. This recovery
+does not apply to compaction, which has a separate bounded correction policy.
 
 A Host-ledger completion notice (ADR 0239, D446) is one narrow exception:
 its prompt already permits no acknowledgement. `session.beginTurn` verifies
@@ -487,7 +496,7 @@ assistant response of the run spends it, whether that response is silent,
 textual, or a tool batch. A reply that follows tool results is therefore
 ordinary work under this section, and the exception is revoked as soon as an
 accepted steering message enters the model context, so a reply to the user
-keeps its full re-run and error path. Every new run recomputes it from the
+keeps its full recovery path. Every new run recomputes it from the
 prompt's provenance. Ordinary user input, task/message deliveries, copied
 source framing, and restored history cannot enable it.
 
@@ -862,12 +871,12 @@ summary: the visible summary is at most `min(legacy output allowance,
 clamp(5% of hardLimit, 2,048, 8,192))` tokens including a file appendix of at
 most `min(1,024, 12.5%)` of that; the prompt targets `min(4,096, 60%)` of the
 remaining body, and an active Expert reminder counts against the cap. The
-summary request asks for at most `low` reasoning and, where reasoning shares the
-output ceiling, reserves room for it above the body — shrinking the body, then
-stepping reasoning down to `minimal` and off, when the model's own output limit
-cannot hold both; a correction for an empty or cut-off reply is sent without
-reasoning. A
-reply that is empty, cut at the output limit, or over the body cap is rejected;
+summary uses `compactionThinkingLevel`. The default `auto` requests at most
+`low`; a canonical level from `off` through `max` is independent of the chat
+setting. Select a supported level and reserve space for the reasoning in both
+input planning and output sizing. Step down or disable reasoning if it would
+crowd out the body. A correction for an empty or cut-off reply is sent without
+reasoning. A reply that is empty, cut at the output limit, or over the body cap is rejected;
 one logical compaction may ask once more, shorter, and a cancelled request is
 never retried. The file appendix admits whole paths — modified by the compacted
 range, modified earlier, then read — and checkpoint details keep the complete
@@ -1129,6 +1138,11 @@ Neither Agent nor PTC offers `EnterGoalMode` or `SubmitGoal`. See the
 Vision runtimes hydrate persisted image refs only from the session-bound
 attachment, scratch, and project roots. Each image remains subject to the 10 MB
 safety bound, and restored history has a 30 MB aggregate raw-byte budget.
+One restore shares up to four concurrent file operations across the history,
+not per message. Repeated paths share metadata and byte conversion within
+that restore only. Each occurrence still consumes the budget. Dimension
+checks read a short header first and reuse a result only while the image
+block and its data are unchanged.
 The newest refs are considered first; all eligible images remain image blocks
 when the history fits, while over-budget or oversized images become safe
 `@path` fallbacks; so do images whose header reports a longest edge above

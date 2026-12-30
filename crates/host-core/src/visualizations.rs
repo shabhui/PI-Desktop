@@ -209,32 +209,7 @@ pub(crate) fn remove_session_root(root: &Path) {
 /// sessions keep their cards regardless of age — the transcript still
 /// references them.
 pub fn sweep(data_dir: &Path, live_session_ids: &HashSet<String>) {
-    let result = (|| -> io::Result<()> {
-        let base = validated_base(data_dir)?;
-        let entries = match fs::read_dir(&base) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        for entry in entries {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(id) = name.to_str().filter(|id| safe_session_id(id)) else {
-                continue;
-            };
-            if live_session_ids.contains(id) || !entry.file_type()?.is_dir() {
-                continue;
-            }
-            // An iterator survives renaming its directory. Revalidate the
-            // owned base before using any entry path for deletion.
-            validated_base(data_dir)?;
-            remove_session_root(&base.join(id));
-        }
-        Ok(())
-    })();
-    if let Err(error) = result {
-        tracing::warn!(%error, "visualization sweep failed");
-    }
+    crate::session_cleanup::sweep(&base_dir(data_dir), live_session_ids, None);
 }
 
 #[cfg(test)]
@@ -278,8 +253,8 @@ mod tests {
         remove_session_dir(dir.path(), "s1");
     }
 
-    #[test]
-    fn sweep_removes_orphans_and_keeps_live_regardless_of_age() {
+    #[tokio::test]
+    async fn sweep_removes_orphans_and_keeps_live_regardless_of_age() {
         let dir = tempdir().unwrap();
         let live = session_dir(dir.path(), "live").unwrap();
         let orphan = session_dir(dir.path(), "orphan").unwrap();
@@ -318,8 +293,8 @@ mod tests {
         assert!(!orphan.exists());
     }
 
-    #[test]
-    fn sweep_rejects_a_redirected_base_without_deleting_external_data() {
+    #[tokio::test]
+    async fn sweep_rejects_a_redirected_base_without_deleting_external_data() {
         let data = tempdir().unwrap();
         let external = tempdir().unwrap();
         let important = external.path().join("important").join("keep.html");
@@ -342,8 +317,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(important).unwrap(), "irreplaceable");
     }
 
-    #[test]
-    fn sweep_preserves_directories_that_cannot_be_session_ids() {
+    #[tokio::test]
+    async fn sweep_preserves_directories_that_cannot_be_session_ids() {
         let data = tempdir().unwrap();
         let important = base_dir(data.path())
             .join("important documents")
@@ -354,8 +329,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(important).unwrap(), "irreplaceable");
     }
 
-    #[test]
-    fn cleanup_allows_a_data_directory_alias_but_not_a_session_link() {
+    #[tokio::test]
+    async fn cleanup_allows_a_data_directory_alias_but_not_a_session_link() {
         let data = tempdir().unwrap();
         let alias_parent = tempdir().unwrap();
         let alias = alias_parent.path().join("profile");

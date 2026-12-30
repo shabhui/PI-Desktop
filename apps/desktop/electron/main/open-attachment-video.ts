@@ -1,16 +1,31 @@
-import { lstat, mkdir, realpath, symlink } from "node:fs/promises";
+import { link, lstat, mkdir, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
 const ATTACHMENT_HASH = /^[0-9a-f]{64}$/i;
+const VIDEO_EXTENSIONS: ReadonlyMap<string, string> = new Map([
+  ["video/mp4", ".mp4"],
+  ["video/quicktime", ".mov"],
+  ["video/mov", ".mov"],
+  ["video/webm", ".webm"],
+  ["video/x-msvideo", ".avi"],
+  ["video/avi", ".avi"],
+  ["video/mpeg", ".mpeg"],
+  ["video/x-matroska", ".mkv"],
+  ["video/x-flv", ".flv"],
+  ["video/wmv", ".wmv"],
+  ["video/3gpp", ".3gp"],
+  ["video/mpg", ".mpg"],
+]);
 
 /** Give an extensionless attachment its media association without copying it. */
-export async function openableMp4Path(
+export async function openableVideoPath(
   dataDir: string,
   target: string,
   mimeType?: string,
 ): Promise<string> {
   const hash = basename(target);
-  if (!ATTACHMENT_HASH.test(hash) || mimeType?.toLowerCase() !== "video/mp4") {
+  const extension = VIDEO_EXTENSIONS.get(mimeType?.toLowerCase() ?? "");
+  if (!extension || !ATTACHMENT_HASH.test(hash)) {
     return target;
   }
   let attachmentRoot: string;
@@ -26,14 +41,22 @@ export async function openableMp4Path(
   if ((await lstat(directory)).isSymbolicLink()) {
     throw new Error("attachment open directory is a symbolic link");
   }
-  const alias = join(directory, `${hash.toLowerCase()}.mp4`);
+  const alias = join(directory, `${hash.toLowerCase()}${extension}`);
   try {
-    await symlink(target, alias, "file");
+    // Both names live under the same data root; a hard link needs no Windows
+    // symlink privilege and retains the original bytes without copying them.
+    await link(target, alias);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    if (!(await lstat(alias)).isSymbolicLink() || (await realpath(alias)) !== target) {
-      throw new Error("attachment open path is already occupied");
+    const existing = await lstat(alias, { bigint: true });
+    if (existing.isSymbolicLink()) {
+      // Keep aliases written by older versions usable.
+      if ((await realpath(alias)) === target) return alias;
+    } else if (existing.isFile()) {
+      const original = await stat(target, { bigint: true });
+      if (existing.dev === original.dev && existing.ino === original.ino) return alias;
     }
+    throw new Error("attachment open path is already occupied");
   }
   return alias;
 }

@@ -302,6 +302,7 @@ export function useComposerAutocomplete({
 
   const triggerKey = trigger ? `${trigger.mode}:${trigger.tokenStart}` : null;
   const dismissed = triggerKey !== null && triggerKey === dismissedKey;
+  const pathQuery = trigger?.mode === "file" && /[\\/]/.test(trigger.query);
 
   // Escape-dismissal clears once the trigger token goes away.
   useEffect(() => {
@@ -335,6 +336,7 @@ export function useComposerAutocomplete({
         cancelled = true;
       };
     }
+    if (pathQuery && hasWorkspace && !remoteSession) return;
     if (!hasWorkspace) {
       setFiles({ scope: fileScope, entries: [], truncated: false });
       return;
@@ -392,8 +394,8 @@ export function useComposerAutocomplete({
   // searches the main process's full listing (D669); the answer belongs to
   // this `@` token and its rows merge with the index's.
   const fileQuery =
-    trigger?.mode === "file" && !dismissed && files?.truncated ? trigger.query : "";
-  const searchScope = `${sessionId ?? ""}\n${workspaceKey}\n${triggerKey ?? ""}`;
+    trigger?.mode === "file" && hasWorkspace && !remoteSession && !dismissed && (pathQuery || files?.truncated) ? trigger.query : "";
+  const searchScope = JSON.stringify([fileScope, triggerKey, fileQuery]);
   useEffect(() => {
     if (!fileQuery) return;
     let cancelled = false;
@@ -419,8 +421,9 @@ export function useComposerAutocomplete({
   }, [triggerKey]);
   // A bare `@` lists the index alone; searched rows belong to a typed query.
   const foundHere = fileQuery !== "" && found?.scope === searchScope ? found : null;
-  const fileTruncated =
-    (files?.truncated ?? false) && (!fileQuery || !foundHere || foundHere.truncated);
+  const fileTruncated = pathQuery && !remoteSession
+    ? foundHere?.truncated ?? false
+    : (files?.truncated ?? false) && (!fileQuery || !foundHere || foundHere.truncated);
 
   // Warm the `/` source once bootstrap settles, so the first slash of a session
   // does not wait for a cold host round trip (#1543). Waiting for `ready` keeps
@@ -442,6 +445,17 @@ export function useComposerAutocomplete({
           )
         : [];
     }
+    if (pathQuery) {
+      const query = trigger.query.replaceAll("\\", "/");
+      if (remoteSession) return filterFiles(files?.entries ?? [], query, false);
+      if (!foundHere) return [];
+      // The scoped listing excludes its own directory. Keep only that row
+      // from the index; fuzzy matches outside this subtree do not belong here.
+      const current = query.endsWith("/")
+        ? files?.entries.find(entry => entry.kind === "dir" && entry.path === query.slice(0, -1))
+        : undefined;
+      return filterFiles(current ? [...foundHere.entries, current] : foundHere.entries, query, true);
+    }
     if (!files) return [];
     const agentItems =
       agentsEnabled && agents ? filterAgents(agents, trigger.query, files.entries) : [];
@@ -453,7 +467,7 @@ export function useComposerAutocomplete({
         !remoteSession,
       ),
     ];
-  }, [trigger, dismissed, commands, remoteSession, files, foundHere, agentsEnabled, agents]);
+  }, [trigger, dismissed, commands, remoteSession, files, foundHere, agentsEnabled, agents, pathQuery]);
 
   // New query or mode restarts keyboard navigation at the top hit.
   const itemsKey = trigger ? `${trigger.mode}:${trigger.query}` : "";
@@ -463,7 +477,7 @@ export function useComposerAutocomplete({
 
   const sourceReady =
     !!trigger &&
-    (trigger.mode === "slash" ? commands !== null : files !== null);
+    (trigger.mode === "slash" ? commands !== null : foundHere !== null || files !== null);
   const open = !!trigger && !dismissed && sourceReady;
 
   const close = useCallback(() => {

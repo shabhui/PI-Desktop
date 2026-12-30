@@ -2885,6 +2885,13 @@ fn an_id_differing_only_in_case_cannot_take_over_an_installed_plugin() {
 fn a_valid_id_cannot_take_over_a_legacy_plugin_stored_under_its_sanitized_name() {
     let dir = tempdir().unwrap();
     let mut mgr = PluginManager::new(dir.path(), MarketChannel::Official, None);
+    let bundled = dir.path().join("bundled");
+    write_id_plugin(
+        &bundled.join("fixture.bundled"),
+        "fixture.bundled",
+        "Bundled",
+    );
+    mgr.sync_builtin(Some(&bundled)).unwrap();
     let first = dir.path().join("src-first");
     write_id_plugin(&first, "e2e.foo_bar", "first");
     mgr.install_from_path(first.to_str().unwrap(), local_install("installed"))
@@ -2905,10 +2912,23 @@ fn a_valid_id_cannot_take_over_a_legacy_plugin_stored_under_its_sanitized_name()
     let manifest = fs::read_to_string(&manifest_path)
         .unwrap()
         .replace("\"e2e.foo_bar\"", "\"e2e.foo!bar\"");
-    fs::write(&manifest_path, manifest).unwrap();
+    fs::write(&manifest_path, &manifest).unwrap();
 
     // Restart on the new build.
     let mut mgr = PluginManager::new(dir.path(), MarketChannel::Official, None);
+    mgr.sync_builtin(Some(&bundled)).unwrap();
+    // Startup legitimately refreshes bundled rows. The retained legacy row
+    // must survive that reconciliation unchanged; rejected installs must then
+    // leave the entire post-startup registry byte-for-byte intact.
+    let restarted_registry = fs::read_to_string(&registry_path).unwrap();
+    let legacy_row = |raw: &str| {
+        serde_json::from_str::<Vec<Value>>(raw)
+            .unwrap()
+            .into_iter()
+            .find(|row| row["id"] == "e2e.foo!bar")
+            .unwrap()
+    };
+    assert_eq!(legacy_row(&restarted_registry), legacy_row(&registry));
     let ids = |mgr: &PluginManager| -> Vec<String> {
         mgr.list()
             .into_iter()
@@ -2917,17 +2937,6 @@ fn a_valid_id_cannot_take_over_a_legacy_plugin_stored_under_its_sanitized_name()
             .collect()
     };
     assert_eq!(ids(&mgr), ["e2e.foo!bar"]);
-    // Startup reconciles bundled rows (including timestamps). The rejected
-    // installs must not change any byte of the post-restart registry.
-    let after_restart = fs::read_to_string(&registry_path).unwrap();
-    let legacy = |text: &str| {
-        serde_json::from_str::<Vec<serde_json::Value>>(text)
-            .unwrap()
-            .into_iter()
-            .find(|row| row["id"] == "e2e.foo!bar")
-            .unwrap()
-    };
-    assert_eq!(legacy(&registry), legacy(&after_restart));
 
     for alias in ["e2e.foo_bar", "e2e.Foo_Bar"] {
         let second = dir.path().join(format!("src-{alias}"));
@@ -2946,7 +2955,11 @@ fn a_valid_id_cannot_take_over_a_legacy_plugin_stored_under_its_sanitized_name()
 
     assert_eq!(fs::read_to_string(installed_main).unwrap(), "// first\n");
     assert_eq!(fs::read_to_string(owner_file).unwrap(), "legacy data");
-    assert_eq!(fs::read_to_string(&registry_path).unwrap(), after_restart);
+    assert_eq!(fs::read_to_string(&manifest_path).unwrap(), manifest);
+    assert_eq!(
+        fs::read_to_string(&registry_path).unwrap(),
+        restarted_registry
+    );
     assert_eq!(ids(&mgr), ["e2e.foo!bar"]);
 }
 

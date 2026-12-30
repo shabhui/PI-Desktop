@@ -248,3 +248,28 @@ test("a user-pinned context window is never replaced by the catalog number (#117
   }).models;
   assert.equal(inherited[0].contextWindow, 128_000, "a catalog-sourced window follows the published value");
 });
+
+test("bulk capability projection reads each binding once per refresh and sees later edits", async () => {
+  const { runtime } = await fixtureRuntime();
+  let reads = 0;
+  let models = [{ id: "catalog-model", thinkingLevels: ["high"], supportsImages: true }];
+  const provider = { id: "bulk", name: "Bulk", vendorKey: "example",
+    get models() { reads += 1; return models; },
+  };
+  const sessions = Array.from({ length: 800 }, (_, index) => ({
+    id: `bulk-${index}`, title: `Task ${index}`, providerId: provider.id, modelId: "catalog-model",
+  }));
+  const first = runtime.enrichSessions(sessions, [provider]);
+  assert.deepEqual(first, sessions.map(session => ({ ...session, supportsReasoning: true,
+    supportsVision: true, supportedThinkingLevels: ["high"] })));
+  assert.ok(reads < 10, `one provider snapshot must not be rebuilt per row: ${reads}`);
+  models = [{ ...models[0], thinkingLevels: ["off"], supportsImages: false }];
+  const second = runtime.enrichSessions(sessions, [provider]);
+  assert.deepEqual(second, sessions.map(session => ({ ...session, supportsReasoning: false,
+    supportsVision: false, supportedThinkingLevels: ["off"] })));
+  assert.deepEqual(first[0].supportedThinkingLevels, ["high"], "earlier results stay detached");
+  const defaults = { defaultProviderId: provider.id, defaultModelId: "text-model" };
+  const mixed = [{ id: "default" }, { id: "missing", providerId: "missing", modelId: "catalog-model" }];
+  assert.deepEqual(runtime.enrichSessions(mixed, [provider], defaults),
+    mixed.map(session => runtime.enrichSession(session, [provider], defaults)));
+});

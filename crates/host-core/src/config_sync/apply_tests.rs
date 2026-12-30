@@ -69,6 +69,13 @@ fn plugin_entity(entity_id: &str, plugin_id: &str, version: &str) -> PortableEnt
 
 #[test]
 fn apply_bundle_captures_once_per_batch_and_preserves_conflict_safety() -> Result<()> {
+    // Capture includes global capabilities even when only plugins are overridden.
+    // Keep parallel capability fixtures and the real home outside this test.
+    if super::super::tests::run_in_isolated_process(
+        "config_sync::engine::apply::tests::apply_bundle_captures_once_per_batch_and_preserves_conflict_safety",
+    )? {
+        return Ok(());
+    }
     let dir = tempfile::tempdir()?;
     let mut st = AppState::open(dir.path())?;
     let (mut config, key) = test_config_and_key()?;
@@ -366,6 +373,11 @@ fn automation_import_requires_explicit_builtin_ptc_on_insert_and_update() -> Res
 
 #[test]
 fn apply_bundle_revalidates_instruction_file_before_overwrite_and_delete() -> Result<()> {
+    if super::super::tests::run_in_isolated_process(
+        "config_sync::engine::apply::tests::apply_bundle_revalidates_instruction_file_before_overwrite_and_delete",
+    )? {
+        return Ok(());
+    }
     let dir = tempfile::tempdir()?;
     let mut st = AppState::open(dir.path())?;
     let (mut config, key) = test_config_and_key()?;

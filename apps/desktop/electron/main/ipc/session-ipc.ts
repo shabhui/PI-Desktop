@@ -1,10 +1,12 @@
 import { shell } from "electron";
 import type { ModeCatalogService } from "../runtime/mode-catalog";
+import type { createProviderCatalogRuntime } from "../runtime/provider-catalog";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { mkdirSync } from "node:fs";
 import {
   ErrorCodes,
   IPC,
+  MAX_SESSION_COMPACTION_FOCUS,
   modelConfigImportKey,
   publicModelConfigCandidate,
   draftMatchesExisting,
@@ -40,6 +42,7 @@ type RuntimeSession = {
   providerId?: string;
   modelId?: string;
   thinkingLevel?: SessionThinkingLevel;
+  updatedAt?: string;
   [key: string]: unknown;
 };
 
@@ -109,6 +112,7 @@ export type SessionIpcDependencies = {
   plugins: Pick<PluginRuntime, "broadcastEvent">;
   sessionCapabilityContext: () => Promise<{ providers: any; defaults: any }>;
   enrichSession: (session: any, providers: any, defaults: any) => any;
+  enrichSessions: ReturnType<typeof createProviderCatalogRuntime>["enrichSessions"];
   acquireSessionOperation: (sessionId: string) => Promise<() => void>;
   beginTranscriptRewrite: (sessionId: string) => {
     commit: () => void;
@@ -137,7 +141,7 @@ export function registerSessionIpc({
   logger,
   plugins,
   sessionCapabilityContext,
-  enrichSession,
+  enrichSession, enrichSessions,
   acquireSessionOperation,
   beginTranscriptRewrite,
   forgetTranscriptRewriteHistory,
@@ -258,10 +262,7 @@ export function registerSessionIpc({
         ...native.sessions.flatMap(session => typeof session.id === "string" && nativeTurnRunning(session) ? [session.id] : []),
       ])],
       sessions: [
-        ...result.sessions.map((session) => ({
-          ...enrichSession(session, providers, defaults),
-          source: "desktop",
-        })),
+        ...enrichSessions(result.sessions, providers, defaults).map((session) => ({ ...session, source: "desktop" })),
         ...native.sessions,
         ...(getActiveRemoteHostsBoot()?.sessionSummaries() ?? []),
       ].sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt))),
@@ -323,6 +324,7 @@ export function registerSessionIpc({
       try {
         result = await host.call("session.fork", {
           sessionId,
+          displayWindow: true,
           title: String(input.title ?? "").trim() || undefined,
           throughMessageId:
             String(input.throughMessageId ?? "").trim() || undefined,
@@ -357,6 +359,7 @@ export function registerSessionIpc({
             messageAround?: string;
             messageLimit?: number;
             contentLimit?: number;
+            messageRevision?: string | null;
           },
     ) => {
       if (!host) throw new Error("host unavailable");
@@ -367,9 +370,12 @@ export function registerSessionIpc({
         if (!sidecar) throw new Error("sidecar unavailable");
         return sidecar.call("native.session.get", { id, ...request });
       }
-      const [result, { providers, defaults }] = await Promise.all([
+      const [result, capabilities] = await Promise.all([
         host.call<{ session?: RuntimeSession | null }>("session.get", {
           id,
+          ...(request.messageRevision === null || typeof request.messageRevision === "string"
+            ? { messageRevision: request.messageRevision, actionHistory: true }
+            : {}),
           ...(typeof request.messageAround === "string" && request.messageAround.trim()
             ? { messageAround: request.messageAround }
             : {}),
@@ -383,10 +389,10 @@ export function registerSessionIpc({
             ? { contentLimit: request.contentLimit }
             : {}),
         }),
-        sessionCapabilityContext(),
+        typeof request.messageRevision === "string" ? null : sessionCapabilityContext(),
       ]);
-      return result.session
-        ? { ...result, session: enrichSession(result.session, providers, defaults) }
+      return result.session && capabilities
+        ? { ...result, session: enrichSession(result.session, capabilities.providers, capabilities.defaults) }
         : result;
     },
   );
@@ -400,6 +406,27 @@ export function registerSessionIpc({
       });
     }
     return readSessionCollaboration(host, sidecar, sessionId);
+  });
+  const focusSessionId = (value: unknown) => {
+    const id = typeof value === "string" ? value.trim() : "";
+    rejectNativeMutation(id, "compaction focus");
+    if (!id || id.length > 256 || id.includes("\0") || id.startsWith("remote:")) {
+      throw Object.assign(new Error("A local sessionId is required"), { errorCode: ErrorCodes.INVALID_ARGUMENT });
+    }
+    return id;
+  };
+  handle(IPC.invoke.sessionGetCompactionFocus, async (input?: { sessionId?: unknown }) => {
+    if (!host) throw new Error("host unavailable");
+    return host.call("session.getCompactionFocus", { sessionId: focusSessionId(input?.sessionId) });
+  });
+  handle(IPC.invoke.sessionSetCompactionFocus, async (input?: { sessionId?: unknown; focus?: unknown }) => {
+    if (!host) throw new Error("host unavailable");
+    const sessionId = focusSessionId(input?.sessionId);
+    const focus = input?.focus;
+    if (typeof focus !== "string" || focus.includes("\0") || focus.length > MAX_SESSION_COMPACTION_FOCUS) {
+      throw Object.assign(new Error("Invalid compaction focus"), { errorCode: ErrorCodes.INVALID_ARGUMENT });
+    }
+    return host.call("session.setCompactionFocus", { sessionId, focus: focus.trim() });
   });
   handle(IPC.invoke.sessionUsageCost, async (input?: { sessionId?: unknown }) => {
     const sessionId = typeof input?.sessionId === "string" ? input.sessionId.trim() : "";
@@ -424,10 +451,7 @@ export function registerSessionIpc({
       return sidecar.call("native.session.get", { id: sessionId, messageLimit: 1 });
     }
     const [result, { providers, defaults }] = await Promise.all([
-      host.call<{ session?: RuntimeSession | null }>("session.get", {
-        id: sessionId,
-        messageLimit: 1,
-      }),
+      host.call<{ session?: RuntimeSession | null }>("session.getMetadata", { id: sessionId }),
       sessionCapabilityContext(),
     ]);
     if (!result.session) {

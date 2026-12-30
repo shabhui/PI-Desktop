@@ -17,7 +17,7 @@ const provider: RuntimeProviderConfig = {
 };
 
 type Failure = "network" | "rate-limit" | "stream";
-type Step = Failure | "tool" | "success" | "stall";
+type Step = Failure | "tool" | "success" | "stall" | "empty";
 
 /** Real provider adapter and agent loop; replace only fetch and the host edge. */
 function fixture(steps: Step[], retryAfterMs = 1) {
@@ -61,7 +61,7 @@ function fixture(steps: Step[], retryAfterMs = 1) {
               },
             ],
           }
-        : { role: "assistant", content: step === "stream" ? "partial" : "Recovered" };
+        : { role: "assistant", content: step === "stream" ? "partial" : step === "empty" ? "" : "Recovered" };
     const chunk = (value: unknown, finish: string | null) =>
       `data: ${JSON.stringify({ id: "completion", object: "chat.completion.chunk", created: 1, model: "fixture-model", choices: [{ index: 0, delta: value, finish_reason: finish }] })}\n\n`;
     if (step === "stream") {
@@ -168,6 +168,90 @@ afterEach(() => {
 });
 
 describe("provider recovery through real agent loops (#699)", () => {
+  it("waits through consecutive empty responses and completes the original turn once", async () => {
+    vi.useFakeTimers();
+    const run = fixture(["empty", "empty", "empty", "success"]);
+    try {
+      const pending = run.runtime.prompt("Continue until you can answer.");
+      await vi.advanceTimersByTimeAsync(500);
+      expect(run.requests()).toBe(2);
+      expect(run.runtime.getStatus()).toMatchObject({ isRunning: true, activity: { phase: "recovering" } });
+      expect(run.events.some(({ event }) => event.type === "agent_end")).toBe(false);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(run.requests()).toBe(3);
+      await settle(pending, 5);
+      expect(run.requests()).toBe(4);
+      const events = run.events.map(entry => entry.event);
+      expect(events.filter(event => event.type === "agent_end")).toHaveLength(1);
+      expect(events.filter(event => event.type === "turn_end")).toHaveLength(1);
+      expect(events.filter(event => event.type === "message_end" && event.message.role === "assistant"))
+        .toMatchObject([{ message: { content: "Recovered", status: "complete" } }]);
+      expect(events.some(event => event.type === "error")).toBe(false);
+    } finally {
+      await run.runtime.dispose();
+    }
+  });
+
+  it.each(["abort", "graceful"])("interrupts empty reply backoff on %s and starts the next turn cleanly", async (method) => {
+    vi.useFakeTimers();
+    const run = fixture(["empty", "empty", "success"]);
+    try {
+      const pending = run.runtime.prompt("Wait for a response.");
+      await vi.advanceTimersByTimeAsync(300);
+      expect(run.runtime.getStatus().isRunning).toBe(true);
+      if (method === "abort") await run.runtime.abort();
+      else expect(run.runtime.requestGracefulStop()).toEqual({ requested: true });
+      await pending;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(run.requests()).toBe(2);
+      expect(run.runtime.getStatus().isRunning).toBe(false);
+      expect(run.events.filter(({ event }) => event.type === "agent_end")).toHaveLength(1);
+      expect(run.events.some(({ event }) => event.type === "error")).toBe(false);
+      expect(run.events.some(({ event }) => event.type === "message_end" && event.message.status === "aborted")).toBe(true);
+      await settle(run.runtime.prompt("Answer the next question."));
+      expect(run.requests()).toBe(3);
+    } finally {
+      await run.runtime.dispose();
+    }
+  });
+
+  it("pauses during empty reply recovery without sending a new request until resumed", async () => {
+    vi.useFakeTimers();
+    const run = fixture(["empty", "empty", "success"]);
+    try {
+      const pending = run.runtime.prompt("Wait for a response.");
+      await vi.advanceTimersByTimeAsync(300);
+      const turnId = run.runtime.getStatus().currentTurnId!;
+      expect(run.runtime.requestPause(turnId)).toEqual({ requested: true });
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(run.runtime.getStatus().pauseState).toBe("paused");
+      expect(run.requests()).toBe(2);
+      expect(run.runtime.continuePausedTurn(turnId)).toEqual({ continued: true });
+      await settle(pending);
+      expect(run.requests()).toBe(3);
+      expect(run.events.filter(({ event }) => event.type === "agent_end")).toHaveLength(1);
+    } finally {
+      await run.runtime.dispose();
+    }
+  });
+
+  it("applies the saved idle setting before opening the next provider attempt", async () => {
+    vi.useFakeTimers();
+    vi.stubEnv("PI_DESKTOP_STREAM_IDLE_TIMEOUT_MS", "30000");
+    const run = fixture(["stall", "success"]);
+    try {
+      run.runtime.updateModelRequestSettings({ streamIdleTimeoutSeconds: 60 });
+      const pending = run.runtime.prompt("Slow stream.");
+      await vi.advanceTimersByTimeAsync(59_000);
+      expect(run.abortedRequests()).toBe(0);
+      await settle(pending, 10);
+      expect(run.abortedRequests()).toBe(1);
+      expect(run.requests()).toBe(2);
+    } finally {
+      await run.runtime.dispose();
+    }
+  });
+
   for (const [idleTimeout, failures] of [[180_000, 10], [30_000, 1]] as const) {
     it(`keeps ${failures} rate-limit waits outside the ${idleTimeout}ms stream idle budget`, async () => {
       vi.useFakeTimers();

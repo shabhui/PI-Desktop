@@ -12,7 +12,6 @@ import type {
   UiMessage,
 } from "@pi-desktop/shared";
 import type { PendingPermission } from "../../../../lib/pending-permissions";
-import { transcriptEntryMessages } from "../../../../lib/assistant-turns";
 import { getTranscriptProjection } from "../../../../lib/transcript-projection";
 import type { TranscriptCompactionMark } from "../../../../lib/transcript-compaction";
 import {
@@ -566,7 +565,7 @@ export function useTranscriptScroll({
   const deferredProjection = useDeferredValue(projection);
   const renderedProjection =
     readingWindow || historyPending || firstCommit || paneRevealed ? projection : deferredProjection;
-  const { entries, visible, history: allHistoryEntries } = renderedProjection;
+  const { entries, history: allHistoryEntries } = renderedProjection;
   const tailEntry = entries.at(-1);
   // Published for `reachTop`, which is declared above this projection but only
   // runs from a scroll event, long after this render committed.
@@ -720,18 +719,18 @@ export function useTranscriptScroll({
     return () => window.clearTimeout(timer);
   }, [veilPhase]);
 
-  // The minimap must describe the mounted rows, not every loaded message: it
-  // resolves a click by looking up the marker's node in the scroller, so a dash
-  // for a withheld row would jump nowhere (D261).
-  const minimapMessages = useMemo(
-    () =>
-      transcriptWindow.bounded
-        ? transcriptEntryMessages(
-            tailEntry ? [...historyEntries, tailEntry] : historyEntries,
-          )
-        : visible,
-    [historyEntries, tailEntry, transcriptWindow.bounded, visible],
-  );
+  // Only mounted user rows have dashes (D261). The projection keeps history
+  // stable across assistant deltas, so depend only on a possible user tail.
+  const tailUser = tailEntry?.kind === "message" && tailEntry.message.role === "user"
+    ? tailEntry.message : undefined;
+  const minimapMessages = useMemo(() => {
+    const users: UiMessage[] = [];
+    for (const entry of historyEntries) {
+      if (entry.kind === "message" && entry.message.role === "user") users.push(entry.message);
+    }
+    if (tailUser) users.push(tailUser);
+    return users;
+  }, [historyEntries, tailUser]);
   const hasEarlierHistory = transcriptWindow.hiddenAbove > 0 || hasMoreBefore;
 
 

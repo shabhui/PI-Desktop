@@ -165,6 +165,21 @@ being fetched on every subsequent poll.
 - **Status:** Automated in `node scripts/e2e-scheduled.mjs`; run against the
   request candidate per AGENTS.md, with tested head and base recorded.
 
+## E2E-SCHEDULED-session-stop
+
+- Create a reuse task in an isolated project, select an existing user chat,
+  opt into the stop trigger, save and reopen. Auto must not offer an active
+  checkbox. Clear the pin and verify the trigger is cleared with it.
+- Settle a normal, failed and user-aborted turn. Only a successful durable
+  settlement while idle may dispatch, and repeated terminal events produce
+  one admission per matching task. Keep the existing clock time and chat.
+  Verify a scheduled reply and its continuations do not trigger another run.
+- Repeat with a disabled task, a busy target, a new queued turn, failed
+  persistence, pending background work, shutdown and a replacement Host.
+  None may launch a stale prompt or substitute a different conversation.
+- Coverage: `scheduled-templates-user-path.test.mjs`, `scheduled-runner.test.mjs`,
+  `queued-turn-finalization.test.mjs` and `node scripts/e2e-scheduled-dispatch.mjs`.
+
 ## E2E-SCHEDULED-target-session-reuse
 
 - **Preconditions:** Isolated desktop profile, Host and reused local

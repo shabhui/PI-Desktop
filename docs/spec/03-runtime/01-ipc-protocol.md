@@ -105,6 +105,7 @@ Examples:
 - `pi-desktop/session/collaboration`
 - `pi-desktop/session/collaboration/list()` — read-only, bounded discovery for the native sidebar, used only for registered collaboration hierarchies. Returns `SessionCollaborationList` (up to 100 local Agent sessions and 100 available creation links per parent); no transcript or mutation operation is exposed.
 - `pi-desktop/session/usageCost`
+- `pi-desktop/session/compactionFocus/get` / `set` — local Desktop only, see §5.4.
 - `pi-desktop/session/gitContext({ sessionId })` — the active local session's Git branch and tip only; no renderer-provided path, ref or executable. See `worktree.sessionContext` in the Host RPC protocol.
 
 ## 3.1 Logical project groups
@@ -278,8 +279,14 @@ content-addressed attachment store, and derives the effective model transport
 from the published model record plus the exact binding's `supportsImages`
 override. An absent or `null` override follows the published image capability;
 `true` enables and `false` disables image input for that configured model.
-For a vision-capable model, images within the 10 MB per-image bound become
-transient pi-ai image blocks. Restored history also has a 30 MB aggregate raw
+For a vision-capable model, images within the 10 MB per-image and 128 MiB
+per-prompt bounds become transient pi-ai image blocks. If a draft has four
+or more attachments, or an image is at least 2 MiB, Main may pass the
+validated `attachments/<sha256>` ref with `storedImage: true` instead of
+base64 over the internal sidecar link. This marker is not renderer input or
+durable metadata. The sidecar checks the blob root, file size, digest and
+pixel bounds before supplying bytes in place. Smaller single images and
+native audio/video keep their ordinary transport. Restored history has a 30 MB aggregate raw
 image-byte budget: the sidecar considers persisted attachments newest-first and
 preserves every eligible image when the total fits. If the budget is exceeded,
 older images use the existing safe `@path` fallback. An image rejected for a
@@ -399,6 +406,24 @@ until settlement. The parent and unselected delegates remain active. Existing
 terminal Task snapshots carry settlement through the normal persistence and
 renderer event path; no synthetic tool call is added to model history.
 
+### 5.2b Pause and Continue the active turn
+
+`pi-desktop/agent/pause` and `pi-desktop/agent/continue-paused-turn` both take
+`{ sessionId: string; turnId: string }`. Main checks the exact active turn
+before forwarding to `agent.pause` or `agent.continuePausedTurn`. Pause returns
+`{ requested: boolean }`; Continue returns `{ continued: boolean }`. Stale
+turn IDs, duplicate requests, and unavailable turn states return `false` in
+the corresponding field without changing the turn.
+
+Pause keeps `isRunning: true` and the original `currentTurnId`. `pauseState`
+is `pausing` while reaching a safe boundary and `paused` while parked. Continue
+clears the outstanding pause, including a request still reaching the boundary.
+It does not call `agent/prompt`, add a user message, or start another turn.
+The status event and status read carry the same optional field. This is an
+additive local Desktop IPC contract; it does not change the Host RPC version or
+persist a resumable paused turn across process exit. Graceful Stop and immediate
+abort remain separate operations, and the Host-owned prompt queue is unchanged.
+
 ### 5.3 abort
 
 ```ts
@@ -410,12 +435,11 @@ type AgentAbortRequest = {
 
 The abort request and response carry no Composer draft or file-reference data.
 If renderer smart Stop undoes an unanswered user turn, restoration comes from
-the renderer's session/turn-scoped pre-serialization snapshot; the existing
-transcript rewrite removes the sent row without changing protocol version. That
-rewrite is computed from the full durable transcript (`session.get` without a
-window) merged with the live rows, never from the renderer's paged,
-display-capped window, and it is re-evaluated on that merge: a reply row that
-landed between the abort and the read turns the undo into a settle (D299). A
+the renderer's session/turn-scoped pre-serialization snapshot. A missing
+snapshot and a clipped draft require at most the one original user row.
+`session.retractPendingPrompt` checks ownership and the canonical suffix;
+the renderer never sends a display-capped history back as the replacement.
+A reply that has started prevents retraction. A
 Stop that finds a started reply settles it in renderer memory only (streaming
 assistant → `aborted`, running tools → error) and performs no transcript
 rewrite; the durable copy is the runtime's own aborted final row or, if that
@@ -433,6 +457,13 @@ session. It is available even when automatic context protection is disabled.
 Missing provider/session configuration fails through the normal `AppError`
 envelope; an active turn or compaction returns `AGENT_BUSY`.
 
+`session/compactionFocus/get({ sessionId })` and
+`session/compactionFocus/set({ sessionId, focus })` return `{ focus: string }`.
+Only local Desktop-owned sessions are accepted. The value is trimmed, may not
+contain NUL, and is limited to 2,000 UTF-16 units. Saving blank text clears
+it. The preference is used by the next built-in model summary, not a request
+to start compaction. Saving is allowed during a turn without restarting it.
+
 `agent.compact` is a blocking summary request, not a status poll: the sidecar
 serializes the conversation into one prompt, streams one model summary, and may
 retry a transient failure. Its transport deadline is therefore derived from that
@@ -444,6 +475,11 @@ re-reads the session's durable record, and reports success when a new checkpoint
 landed, because the sidecar persists through host-core whether or not Electron
 received the reply. A verdict the sidecar itself reported (for example
 `CONTEXT_COMPACTION_FAILED`) is never reconciled this way.
+
+Inclusive `fromMessageId` / `throughMessageId` selection is an additive
+model-tool contract on `new_context`, not a manual Composer selection or a
+change to this idle-session IPC request. See runtime §5.1 for validation and
+checkpoint reconstruction.
 
 ### 5.5 Plan and Goal checkpoint approval
 
@@ -627,6 +663,7 @@ type AgentStatus = {
  modelSwitch?: ModelSwitchStatus;
  pendingToolConfirmations: number;
  activity?: AgentActivity;
+ pauseState?: "pausing" | "paused";
 };
 ```
 
@@ -864,7 +901,7 @@ is active. `starting` is the prompt handoff; `waiting-model` is the interval
 after a provider request is issued and before the first assistant event;
 `preparing` is the gap after a tool batch and before the next provider request;
 `compacting` is an in-progress context checkpoint (threshold, overflow, or
-manual); `recovering` is the silent-turn re-run; `retrying` is an abortable
+manual); `recovering` covers silent-turn retries and their interruptible waits; `retrying` is an abortable
 provider backoff; and `waiting-subagents` is a parent wait on delegated work,
 with a live running count and each target's latest coarse child action (waiting
 for the model, thinking, or the current tool). The renderer keeps this status
@@ -2228,8 +2265,11 @@ Renderer IPC kept for the Plan-safe preview facade and URL fallback:
   instead of reporting a restriction. A shorthand never completes from that
   wider store; it still searches the session's own one. A reference that matches
   nothing returns `match: null`. A Windows drive path rooted the POSIX way
-  (`/c:/dir/file.md`, the shape a Markdown link copies from a POSIX example)
-  is read as `C:\dir\file.md` before matching, so that spelling reaches the
+  (`/c:/dir/file.md`, `/c:\dir/file.md` or `\c:\dir\file.md`)
+  is read as `C:\dir\file.md` before worktree rebasing, matching and contained
+  image reads on Windows. Only a drive followed by a separator qualifies.
+  Local Markdown file URLs are resolved by the renderer to paths, never
+  handed to the OS as URLs. These spellings reach the
   file its drive names instead of reporting a miss; a POSIX host keeps
   `/c:/...`, which is a real path there. An exact absolute path outside every allowed
   root never tries a same-name file inside a root; it is answered by the
@@ -2462,8 +2502,9 @@ Electron-only channels backing composer autocomplete and file references.
 `composer/pickFiles` opens the unified native picker used by the Composer and
 returns a one-shot token; the legacy `composer/pickPhotos` channel remains
 available for compatibility but is not exposed by the Composer UI.
-`composer/importFiles` and `composer/pasteFiles` write only to the originating
-session's Electron-owned scratch directory. None adds a host RPC method or
+`composer/importFiles` and `composer/pasteFiles` stage home drafts in memory
+and copy session bytes only to the originating session's Electron-owned
+scratch directory. None adds a host RPC method or
 changes the host protocol version. Renderer-supplied absolute source paths are
 never accepted by the picker import channel (ADR 0181).
 
@@ -2611,7 +2652,7 @@ See [the decision record](../../adr/composer-local-file-references.md).
 ### composer/pasteFiles
 
 ```ts
-composer/pasteFiles({ sessionId, files }) -> {
+composer/pasteFiles({ sessionId, files, retain?: string[] }) -> {
   files: ComposerPastedFile[];
 }
 
@@ -2633,7 +2674,21 @@ type ComposerPastedFile = {
 };
 ```
 
-Electron main verifies that `sessionId` resolves to a durable host session,
+For byte-backed pastes and drops, the renderer validates the entire selection
+before reading it (20 files, 64 MiB per file, 128 MiB in total). It reads
+files sequentially, yields between reads, checks the byte length against the
+declared size and sends one batch at a time in selection order. Each batch
+holds at most four files and 16 MiB, except that a larger permitted file
+travels alone. A failed batch stops the operation and reports one error;
+chips are inserted only once all batches succeed. Native clipboard tokens
+and references continue to use `composer/importFiles`.
+
+For a home draft, `sessionId: ""` and `retain` select sender-local in-memory
+staging. Each batch retains previous draft keys plus the keys returned by
+earlier batches. Main counts retained and incoming files together and checks
+their total byte budget. No session or scratch file is created until adoption.
+
+For a session paste, Electron main verifies that `sessionId` resolves to a durable host session,
 limits the request to 20 files, 64 MiB per file, and 128 MiB total, strips
 renderer-provided directory components, and writes unique names below
 `<data_dir>/scratch/<sessionId>/pasted/` with exclusive-create semantics. The

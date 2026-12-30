@@ -36,11 +36,13 @@ missing or unknown targets, structural edits, and named registers use a Host-wid
 file-domain fence that searches share. Permission and I/O failures keep failing in
 their original path, and unknown identity is never evidence of independence.
 
-`ToolBudget` checks batch predecessors, active resources, conflicting waiters, and
-capacity in one synchronous reservation without holding capacity while awaiting a
-resource. Source predecessors may bypass a later same-batch RPC-arrival waiter to
-avoid a reversed-arrival deadlock, shared requests do not bypass an exclusive
-waiter, and global limits with 30-second `HOST_OVERLOADED` behavior are unchanged.
+`ToolBudget` checks batch predecessors, active resources, conflicting waiters and
+capacity in one synchronous reservation without holding capacity while awaiting
+a resource. Source predecessors may bypass a later same-batch RPC-arrival waiter
+to avoid a reversed-arrival deadlock, while conflicting calls retain FIFO
+fairness. Identified coordinated writes are capped at four globally and per
+session; other limits, queue bounds, and the 30-second `HOST_OVERLOADED`
+behavior are specified by the Host runtime contract.
 
 After admission the persisted binding and resource identity are revalidated before
 snapshots and again in the blocking body, the blocking task keeps an `Arc` of its
@@ -57,10 +59,11 @@ process, not arbitrary external writers.
 - This is a cross-runtime/Host protocol amendment, not a TS optimization: it adds
   bounded process-local metadata and registration/sealing overhead that must appear
   in performance measurements.
-- Identified local writes with validated tickets may share two session mutation
-  slots, still bounded by two global mutations, while uncoordinated calls stay
-  single-write and exclude coordinated writes symmetrically; eligibility uses
-  immutable request facts, and registry bounds may reject work conservatively.
+- Identified local writes with validated tickets may share up to four session
+  mutation slots, still bounded by four global mutations. Uncoordinated calls
+  stay single-write and exclude coordinated writes symmetrically; eligibility
+  uses immutable request facts, and registry bounds may reject work
+  conservatively.
 
 ## Alternatives
 

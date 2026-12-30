@@ -2,24 +2,40 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { register, registerHooks } from "node:module";
 import test from "node:test";
+import { JPEG } from "./helpers/browser-screenshot-fixture.mjs";
 
 // Only Electron is replaced: exercise the production Host, Pane and CDP path.
 // Chromium restores the viewport saved when capture starts, even if a native
 // bounds update arrives before capture finishes.
+// The native decoder is mocked here; keep the real JPEG framing and vary its
+// SOF dimensions to exercise the exact byte-validation and resize path.
+function fixtureSize(bytes) {
+  const pos = bytes.indexOf(Buffer.from([0xff, 0xc0]));
+  if (pos < 0) throw new Error("invalid fixture JPEG");
+  return { width: bytes.readUInt16BE(pos + 7), height: bytes.readUInt16BE(pos + 5) };
+}
+function fixtureBytes(width, height) {
+  const bytes = Buffer.from(JPEG, "base64"), pos = bytes.indexOf(Buffer.from([0xff, 0xc0]));
+  bytes.writeUInt16BE(Math.max(1, width), pos + 7);
+  bytes.writeUInt16BE(Math.max(1, height), pos + 5);
+  return bytes;
+}
 const electron = `data:text/javascript,${encodeURIComponent(`
+  const JPEG = ${JSON.stringify(JPEG)};
+  ${fixtureSize.toString()}
+  ${fixtureBytes.toString()}
   export const nativeImage = {
     createFromBuffer(buffer) {
-      const [marker, rawWidth, rawHeight] = buffer.toString().split(":");
-      if (marker !== "fixture-image") throw new Error("invalid fixture image");
+      const actual = fixtureSize(buffer);
       const image = (width, height) => ({
         getSize: () => ({ width, height }),
         resize: ({ width: maxWidth, height: maxHeight }) => {
           const scale = Math.min(1, maxWidth / width, maxHeight / height);
           return image(Math.max(1, Math.floor(width * scale)), Math.max(1, Math.floor(height * scale)));
         },
-        toJPEG: () => Buffer.from("fixture-image:" + width + ":" + height).toString("base64"),
+        toJPEG: () => fixtureBytes(width, height),
       });
-      return image(Number(rawWidth), Number(rawHeight));
+      return image(actual.width, actual.height);
     },
   };
   import { EventEmitter } from "node:events";
@@ -53,6 +69,7 @@ const electron = `data:text/javascript,${encodeURIComponent(`
         id: WebContentsView.instances.length + 1,
         url: "", destroyed: false, viewport: { width: 0, height: 0 },
         captures: [],
+        visualViewportOffset: { pageX: 0, pageY: 0 },
         layoutSize: { width: 800, height: 6000 },
         devicePixelRatio: 1,
         rendererPixelRatio: 1,
@@ -69,6 +86,19 @@ const electron = `data:text/javascript,${encodeURIComponent(`
         throttled: true,
         getBackgroundThrottling() { return this.throttled; },
         setBackgroundThrottling(value) { this.throttled = value; },
+        frameSubscribed: false,
+        autoFrame: true,
+        frameCallback: null,
+        beginFrameSubscription(onlyDirty, callback) {
+          if (this.destroyed || this.frameSubscribed) throw new Error("invalid frame subscription");
+          this.frameSubscribed = true;
+          this.frameCallback = callback;
+          if (this.autoFrame) queueMicrotask(callback);
+        },
+        endFrameSubscription() {
+          if (this.destroyed) throw new Error("guest already destroyed");
+          this.frameSubscribed = false;
+        },
         close() {
           if (this.destroyed) throw new Error("guest already destroyed");
           this.destroyed = true;
@@ -108,7 +138,7 @@ const electron = `data:text/javascript,${encodeURIComponent(`
             const scale = params.clip?.scale ?? 1;
             const width = params.clip?.width ?? wc.viewport.width;
             const height = params.clip?.height ?? wc.viewport.height;
-            return { data: Buffer.from("fixture-image:" + Math.ceil(width * scale * wc.rendererPixelRatio * wc.zoom) + ":" + Math.ceil(height * scale * wc.rendererPixelRatio * wc.zoom)).toString("base64") };
+            return { data: fixtureBytes(Math.ceil(width * scale * wc.rendererPixelRatio * wc.zoom), Math.ceil(height * scale * wc.rendererPixelRatio * wc.zoom)).toString("base64") };
           } finally { wc.viewport = savedViewport; }
         },
       });
@@ -198,8 +228,7 @@ test("full-page screenshot limits encoded pixels on a high-DPI guest", async (t)
   assert.ok(clip.height * clip.scale * 2 <= 2048);
   wc.captures.at(-1).resolve();
   const image = await capture;
-  const [marker, width, height] = Buffer.from(image.data, "base64").toString().split(":").map((value, index) => index === 0 ? value : Number(value));
-  assert.equal(marker, "fixture-image");
+  const { width, height } = fixtureSize(Buffer.from(image.data, "base64"));
   assert.ok(width <= 1280 && height <= 2048, "encoded image stays within provider limits");
 });
 
@@ -218,7 +247,7 @@ test("scrolled zoomed viewport ignores a page-shadowed DPR and bounds final pixe
   assert.deepEqual(request.visibleRegion, { x: 36, y: 720, width: 1100, height: 850 });
   request.resolve();
   const image = await capture;
-  const [, width, height] = Buffer.from(image.data, "base64").toString().split(":").map((value, index) => index === 0 ? value : Number(value));
+  const { width, height } = fixtureSize(Buffer.from(image.data, "base64"));
   assert.ok(width <= 1280 && height <= 2048, "actual encoded dimensions are bounded even when page DPR lies");
 });
 
@@ -248,8 +277,25 @@ test("viewport screenshot on a high-DPI guest scales the visible area to provide
   assert.deepEqual(request.visibleRegion, { x: 0, y: 340, width: 1100, height: 850 });
   request.resolve();
   const image = await capture;
-  const [, width, height] = Buffer.from(image.data, "base64").toString().split(":").map((value, index) => index === 0 ? value : Number(value));
+  const { width, height } = fixtureSize(Buffer.from(image.data, "base64"));
   assert.ok(width <= 1280 && height <= 2048);
+});
+
+test("viewport screenshots respect provider-safe pixel limits and return the capture data", async (t) => {
+  const { host, resize, wc } = await harness(t);
+  host.setChromeSurface({ pluginId: "pi.browser", viewId: "browser", visible: true, bounds: { x: 0, y: 0, width: 4000, height: 1000 } });
+  resize(4000, 1000);
+  wc.scroll = { x: 120, y: 240 };
+  const started = once(wc, "capture-start");
+  const capture = host.screenshot();
+  await started;
+  wc.captures[0].resolve();
+  const image = await capture;
+
+  assert.equal(wc.captures[0].params.clip, undefined);
+  assert.deepEqual(wc.captures[0].visibleRegion, { x: 120, y: 240, width: 4000, height: 1000 });
+  assert.equal(image.mimeType, "image/jpeg");
+  assert.deepEqual(fixtureSize(Buffer.from(image.data, "base64")), { width: 1280, height: 320 });
 });
 
 for (const raw of [false, true]) {
@@ -305,7 +351,7 @@ test("a failed capture releases resizing and does not poison the next capture", 
   const next = host.screenshot();
   await nextStarted;
   wc.captures[1].resolve();
-  assert.match(Buffer.from((await next).data, "base64").toString(), /^fixture-image:/);
+  assert.ok(fixtureSize(Buffer.from((await next).data, "base64")).width > 0);
 });
 
 for (const raw of [false, true]) {
@@ -317,7 +363,7 @@ for (const raw of [false, true]) {
     const setTimeout = globalThis.setTimeout;
     let expire;
     globalThis.setTimeout = (callback, delay, ...args) => {
-      assert.equal(delay, 30_000);
+      assert.ok(delay > 0 && delay <= (raw ? 30_000 : 10_000));
       expire = () => callback(...args);
       return 1;
     };
@@ -325,7 +371,7 @@ for (const raw of [false, true]) {
     const failed = assert.rejects(
       capture(),
       (error) => {
-        assert.match(error.message, /browser screenshot timed out after 30000ms/);
+        assert.match(error.message, raw ? /browser screenshot timed out after 30000ms/ : /screenshot.*10000ms.*deadline/);
         assert.equal(error.code, "TIMEOUT");
         return true;
       },
@@ -340,7 +386,7 @@ for (const raw of [false, true]) {
     const next = capture();
     await nextStarted;
     wc.captures[1].resolve();
-    assert.match(Buffer.from((await next).data, "base64").toString(), /^fixture-image:/);
+    assert.ok(fixtureSize(Buffer.from((await next).data, "base64")).width > 0);
   });
 }
 
@@ -440,7 +486,7 @@ test("capture completion after native guest destruction preserves the original c
   wc.close();
   resize(900, 620);
   wc.captures[0].resolve();
-  assert.match(Buffer.from((await capture).data, "base64").toString(), /^fixture-image:/);
+  assert.ok(fixtureSize(Buffer.from((await capture).data, "base64")).width > 0);
   host.dispose();
 });
 
@@ -473,4 +519,102 @@ test("page-local viewport work restores throttling and resizing on failure", asy
     bounds: { x: 0, y: 0, width: 1200, height: 900 } });
   resize(920, 610);
   assert.deepEqual(wc.viewport, { width: 920, height: 610 });
+});
+
+for (const raw of [false, true]) {
+  for (const fail of [false, true]) {
+    test(`${raw ? "raw CDP" : "browser screenshot"} wakes hidden frames only for the ${fail ? "failed" : "successful"} capture`, async (t) => {
+      const { host, wc } = await harness(t);
+      host.setChromeSurface(null);
+      const started = once(wc, "capture-start");
+      const capture = raw
+        ? host.cdpCommand("Page.captureScreenshot", { format: "png" }, "session")
+        : host.screenshot({}, "session");
+      const result = fail ? assert.rejects(capture, /fixture failure/) : capture;
+      await started;
+      const subscribedDuringCapture = wc.frameSubscribed;
+      if (fail) wc.captures[0].reject(new Error("fixture failure"));
+      else wc.captures[0].resolve();
+      await result;
+      assert.equal(subscribedDuringCapture, true, "idle hidden Chromium surfaces need a scoped frame subscriber");
+      assert.equal(wc.frameSubscribed, false, "do not keep rendering frames after capture settles");
+      assert.equal(wc.throttled, true);
+    });
+  }
+}
+
+test("hidden capture waits for the first compositor frame before issuing CDP", async (t) => {
+  const { host, wc } = await harness(t);
+  wc.autoFrame = false;
+  const capture = host.screenshot();
+  await new Promise(resolve => setImmediate(resolve));
+  const capturesBeforeFrame = wc.captures.length;
+  wc.frameCallback();
+  await new Promise(resolve => setImmediate(resolve));
+  wc.captures[0].resolve();
+  await capture;
+  assert.equal(capturesBeforeFrame, 0, "a subscription alone does not establish compositor readiness");
+  assert.equal(wc.frameSubscribed, false);
+});
+
+test("missing first frame releases the subscription and allows a subsequent capture", async (t) => {
+  const { host, wc } = await harness(t);
+  wc.autoFrame = false;
+  const originalTimeout = globalThis.setTimeout;
+  const timers = [];
+  globalThis.setTimeout = (callback, delay, ...args) => {
+    assert(delay > 0 && delay <= 10_000);
+    timers.push(() => callback(...args));
+    return timers.length;
+  };
+  t.after(() => { globalThis.setTimeout = originalTimeout; });
+  const failed = assert.rejects(host.screenshot(), error => error.code === "TIMEOUT");
+  await new Promise(resolve => setImmediate(resolve));
+  for (const expire of timers) expire();
+  await failed;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(wc.frameSubscribed, false, "timed-out readiness must not leave frame production enabled");
+  assert.equal(wc.captures.length, 0, "no pixel capture should run without a first frame");
+  wc.autoFrame = true;
+  const started = once(wc, "capture-start");
+  const next = host.screenshot();
+  await started;
+  wc.captures[0].resolve();
+  await next;
+  assert.equal(wc.frameSubscribed, false);
+});
+
+test("raw CDP first-frame readiness and pixel capture share one deadline", async (t) => {
+  const { host, wc } = await harness(t);
+  wc.autoFrame = false;
+  const originalNow = Date.now;
+  const originalTimeout = globalThis.setTimeout;
+  let now = originalNow();
+  const delays = [];
+  Date.now = () => now;
+  globalThis.setTimeout = (_callback, delay) => { delays.push(delay); return delays.length; };
+  t.after(() => { Date.now = originalNow; globalThis.setTimeout = originalTimeout; });
+  const request = host.cdpCommand("Page.captureScreenshot", { format: "png" });
+  await new Promise(resolve => setImmediate(resolve));
+  now += 12_000;
+  wc.frameCallback();
+  await new Promise(resolve => setImmediate(resolve));
+  wc.captures[0].resolve();
+  await request;
+  assert.deepEqual(delays, [30_000, 18_000]);
+});
+
+test("raw CDP first-frame timeout reports its own 30-second budget", async (t) => {
+  const { host, wc } = await harness(t);
+  wc.autoFrame = false;
+  const originalTimeout = globalThis.setTimeout;
+  let expire;
+  globalThis.setTimeout = callback => { expire = callback; return 1; };
+  t.after(() => { globalThis.setTimeout = originalTimeout; });
+  const failed = assert.rejects(host.cdpCommand("Page.captureScreenshot", { format: "png" }), /browser screenshot timed out after 30000ms/);
+  await new Promise(resolve => setImmediate(resolve));
+  expire();
+  await failed;
+  assert.equal(wc.frameSubscribed, false);
+  assert.equal(wc.captures.length, 0);
 });

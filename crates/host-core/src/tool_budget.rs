@@ -3,18 +3,29 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::file_batches::{BatchCall, FileBatches};
+use crate::file_resources::listings::{ListingCache, ListingSession};
 use crate::file_resources::FileResources;
 use tokio::sync::Notify;
 
 pub const MAX_IN_FLIGHT_TOOLS: usize = 16;
 pub const MAX_IN_FLIGHT_SHELL: usize = 4;
+/// Keep read/search fan-out bounded so delegated work cannot monopolize the
+/// host's shared tool capacity.
 pub const MAX_IN_FLIGHT_READS: usize = 8;
-pub const MAX_IN_FLIGHT_MUTATIONS: usize = 2;
+/// Traversals share the read budget. Keep half the slots for direct reads and
+/// half the normal session share for other work (including Bash and plugins).
+const MAX_IN_FLIGHT_SEARCHES: usize = MAX_IN_FLIGHT_READS / 2;
+const MAX_IN_FLIGHT_SEARCHES_PER_SESSION: usize = MAX_IN_FLIGHT_PER_SESSION / 2;
+/// Bound concurrent disk writers while preserving room for other tool classes.
+pub const MAX_IN_FLIGHT_MUTATIONS: usize = 4;
 pub const MAX_IN_FLIGHT_MUTATIONS_PER_SESSION: usize = 1;
-const MAX_IN_FLIGHT_COORDINATED_MUTATIONS_PER_SESSION: usize = 2;
+const MAX_IN_FLIGHT_COORDINATED_MUTATIONS_PER_SESSION: usize = 4;
 pub const MAX_IN_FLIGHT_PLUGINS: usize = 4;
 pub const MAX_IN_FLIGHT_PER_SESSION: usize = 4;
 pub const MAX_QUEUED_TOOLS: usize = 64;
+/// Leave one execution wave of queue space for non-search calls. Count only
+/// ungranted waiters, since a granted permit already counts as active work.
+const MAX_QUEUED_SEARCHES: usize = MAX_QUEUED_TOOLS - MAX_IN_FLIGHT_TOOLS;
 /// How long a call waits for execution capacity before admission fails. A call
 /// waits here after the permission gate and before it runs, so the transport
 /// deadline has to carry it too. Mirrored by `TOOL_QUEUE_WAIT_MS` in
@@ -25,6 +36,7 @@ const QUEUE_WAIT: Duration = Duration::from_millis(TOOL_QUEUE_WAIT_MS);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolClass {
     Read,
+    Search,
     Mutation,
     Shell,
     Plugin,
@@ -33,7 +45,8 @@ enum ToolClass {
 impl ToolClass {
     fn from_name(tool_name: &str) -> Self {
         match tool_name {
-            "Read" | "Glob" | "Grep" => Self::Read,
+            "Read" => Self::Read,
+            "Glob" | "Grep" => Self::Search,
             "Write" | "Edit" => Self::Mutation,
             "Bash" => Self::Shell,
             _ => Self::Plugin,
@@ -69,6 +82,15 @@ pub struct ToolPermit {
     request: Request,
     pub wait_ms: u64,
     pub initial_wait_reason: &'static str,
+}
+
+impl ToolPermit {
+    pub(crate) fn listing_session(&self) -> ListingSession<'_> {
+        ListingSession {
+            cache: &self.budget.listings,
+            id: &self.request.session_id,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -189,6 +211,7 @@ impl Request {
 #[derive(Default)]
 struct SessionUsage {
     active: usize,
+    searches: usize,
     mutations: usize,
     conservative_mutations: usize,
     /// Of `active`, calls rooted in a subagent's own worktree.
@@ -207,7 +230,7 @@ struct WaitingRequest {
 #[derive(Default)]
 struct BudgetState {
     active: usize,
-    classes: [usize; 4],
+    classes: [usize; 5],
     sessions: HashMap<String, SessionUsage>,
     waiting: VecDeque<WaitingRequest>,
     queued: usize,
@@ -225,6 +248,7 @@ impl ToolClass {
     fn limit(self) -> usize {
         match self {
             Self::Read => MAX_IN_FLIGHT_READS,
+            Self::Search => MAX_IN_FLIGHT_SEARCHES,
             Self::Mutation => MAX_IN_FLIGHT_MUTATIONS,
             Self::Shell => MAX_IN_FLIGHT_SHELL,
             Self::Plugin => MAX_IN_FLIGHT_PLUGINS,
@@ -233,6 +257,30 @@ impl ToolClass {
 }
 
 impl BudgetState {
+    fn reads(&self) -> usize {
+        self.classes[ToolClass::Read as usize] + self.classes[ToolClass::Search as usize]
+    }
+
+    fn session_held(&self, request: &Request) -> bool {
+        !request.own_worktree
+            && (self.exclusive.contains(&request.session_id)
+                || self.exclusive_pending.contains_key(&request.session_id))
+    }
+
+    // Stop refilling borrowed slots until the session can admit a waiting
+    // shell/plugin. A class cap or a worktree hold may still block that call
+    // independently, in which case lending capacity remains useful.
+    fn can_lend(&self, session: &str) -> bool {
+        !self.waiting.iter().any(|entry| {
+            let prior = &entry.request;
+            !entry.granted
+                && prior.session_id == session
+                && matches!(prior.class, ToolClass::Shell | ToolClass::Plugin)
+                && self.classes[prior.class as usize] < prior.class.limit()
+                && !self.session_held(prior)
+        })
+    }
+
     fn wait_reason(&self, request: &Request) -> &'static str {
         if let Some(resources) = &request.resources {
             if request
@@ -266,17 +314,25 @@ impl BudgetState {
         }
         if self.active >= MAX_IN_FLIGHT_TOOLS
             || self.classes[request.class as usize] >= request.class.limit()
+            || (matches!(request.class, ToolClass::Read | ToolClass::Search)
+                && self.reads() >= MAX_IN_FLIGHT_READS)
         {
             return false;
         }
-        if !request.own_worktree
-            && (self.exclusive.contains(&request.session_id)
-                || self.exclusive_pending.contains_key(&request.session_id))
-        {
+        if self.session_held(request) {
             return false;
         }
         self.sessions.get(&request.session_id).is_none_or(|usage| {
-            usage.active < MAX_IN_FLIGHT_PER_SESSION
+            // File workers in a delegated turn share the parent's session. They
+            // may borrow otherwise idle slots, but never more than half the Host.
+            let ceiling = match request.class {
+                ToolClass::Read | ToolClass::Search | ToolClass::Mutation => MAX_IN_FLIGHT_READS,
+                ToolClass::Shell | ToolClass::Plugin => MAX_IN_FLIGHT_PER_SESSION,
+            };
+            usage.active < ceiling
+                && (usage.active < MAX_IN_FLIGHT_PER_SESSION || self.can_lend(&request.session_id))
+                && (request.class != ToolClass::Search
+                    || usage.searches < MAX_IN_FLIGHT_SEARCHES_PER_SESSION)
                 && (request.class != ToolClass::Mutation
                     || if request.coordinated_mutation() {
                         usage.conservative_mutations == 0
@@ -298,6 +354,9 @@ impl BudgetState {
         self.classes[request.class as usize] += 1;
         let usage = self.sessions.entry(request.session_id.clone()).or_default();
         usage.active += 1;
+        if request.class == ToolClass::Search {
+            usage.searches += 1;
+        }
         if request.class == ToolClass::Mutation {
             usage.mutations += 1;
             if !request.coordinated_mutation() {
@@ -329,6 +388,9 @@ impl BudgetState {
             .get_mut(&request.session_id)
             .expect("admitted tool owns session capacity");
         usage.active -= 1;
+        if request.class == ToolClass::Search {
+            usage.searches -= 1;
+        }
         if request.class == ToolClass::Mutation {
             usage.mutations -= 1;
             if !request.coordinated_mutation() {
@@ -344,11 +406,23 @@ impl BudgetState {
     }
 
     fn dispatch(&mut self) {
-        // Scan the bounded queue in arrival order. A blocked class/session
-        // must not prevent unrelated runnable work from using spare capacity.
+        self.dispatch_waiters(false);
+        if self.queued != 0 {
+            self.dispatch_waiters(true);
+        }
+    }
+
+    fn dispatch_waiters(&mut self, allow_borrow: bool) {
+        // FIFO among eligible waiters. Fill normal shares before lending slots;
+        // never overtake a conflicting file or a source-order predecessor.
         for index in 0..self.waiting.len() {
             let entry = &self.waiting[index];
             if entry.granted
+                || (!allow_borrow
+                    && self
+                        .sessions
+                        .get(&entry.request.session_id)
+                        .is_some_and(|usage| usage.active >= MAX_IN_FLIGHT_PER_SESSION))
                 || !self.can_admit(&entry.request)
                 || !self.can_pass_waiters(&entry.request, index)
             {
@@ -461,6 +535,7 @@ impl Drop for QueueGuard {
 #[derive(Clone, Default)]
 pub struct ToolBudget {
     state: Arc<Mutex<BudgetState>>,
+    pub(crate) listings: ListingCache,
     /// Woken whenever a session's last tool finishes or an exclusive permit
     /// drops, for `acquire_session_exclusive`.
     released: Arc<Notify>,
@@ -600,7 +675,15 @@ impl ToolBudget {
                 });
             }
             let queue_depth = state.queued + 1;
-            if queue_depth > MAX_QUEUED_TOOLS {
+            if queue_depth > MAX_QUEUED_TOOLS
+                || (request.class == ToolClass::Search
+                    && state
+                        .waiting
+                        .iter()
+                        .filter(|entry| !entry.granted && entry.request.class == ToolClass::Search)
+                        .count()
+                        >= MAX_QUEUED_SEARCHES)
+            {
                 return Err(AdmissionError::QueueFull { queue_depth });
             }
             let id = state.next_id;
@@ -672,7 +755,7 @@ impl ToolBudget {
             queued: state.queued,
             total: MAX_IN_FLIGHT_TOOLS,
             shell: state.classes[ToolClass::Shell as usize],
-            reads: state.classes[ToolClass::Read as usize],
+            reads: state.reads(),
             mutations: state.classes[ToolClass::Mutation as usize],
             plugins: state.classes[ToolClass::Plugin as usize],
         }

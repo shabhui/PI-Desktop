@@ -1,5 +1,59 @@
 use super::{json, truncate_display_text, Value};
 
+const METADATA_BUDGET: usize = 64 * 1024;
+
+fn fits(value: &Value, budget: &mut usize) -> bool {
+    let size = match value {
+        Value::String(text) => text.len().saturating_add(2),
+        Value::Number(_) => 24,
+        _ => 5,
+    };
+    let Some(remaining) = budget.checked_sub(size) else {
+        return false;
+    };
+    *budget = remaining;
+    match value {
+        Value::Array(items) => items.iter().all(|item| fits(item, budget)),
+        Value::Object(items) => items.iter().all(|(key, item)| {
+            *budget = budget.saturating_sub(key.len() + 3);
+            fits(item, budget)
+        }),
+        _ => true,
+    }
+}
+
+pub(super) fn bound_metadata(record: &mut super::MessageRecord) {
+    if let Some(fields) = record.meta.as_mut().and_then(Value::as_object_mut) {
+        for key in ["providerReplay", "modelSystem"] {
+            let mut budget = METADATA_BUDGET;
+            if fields
+                .get(key)
+                .is_some_and(|value| !fits(value, &mut budget))
+            {
+                if key == "modelSystem" {
+                    fields.insert(key.to_string(), json!({"version":1}));
+                } else {
+                    fields.remove(key);
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn bound_checkpoint(record: &mut super::CompactionRecord) {
+    record.retained_tail = None;
+    record.summary = truncate_display_text(std::mem::take(&mut record.summary), METADATA_BUDGET).0;
+    for field in [&mut record.details, &mut record.usage] {
+        let mut budget = METADATA_BUDGET;
+        if field
+            .as_ref()
+            .is_some_and(|value| !fits(value, &mut budget))
+        {
+            *field = None;
+        }
+    }
+}
+
 fn identifier(value: &Value) -> Option<&str> {
     value
         .as_str()

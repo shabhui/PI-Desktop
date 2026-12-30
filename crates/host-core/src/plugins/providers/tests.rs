@@ -454,6 +454,7 @@ fn a_user_row_is_never_adopted_or_removed() {
             supported_thinking_levels: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
         },
     )
@@ -506,6 +507,7 @@ fn the_user_path_refuses_a_plugin_owned_row() {
             supported_thinking_levels: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             enabled: None,
         },

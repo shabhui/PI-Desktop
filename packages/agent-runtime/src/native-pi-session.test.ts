@@ -825,9 +825,15 @@ describe("native fork children", () => {
       await expect.poll(() => service.status(child.id).status.isRunning).toBe(false);
       const after = readFileSync(childPath, "utf8");
       expect(after.startsWith(childBytes)).toBe(true);
-      expect(after.match(/follow-up/g)).toHaveLength(1);
-      expect(after.match(/fixture reply/g)).toHaveLength(1);
       const reopened = SessionManager.open(childPath);
+      // System context can quote the same text in project instructions.
+      // Count persisted messages, including any off-branch duplicate writes.
+      const savedMessages = reopened.getEntries()
+        .filter((entry) => entry.type === "message")
+        .filter((entry) => entry.message.role !== "system");
+      expect(savedMessages).toHaveLength(3);
+      expect(savedMessages[1].message).toMatchObject({ role: "user", content: [{ type: "text", text: "follow-up" }] });
+      expect(savedMessages[2].message).toMatchObject({ role: "assistant", content: [{ type: "text", text: "fixture reply" }] });
       const branch = reopened.getBranch().filter((entry) => entry.type === "message");
       const visibleBranch = branch.filter((entry) => entry.message.role !== "system");
       expect(visibleBranch.map((entry) => entry.message.role)).toEqual(["user", "user", "assistant"]);

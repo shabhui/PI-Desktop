@@ -1,4 +1,7 @@
-import { CODEX_CONTEXT_STRATEGY, DEFAULT_CONTEXT_STRATEGY, pluginStrategyKey, type AppSettings } from "@pi-desktop/shared";
+import {
+  CODEX_CONTEXT_STRATEGY, DEFAULT_CONTEXT_STRATEGY, THINKING_LEVELS,
+  isCompactionThinkingLevel, pluginStrategyKey, type AppSettings,
+} from "@pi-desktop/shared";
 import { useTranslation } from "react-i18next";
 import { SettingsMenuSelect, type MenuSelectOption } from "../../../components/settings/SettingsMenuSelect";
 import { useAppStore } from "../../../stores/app-store";
@@ -26,6 +29,19 @@ export function ContextStrategySettings({ settings, saveSettings }: {
       <SettingsRow title={t("settings.contextStrategy")} description={t("settings.contextStrategyDesc")}>
         <SettingsMenuSelect label={t("settings.contextStrategy")} value={value} options={options}
           onChange={(contextStrategy) => void saveSettings({ contextStrategy })} />
+      </SettingsRow>
+      <SettingsRow title={t("settings.compactionThinkingLevel")} description={t("settings.compactionThinkingLevelDesc")}>
+        <SettingsMenuSelect
+          label={t("settings.compactionThinkingLevel")}
+          value={settings.compactionThinkingLevel ?? "auto"}
+          options={[
+            { id: "auto", label: t("settings.compactionThinkingAuto") },
+            ...THINKING_LEVELS.map(level => ({ id: level, label: level })),
+          ]}
+          onChange={(compactionThinkingLevel) => {
+            if (isCompactionThinkingLevel(compactionThinkingLevel)) void saveSettings({ compactionThinkingLevel });
+          }}
+        />
       </SettingsRow>
     </SettingsCard>
   );

@@ -84,20 +84,15 @@ export function latestTurnContextInspector(
   const compactedContextTokens = usagePredatesCompaction
     ? compaction?.contextTokens
     : undefined;
-  const windowModel = compactedContextTokens !== undefined
-    ? compaction?.providerId && compaction.modelId
+  // Usage describes the last request; capacity describes the next one.
+  const windowModel = currentModel?.providerId && currentModel.modelId
+    ? currentModel
+    : compactedContextTokens !== undefined && compaction?.providerId && compaction.modelId
       ? compaction
-      : currentModel?.providerId && currentModel.modelId
-        ? currentModel
-        : latestUsageMessage
-    : latestUsageMessage;
-  const current = currentModel?.providerId && currentModel.modelId
-    ? resolveContextCapacity(currentModel.providerId, currentModel.modelId, providerModels, providers, liveContextWindows)
-    : undefined;
-  const previousModelCapacity = resolveContextCapacity(
+      : latestUsageMessage;
+  const capacity = resolveContextCapacity(
     windowModel?.providerId, windowModel?.modelId, providerModels, providers, liveContextWindows,
   );
-  const capacity = current && (current.capped || previousModelCapacity?.capped) ? current : previousModelCapacity;
   const effectiveContextWindow = capacity?.effectiveWindow;
 
   const { entries } = getTranscriptProjection(messages, compactions);

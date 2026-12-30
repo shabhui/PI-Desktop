@@ -212,6 +212,16 @@ vendor key would be ambiguous, the option uses a unique provider display name;
 if the names also collide, it uses the stored provider id so no configured
 provider disappears from the picker.
 
+Saving provider/model configuration refreshes the credential-free subagent
+catalog in already-open Sidecars. Catalog keys are display/tool-schema hints
+only: Desktop Main freshly authorizes explicit cross-definition overrides at
+dispatch using the requesting session and current opt-in. A definition's private
+primary/fallback pins remain usable by that definition but do not grant another
+definition selection rights. Catalog-only changes reuse an otherwise unchanged
+Agent; changes to resolved definition bindings still affect launch matching.
+The configured-model picker refreshes in place through the existing provider
+refresh path, including while its menu stays open.
+
 The sheet also offers an ordered **Fallback models** list using that same
 configured-model picker. Users can add, move up/down, or remove alternatives.
 Already-selected models are excluded from the add menu. Saved-row display
@@ -346,6 +356,15 @@ current default, so it stops following Settings. The Composer never treats a
 `supportsReasoning: false` or empty thinking-level snapshot as authoritative
 when the selected catalog/binding model exposes levels, so a mid-turn thinking
 or model pick cannot collapse the menu to Off-only.
+
+Session-list capability projection reuses a result only within one refresh,
+keyed by the exact stored provider/model pair. Each refresh reads the current
+provider bindings and defaults again; binding edits, provider removal or
+disablement, and default changes cannot inherit a previous refresh's answer.
+Every returned session retains its own fields and detached thinking-level list.
+Native and remote session rows retain their existing capability ownership, and
+running session IDs are read from the current Main state after asynchronous
+list reads settle. No durable session or cross-refresh capability cache is added.
 
 ## 5. Capability warnings
 

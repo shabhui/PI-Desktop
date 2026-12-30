@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type {
   AppSettings,
@@ -294,6 +294,86 @@ export function ContextUsageDisplayRow({
         ]}
         label={t("settings.contextUsageDisplay")}
       />
+    </SettingsRow>
+  );
+}
+
+export function SettingsNumberRow({
+  limit, min, max, title, description, invalidMessage, saveError, isValid, onSave,
+}: {
+  limit: number;
+  min: number;
+  max: number;
+  title: string;
+  description: string;
+  invalidMessage: string;
+  saveError: string;
+  isValid: (value: number) => boolean;
+  onSave: (value: number) => Promise<void>;
+}) {
+  const [draft, setDraft] = useState(String(limit));
+  const [error, setError] = useState<"invalid" | "save" | null>(null);
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const errorId = useId();
+
+  useEffect(() => { setDraft(String(limit)); setError(null); }, [limit]);
+
+  const commit = async () => {
+    if (savingRef.current) return;
+    const next = Number(draft);
+    if (!draft.trim() || !isValid(next)) {
+      setError("invalid");
+      return;
+    }
+    setError(null);
+    setDraft(String(next));
+    if (next === limit) return;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      await onSave(next);
+    } catch {
+      setDraft(String(limit));
+      setError("save");
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  };
+
+  return (
+    <SettingsRow
+      title={title}
+      description={description}
+      detail={error ? (
+        <span id={errorId} role="alert">
+          {error === "invalid" ? invalidMessage : saveError}
+        </span>
+      ) : undefined}
+    >
+      <div className="settings-number-control">
+        <Input
+          type="number"
+          min={min}
+          max={max}
+          step={1}
+          inputMode="numeric"
+          value={draft}
+          disabled={saving}
+          aria-label={title}
+          aria-invalid={error === "invalid"}
+          aria-describedby={error ? errorId : undefined}
+          onChange={(event) => { setDraft(event.target.value); setError(null); }}
+          onBlur={() => void commit()}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              event.currentTarget.blur();
+            }
+          }}
+        />
+      </div>
     </SettingsRow>
   );
 }

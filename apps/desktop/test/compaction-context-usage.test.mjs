@@ -117,15 +117,32 @@ test("compacted context uses the checkpoint model after the historical model is 
   assert.equal(inspector.usage, historicalUsage);
 });
 
-test("legacy compactions can use the current exact model while request usage keeps its model", () => {
+test("the current model owns capacity while the last request still owns usage", () => {
   const messages = [message("a1", "assistant", { providerId: "p", modelId: "m", usage })];
   const configured = [{ id: "p", models: [{ id: "m", contextWindow: 100_000 }, { id: "current", contextWindow: 1_000_000 }] }];
   const current = { providerId: "p", modelId: "current" };
   const before = latestTurnContextInspector(messages, {}, configured, [], current);
-  assert.equal(before.contextWindow, 100_000);
+  assert.equal(before.contextWindow, 1_000_000);
+  assert.equal(before.usage, usage);
+  assert.equal(composerContextUsage(before).remainingTokens, 918_000);
+  assert.equal(latestTurnContextInspector(messages, {}, configured, []).contextWindow, 100_000);
   const after = latestTurnContextInspector(messages, {}, configured, [mark("a1", { contextTokens: 20_619 })], current);
   assert.equal(after.contextWindow, 1_000_000);
   assert.equal(after.usage, usage);
+});
+
+test("switching to a 312K Magpie route replaces even a checkpoint's old million-token denominator", () => {
+  const messages = [message("a1", "assistant", { providerId: "p", modelId: "old", usage })];
+  const configured = [{ id: "p", models: [{ id: "old", contextWindow: 1_050_000 }] },
+    { id: "magpie", models: [{ id: "group/back", contextWindow: 1_050_000 }] }];
+  const current = { providerId: "magpie", modelId: "group/back" };
+  const models = { magpie: [{ ...current, magpieContextWindow: 312_000 }] };
+  const checkpoint = mark("a1", { contextTokens: 21_000, providerId: "p", modelId: "old" });
+  for (const marks of [[], [checkpoint]]) {
+    const inspector = latestTurnContextInspector(messages, models, configured, marks, current);
+    assert.equal(inspector.contextWindow, 312_000);
+    assert.equal(composerContextUsage(inspector).remainingTokens, marks.length ? 291_000 : 230_000);
+  }
 });
 
 test("unknown compacted model capacity remains an explicit estimate without borrowing another route", () => {

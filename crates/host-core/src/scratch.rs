@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 /// Stale scratch dirs older than this are removed by the startup sweep even
 /// if their session still exists (spec 03-tools-and-permissions §scratch).
@@ -23,6 +23,11 @@ pub(crate) fn safe_session_id(session_id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+/// Reserved tombstone names are owned by the session cleanup supervisor.
+pub(crate) fn is_pending_removal(name: &str) -> bool {
+    crate::session_cleanup::is_pending_removal(name)
+}
+
 pub fn base_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("scratch")
 }
@@ -33,6 +38,10 @@ pub fn session_dir(data_dir: &Path, session_id: &str) -> Option<PathBuf> {
         return None;
     }
     Some(base_dir(data_dir).join(session_id))
+}
+
+pub fn retire_session_dir(data_dir: &Path, session_id: &str) {
+    crate::session_cleanup::retire(&base_dir(data_dir), session_id);
 }
 
 pub fn ensure_directory(path: &Path) -> std::io::Result<bool> {
@@ -73,61 +82,12 @@ pub fn ensure_directory(path: &Path) -> std::io::Result<bool> {
     Ok(true)
 }
 
-const PENDING_REMOVAL_PREFIX: &str = ".pending-removal-";
-static REMOVAL_SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-pub fn retire_session_dir(data_dir: &Path, session_id: &str) {
-    let Some(dir) = session_dir(data_dir, session_id) else {
+/// Detach any owned tree under its parent and queue it for serialized removal.
+pub(crate) fn retire_owned_directory(dir: &Path) {
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name().and_then(|name| name.to_str())) else {
         return;
     };
-    retire_owned_directory(&dir);
-}
-
-pub(crate) fn retire_owned_directory(dir: &Path) {
-    if !dir.parent().is_some_and(|parent| {
-        std::fs::symlink_metadata(parent).is_ok_and(|metadata| metadata.is_dir())
-    }) {
-        return;
-    }
-    if !std::fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.is_dir()) {
-        return;
-    }
-    let pending = dir.with_file_name(format!("{PENDING_REMOVAL_PREFIX}{}", uuid::Uuid::new_v4()));
-    // Detach the old directory before a worker can touch it or its name can be reused.
-    match std::fs::rename(dir, &pending) {
-        Ok(()) => schedule_removal(pending),
-        Err(error) => {
-            tracing::warn!(%error, "could not detach session directory")
-        }
-    }
-}
-
-fn schedule_removal(path: PathBuf) {
-    tokio::spawn(async move {
-        let _slot = REMOVAL_SLOT.lock().await;
-        if let Err(error) = tokio::task::spawn_blocking(move || {
-            let started = std::time::Instant::now();
-            match std::fs::remove_dir_all(&path) {
-                Ok(()) => tracing::info!(
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    "session scratch cleanup completed"
-                ),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    tracing::warn!(path = %path.display(), %error, "scratch cleanup failed")
-                }
-            }
-        })
-        .await
-        {
-            tracing::warn!(%error, "session scratch cleanup task failed");
-        }
-    });
-}
-
-pub(crate) fn is_pending_removal(name: &str) -> bool {
-    name.strip_prefix(PENDING_REMOVAL_PREFIX)
-        .is_some_and(|suffix| uuid::Uuid::parse_str(suffix).is_ok())
+    crate::session_cleanup::retire(parent, name);
 }
 
 /// Remove a session's scratch directory (idempotent, best-effort).
@@ -146,40 +106,13 @@ pub fn remove_session_dir(data_dir: &Path, session_id: &str) {
 /// untouched for more than MAX_AGE. Covers every path that skipped the
 /// regular per-session cleanup (crash, force-quit, external db edits).
 pub fn sweep(data_dir: &Path, live_session_ids: &HashSet<String>) {
-    let base = base_dir(data_dir);
-    let Ok(entries) = std::fs::read_dir(&base) else {
-        return;
-    };
-    let now = SystemTime::now();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if is_pending_removal(&name) && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
-            schedule_removal(path);
-            continue;
-        }
-        let stale = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|mtime| now.duration_since(mtime).ok())
-            .map(|age| age > MAX_AGE)
-            .unwrap_or(false);
-        if live_session_ids.contains(&name) && !stale {
-            continue;
-        }
-        if let Err(error) = std::fs::remove_dir_all(&path) {
-            tracing::warn!(path = %path.display(), %error, "scratch sweep failed");
-        }
-    }
+    crate::session_cleanup::sweep(&base_dir(data_dir), live_session_ids, Some(MAX_AGE));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session_cleanup::{is_pending_removal, REMOVAL_SLOT};
     use tempfile::tempdir;
 
     #[test]
@@ -243,7 +176,7 @@ mod tests {
     async fn sweep_resumes_detached_scratch_after_restart() {
         let root = tempdir().unwrap();
         let pending =
-            base_dir(root.path()).join(format!("{PENDING_REMOVAL_PREFIX}{}", uuid::Uuid::new_v4()));
+            base_dir(root.path()).join(format!(".pending-removal-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&pending).unwrap();
         std::fs::write(pending.join("leftover"), "data").unwrap();
         sweep(root.path(), &HashSet::new());
@@ -256,8 +189,8 @@ mod tests {
         .unwrap();
     }
 
-    #[test]
-    fn sweep_removes_orphans_keeps_live() {
+    #[tokio::test]
+    async fn sweep_removes_orphans_keeps_live() {
         let dir = tempdir().unwrap();
         let live = session_dir(dir.path(), "live").unwrap();
         let orphan = session_dir(dir.path(), "orphan").unwrap();

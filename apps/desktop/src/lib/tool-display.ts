@@ -48,7 +48,19 @@ function compact(value: string, limit = 220) {
 export function formatToolValue(value: unknown): string {
   if (typeof value === "string") return value;
   try {
-    return JSON.stringify(value, null, 2);
+    return JSON.stringify(value, function replaceImageData(key, item) {
+      if (
+        key === "data" &&
+        typeof item === "string" &&
+        this &&
+        typeof this === "object" &&
+        (this.type === "image" ||
+          (typeof this.mimeType === "string" && this.mimeType.toLowerCase().startsWith("image/")))
+      ) {
+        return `[image data omitted from display; ${item.length} base64 chars]`;
+      }
+      return item;
+    }, 2);
   } catch {
     return String(value);
   }

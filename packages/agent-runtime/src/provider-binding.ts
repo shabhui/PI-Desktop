@@ -35,6 +35,7 @@ import {
   OPENCODE_GO_API_STYLE,
   OPENCODE_GO_BASE_URL,
   canonicalEndpointUrl,
+  magpieGateway,
   resolveApiStyle,
   normalizeApiStyle,
   resolveNativeWebSearch,
@@ -46,7 +47,13 @@ import {
 } from "@pi-desktop/shared";
 import { genericModelConfig } from "./model-capabilities.js";
 import { sessionAffinityCompat } from "./session-affinity.js";
+import { hajimiGeminiApi } from "./hajimi-gemini.js";
+import { magpieRequestGates } from "./magpie-sync.js";
 import type { ModelConfig } from "./thinking-level.js";
+import {
+  configureProviderRequestLimit,
+  limitProviderStreams,
+} from "./provider-request-concurrency.js";
 
 export type RuntimeProviderConfig = {
   id: string;
@@ -64,6 +71,11 @@ export type RuntimeProviderConfig = {
   supportedThinkingLevels: ThinkingLevel[];
   /** Effective Pi model metadata resolved by Electron main. */
   modelConfig?: ModelConfig;
+  /** Provider-row request ceiling; absent means unlimited. */
+  maxConcurrentRequests?: number;
+  /** Host timestamp used to reject stale cross-session provider snapshots. */
+  updatedAt?: string;
+  magpieWindow?: import("@pi-desktop/shared").MagpieWindow;
   /**
    * Optional outbound HTTP headers. Empty/absent keeps adapter defaults.
    * Injected last via a fetch wrapper so Codex/Anthropic cannot overwrite them.
@@ -162,6 +174,12 @@ export function providerRequestFetch(
  * back to OpenAI Chat Completions, the pre-apiStyle behavior. */
 export function apiBindingForStyle(apiStyle?: string): ApiBinding {
   switch (apiStyle) {
+    case "hajimi_gemini":
+      return {
+        api: "openai-completions",
+        adapter: hajimiGeminiApi,
+        defaultBaseUrl: "https://apikey.casa/v1",
+      };
     case OPENCODE_GO_API_STYLE:
       return {
         api: "openai-completions",
@@ -226,10 +244,23 @@ export function providerRequestKey(provider: RuntimeProviderConfig): string {
  * wire protocol (see #105, #1310).
  */
 export function apiBindingForProviderModel(provider: RuntimeProviderConfig): ApiBinding {
-  return apiBindingForStyle(providerRequestTransport(provider).apiStyle);
+  const transport = providerRequestTransport(provider);
+  const binding = apiBindingForStyle(transport.apiStyle);
+  // Only the explicit profile receives the selected account's non-secret scope.
+  return transport.apiStyle === "hajimi_gemini"
+    ? { ...binding, adapter: () => hajimiGeminiApi(provider.id) }
+    : binding;
 }
 
 function providerRequestTransport(provider: RuntimeProviderConfig) {
+  const transport = provider.modelConfig?.magpieTransport;
+  if (transport?.modelId === provider.modelId) {
+    const gateway = magpieGateway(provider.name, provider.baseUrl, provider.id);
+    if (gateway) {
+      const version = transport.apiStyle === "google_generative_ai" ? "v1beta" : "v1";
+      return { apiStyle: transport.apiStyle, baseUrl: `${gateway.route}/${version}` };
+    }
+  }
   const modelStyle = resolveApiStyle(provider.modelConfig?.api);
   const resolvedProviderStyle = resolveApiStyle(provider.apiStyle);
   const providerStyle = resolvedProviderStyle ?? (provider.apiStyle ? normalizeApiStyle(provider.apiStyle) : undefined);
@@ -258,9 +289,11 @@ function providerRequestTransport(provider: RuntimeProviderConfig) {
   // it cannot silently retarget that request. Other providers may use a
   // compatible model-level pin, such as OpenCode Go's Responses route (#105),
   // but foreign catalog protocols must not replace the provider's wire style.
-  const apiStyle = customEndpoint
-    ? provider.apiStyle ?? modelStyle
-    : (openCodeCatalogRoute || isCompatible ? modelStyle : undefined) ?? provider.apiStyle;
+  const apiStyle = provider.apiStyle === "hajimi_gemini"
+    ? provider.apiStyle
+    : customEndpoint
+      ? provider.apiStyle ?? modelStyle
+      : (openCodeCatalogRoute || isCompatible ? modelStyle : undefined) ?? provider.apiStyle;
   const baseUrl = openCodeCatalogRoute && catalogBaseUrl
     ? catalogBaseUrl
     : provider.baseUrl ?? provider.modelConfig?.baseUrl ?? apiBindingForStyle(apiStyle).defaultBaseUrl;
@@ -353,13 +386,28 @@ function requiresAdaptiveThinking(
   );
 }
 
+export function supportsNativeAudio(provider: RuntimeProviderConfig): boolean {
+  if (providerRequestTransport(provider).apiStyle !== "google_generative_ai") return false;
+  const route = provider.modelConfig?.magpieTransport;
+  if (route?.modelId === provider.modelId && route.apiStyle === "google_generative_ai" &&
+      magpieGateway(provider.name, provider.baseUrl, provider.id)) {
+    return route.audioInput ?? true;
+  }
+  return provider.modelConfig?.modalities?.input.includes("audio") === true;
+}
+
+export function supportsNativeVideo(provider: RuntimeProviderConfig): boolean {
+  return providerRequestTransport(provider).apiStyle === "google_generative_ai" &&
+    provider.modelConfig?.modalities?.input.includes("video") === true;
+}
+
 export function buildProviderModel(
   provider: RuntimeProviderConfig,
 ): Model<Api> {
   const binding = apiBindingForProviderModel(provider);
   const catalog = provider.modelConfig;
   const catalogModel = catalog
-    ? (({ source: _source, transcriptBinding: _transcriptBinding, supportsReasoningEffort: _supportsReasoningEffort, nativeCost, ...model }) => ({
+    ? (({ source: _source, transcriptBinding: _transcriptBinding, magpieTransport: _magpieTransport, supportsReasoningEffort: _supportsReasoningEffort, nativeCost, ...model }) => ({
         ...model,
         ...(nativeCost ? { cost: nativeCost } : {}),
       }))(catalog)
@@ -462,6 +510,10 @@ export function buildProviderModel(
   );
   return {
     ...catalogModel,
+    // Pi's Google adapter uses its binary content block for Gemini inlineData.
+    ...((supportsNativeVideo(provider) || supportsNativeAudio(provider)) && !catalogModel.input.includes("image")
+      ? { input: [...catalogModel.input, "image" as const] }
+      : {}),
     ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
     id: provider.modelId,
     api: binding.api,
@@ -486,19 +538,44 @@ export function buildProviderModel(
   } as Model<Api>;
 }
 
+type ProviderApi = ProviderStreams | Partial<Record<Api, ProviderStreams>>;
+
+function isProviderStreams(api: ProviderApi): api is ProviderStreams {
+  return "stream" in api && typeof api.stream === "function";
+}
+
+function limitProviderApi(provider: RuntimeProviderConfig, api: ProviderApi): ProviderApi {
+  const extraGates = magpieRequestGates(provider);
+  if (isProviderStreams(api)) return limitProviderStreams(provider.id, api, extraGates);
+  return Object.fromEntries(
+    Object.entries(api).flatMap(([apiName, streams]) =>
+      streams ? [[apiName, limitProviderStreams(provider.id, streams, extraGates)]] : [],
+    ),
+  ) as Partial<Record<Api, ProviderStreams>>;
+}
+
 /** Account-local operation registry. Vendor identity stays internal; auth stays row-scoped. */
 export function createAccountModels(
   provider: RuntimeProviderConfig,
   operations: Pick<Parameters<typeof createProvider>[0], "models" | "api" | "images" | "classifiers">,
 ): Models {
+  configureProviderRequestLimit(
+    provider.id,
+    provider.maxConcurrentRequests,
+    provider.updatedAt,
+  );
   const models = createModels({ authContext: { env: async () => undefined, fileExists: async () => false } });
   const providerId = provider.extensionAgentKey ? provider.id : (provider.vendorKey?.trim() || provider.id);
+  const providerApi = operations.api
+    ? limitProviderApi(provider, operations.api)
+    : undefined;
   models.setProvider(createProvider({
     id: providerId,
     name: provider.name,
     baseUrl: provider.baseUrl,
     ...operations,
     models: operations.models.map((model) => ({ ...model, provider: providerId })),
+    ...(providerApi ? { api: providerApi } : {}),
     auth: {
       apiKey: {
         name: `${provider.name} credential`,

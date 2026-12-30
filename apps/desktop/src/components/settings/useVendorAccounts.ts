@@ -221,6 +221,7 @@ export function useVendorAccounts() {
         defaultModelId: form.modelId.trim(),
         models: form.models,
         headers: form.headers,
+        maxConcurrentRequests: form.maxConcurrentRequests,
       });
       if (settings?.defaultProviderId === provider.id) {
         await api.setSettings({

@@ -284,6 +284,25 @@ async fn a_vanished_subagent_folder_keeps_and_reattaches_its_branch() {
     assert_eq!(read(&env.session_root.join("g.txt")), "committed");
 }
 
+#[tokio::test]
+async fn resume_repairs_a_stale_git_backlink_without_discarding_files() {
+    let env = env().await;
+    let path = env.create("chain-a").await;
+    let row = env.row("chain-a").await.unwrap();
+    let admin = registered_worktree_admin(&row).unwrap();
+    fs::write(
+        admin.join("gitdir"),
+        path.join("old-location/.git").to_string_lossy().as_bytes(),
+    )
+    .unwrap();
+    fs::write(path.join("pending.txt"), "unsaved work").unwrap();
+    assert!(!verified_scoped_worktree(&row));
+
+    assert_eq!(env.create("chain-a").await, path);
+    assert!(verified_scoped_worktree(&row));
+    assert_eq!(read(&path.join("pending.txt")), "unsaved work");
+}
+
 /// A long parent tool (for example a test run in Bash) never blocks the
 /// subagent: after a bounded wait it merges holding only the write permit.
 #[tokio::test]

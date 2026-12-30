@@ -40,6 +40,8 @@ export type ProviderPublic = {
   maxOutputTokens?: number;
   /** Sampling temperature override (provider default when absent). */
   temperature?: number;
+  /** Maximum concurrent model requests for this provider row; absent is unlimited. */
+  maxConcurrentRequests?: number;
   /**
    * Owning plugin id when the row came from `contributes.providers`. Absent for
    * a row the user created. A plugin-owned row is read-only in Settings: the
@@ -87,6 +89,8 @@ export type ProviderCreateInput = {
   maxOutputTokens?: number;
   /** Sampling temperature override; on update, 0 clears the override. */
   temperature?: number;
+  /** Maximum concurrent model requests for this provider row; 0 clears on update. */
+  maxConcurrentRequests?: number;
 };
 
 export type ProviderUpdateInput = Partial<ProviderCreateInput> & {

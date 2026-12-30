@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import test from "node:test";
 import { register } from "node:module";
 import { dirname, join } from "node:path";
@@ -360,4 +362,33 @@ test("a resolved reference keeps the message text untouched", async () => {
     content,
   });
   assert.equal(content, `see ${formatSessionLink("session-a")}`);
+});
+
+test("a full link exports every snapshot page separately in the recipient scratch directory", async (t) => {
+  const scratchDir = await mkdtemp(join(tmpdir(), "pi-session-link-"));
+  t.after(() => rm(scratchDir, { recursive: true, force: true }));
+  const host = {
+    async call(_, params) {
+      const end = params.messageBefore ?? 24;
+      const start = Math.max(0, end - params.messageLimit);
+      return { session: {
+        id: "old-session", title: "Old session", projectPath: PROJECT,
+        messageStart: start, messageEnd: end, messageRevision: "snapshot", hasMoreBefore: start > 0,
+        messages: Array.from({length: end - start}, (_, offset) => ({
+          id: `row-${start + offset}`, role: "user", content: `line ${start + offset}`,
+        })),
+      } };
+    },
+  };
+  const attachments = await resolveSessionReferences({
+    host, logger: silentLogger, sessionId: "new-session", scratchDir, projectPath: PROJECT,
+    content: formatSessionLink("old-session", true),
+  });
+  assert.match(attachments[0]?.text ?? "", /Complete conversation snapshot \(2 pages\)/);
+  const [directory] = await readdir(scratchDir);
+  const pages = (await readdir(join(scratchDir, directory))).sort();
+  assert.equal(pages.length, 2);
+  assert.match(await readFile(join(scratchDir, directory, pages[0]), "utf8"), /line 0/);
+  assert.match(await readFile(join(scratchDir, directory, pages[1]), "utf8"), /line 23/);
+  assert.doesNotMatch(attachments[0].text, /line 23/);
 });

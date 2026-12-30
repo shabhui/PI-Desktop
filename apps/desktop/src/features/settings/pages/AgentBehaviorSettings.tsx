@@ -7,13 +7,20 @@
  * presentation and composer input, which are now the Conversation
  * destination.
  */
-import type { AppSettings, GlobalPermissionMode } from "@pi-desktop/shared";
+import {
+  DEFAULT_STREAM_IDLE_SECONDS,
+  MAX_STREAM_IDLE_SECONDS,
+  isStreamIdleTimeoutSeconds,
+  type AppSettings,
+  type GlobalPermissionMode,
+} from "@pi-desktop/shared";
 import { useTranslation } from "react-i18next";
 import { Button, SegmentedControl, SettingsToggle } from "../../../components/ui";
 import { SettingsMenuSelect } from "../../../components/settings/SettingsMenuSelect";
 import { resolveSessionAutoArchiveDays, SESSION_AUTO_ARCHIVE_DAYS } from "../../../lib/session-auto-archive";
 import { ComputerUseSettings } from "../computer-use/ComputerUseSettings";
-import { CommandShellRow, SettingsCard, SettingsRow } from "../primitives";
+import { CommandShellRow, SettingsCard, SettingsNumberRow, SettingsRow } from "../primitives";
+import { SubagentConcurrencyRow } from "./SubagentConcurrencyRow";
 import { ProviderRetrySettings } from "./ProviderRetrySettings";
 
 export function AgentBehaviorSettings({
@@ -83,6 +90,7 @@ export function AgentBehaviorSettings({
       </SettingsCard>
 
       <SettingsCard title={t("settings.execution")}>
+        <SubagentConcurrencyRow settings={settings} saveSettings={saveSettings} />
         {settings.codemodeEnabled === true && (
           <SettingsRow title={t("settings.legacyAgentScripts")} description={t("settings.legacyAgentScriptsDesc")}>
             <Button variant="secondary" onClick={() => void saveSettings({ codemodeEnabled: false })}>
@@ -107,6 +115,17 @@ export function AgentBehaviorSettings({
             onChange={() => void saveSettings({ backgroundJobContinuationEnabled: settings.backgroundJobContinuationEnabled === false })}
           />
         </SettingsRow>
+        <SettingsNumberRow
+          title={t("settings.streamIdleTimeoutSeconds")}
+          description={t("settings.streamIdleTimeoutSecondsDesc")}
+          invalidMessage={t("settings.streamIdleTimeoutInvalid")}
+          saveError={t("settings.streamIdleTimeoutSaveError")}
+          limit={settings.streamIdleTimeoutSeconds ?? DEFAULT_STREAM_IDLE_SECONDS}
+          min={0}
+          max={MAX_STREAM_IDLE_SECONDS}
+          isValid={isStreamIdleTimeoutSeconds}
+          onSave={(streamIdleTimeoutSeconds) => saveSettings({ streamIdleTimeoutSeconds })}
+        />
         <SettingsRow
           title={t("settings.infiniteProviderRetry")}
           description={t("settings.infiniteProviderRetryDesc")}

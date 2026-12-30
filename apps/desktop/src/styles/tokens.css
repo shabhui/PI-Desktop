@@ -43,24 +43,24 @@
 :root[data-theme="dark"] {
   color-scheme: dark;
   --gray-0: #ffffff;
-  --gray-50: #f9f9f9;
-  --gray-75: #f3f3f3;
-  --gray-100: #ededed;
-  --gray-300: #afafaf;
-  --gray-500: #5d5d5d;
-  --gray-550: #4f4f4f;
-  --gray-600: #414141;
-  --gray-700: #303030;
-  --gray-750: #282828;
-  --gray-800: #212121;
-  --gray-900: #181818;
-  --gray-1000: #0d0d0d;
+  --gray-50: #f7f8fa;
+  --gray-75: #eff1f5;
+  --gray-100: #e5e8ef;
+  --gray-300: #a5adbd;
+  --gray-500: #697285;
+  --gray-550: #51596a;
+  --gray-600: #3a404e;
+  --gray-700: #282d38;
+  --gray-750: #1f232c;
+  --gray-800: #171a21;
+  --gray-900: #111318;
+  --gray-1000: #0b0d11;
   /* Neutral accent ramp (replaces legacy blue-* accent). */
-  --accent-50: #f3f3f3;
-  --accent-100: #ededed;
-  --accent-300: #afafaf;
+  --accent-50: #eff1f5;
+  --accent-100: #e5e8ef;
+  --accent-300: #a5adbd;
   --accent-400: #ffffff;
-  --accent-900: #303030;
+  --accent-900: #282d38;
 
   --ds-bg-primary: var(--gray-900);
   --ds-settings-rail-bg: var(--ds-bg-under);
@@ -75,22 +75,22 @@
   --ds-bg-secondary: var(--gray-800);
   --ds-bg-tertiary: var(--gray-750);
   --ds-bg-inset: var(--gray-1000);
-  --ds-bg-under: #000000;
+  --ds-bg-under: #090b0f;
   /*
    * The dock column and its raised header/chrome strips carry their own tokens
    * so a contributed theme can move them: before D419 the light values were
    * literals in work-panel.css, which no theme could reach.
    */
-  --ds-bg-dock: var(--ds-bg-secondary);
+  --ds-bg-dock: #14171d;
   --ds-bg-dock-raised: transparent;
   --ds-work-panel-card: color-mix(in oklab, var(--ds-bg-dock), var(--ds-text-primary) 7%);
   --ds-work-panel-card-shadow: 0 1px 4px #0002;
-  --ds-bg-elevated: color-mix(in oklab, var(--gray-800) 96%, transparent);
+  --ds-bg-elevated: color-mix(in oklab, var(--gray-800) 94%, transparent);
   --ds-bg-elevated-opaque: var(--gray-750);
   --ds-bg-hover: color-mix(in oklab, var(--gray-0) 6%, transparent);
   --ds-bg-active: color-mix(in oklab, var(--gray-0) 10%, transparent);
   /* Codex elevated-primary #212121f5 / color-mix(gray-800 96%, transparent) */
-  --ds-bg-composer: color-mix(in oklab, var(--gray-800) 96%, transparent);
+  --ds-bg-composer: color-mix(in oklab, var(--gray-800) 94%, var(--gray-750));
   /*
     macOS sidebar and boot-splash glass (chrome.css). The native sidebar
     vibrancy material carries the blur, so the renderer only adds a thin tint
@@ -124,21 +124,28 @@
     for floating layers — menus, dialogs, tooltips — where an edge is an
     elevation cue rather than a partition.
   */
-  --ds-tile: color-mix(in oklab, var(--gray-0) 3.5%, transparent);
-  --ds-tile-hover: color-mix(in oklab, var(--gray-0) 6%, transparent);
-  --ds-tile-deep: color-mix(in oklab, var(--gray-0) 8%, transparent);
+  --ds-tile: color-mix(in oklab, var(--gray-0) 4.2%, transparent);
+  --ds-tile-hover: color-mix(in oklab, var(--gray-0) 7.5%, transparent);
+  --ds-tile-deep: color-mix(in oklab, var(--gray-0) 10%, transparent);
   --ds-raised: var(--gray-750);
-  --ds-raised-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
-  --ds-accent: var(--gray-0);
-  --ds-accent-hover: var(--gray-100);
-  --ds-accent-soft: var(--gray-300);
+  --ds-raised-shadow: 0 2px 6px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --ds-accent: #f8fafc;
+  --ds-accent-hover: #e5e8ef;
+  --ds-accent-soft: #a5adbd;
+  --ds-main-ambient: radial-gradient(75% 42% at 50% 0%, color-mix(in oklab, #ffffff 3.2%, transparent), transparent 72%);
+  --ds-bubble-user-bg: color-mix(in oklab, var(--ds-text-primary) 9%, var(--ds-bg-secondary));
+  --ds-bubble-user-shadow: 0 1px 2px rgba(0, 0, 0, 0.24), inset 0 0 0 1px color-mix(in oklab, #ffffff 7%, transparent);
+  --ds-tab-active-bg: color-mix(in oklab, #ffffff 10%, transparent);
+  --ds-tab-active-shadow: 0 1px 3px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --ds-card-border: color-mix(in oklab, #ffffff 7%, transparent);
+  --ds-composer-ring: 0 0 0 1px color-mix(in oklab, #ffffff 9%, transparent);
   /* Focus rings / resize affordances. Tied to the accent so themes stay monochrome. */
   --ds-focus: var(--ds-accent);
   /* Cameras need the same dark modules on a light background in both themes. */
   --ds-qr-background: var(--gray-0);
   --ds-qr-foreground: var(--gray-1000);
   /* Settings fields and shared inset searches keep their built-in tones. */
-  --ds-settings-field-bg: #212121;
+  --ds-settings-field-bg: #171a21;
   --ds-settings-nav-active: color-mix(in oklab, var(--gray-0) 10%, transparent);
   --ds-field-inset-bg: color-mix(in oklab, var(--ds-text-primary) 5%, transparent);
   --ds-field-inset-focus-bg: color-mix(in oklab, var(--ds-text-primary) 7%, transparent);
@@ -201,13 +208,12 @@
   --ds-chip-hue-archive: #d4a373;
   --ds-chip-hue-sheet: #4ade80;
   --ds-chip-hue-plugin: #e2e8f0;
-  --ds-shadow-dialog: 0 16px 48px rgba(0, 0, 0, 0.55);
+  --ds-shadow-dialog: 0 20px 56px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(255, 255, 255, 0.06);
   --ds-shadow-model-menu: var(--ds-shadow-dialog);
   /* Codex --elevation-prominent (same stroke+lift in dark and light) */
-  --ds-elevation-stroke: 0 0 0 0.5px color-mix(in oklab, var(--gray-0) 12%, transparent);
-  /* D297: the composer lifts by shadow alone; the hairline stroke is gone. */
-  --ds-shadow-composer: 0 3px 7.5px #0000000a, 0 0 20px #0000000d;
-  --ds-bg-elevated-primary: color-mix(in oklab, var(--gray-800) 96%, transparent);
+  --ds-elevation-stroke: 0 0 0 0.5px color-mix(in oklab, var(--gray-0) 14%, transparent);
+  --ds-shadow-composer: 0 8px 28px rgba(0, 0, 0, 0.36), 0 1px 4px rgba(0, 0, 0, 0.24), inset 0 0 0 1px color-mix(in oklab, #ffffff 8%, transparent);
+  --ds-bg-elevated-primary: color-mix(in oklab, var(--gray-800) 94%, transparent);
   --ds-sidebar-width: clamp(240px, 275px, min(520px, calc(100vw - 320px)));
   /* Settings rail border-box width, including its 1px right border. The
    * settings drag band starts after the rail so the rail keeps a single
@@ -292,40 +298,46 @@
 :root[data-theme="light"] {
   color-scheme: light;
   /* Codex electron-light */
-  --ds-bg-primary: #ffffff;
-  --ds-settings-rail-bg: #f3f3f3;
-  --ds-bg-sidebar: var(--ds-settings-rail-bg, #f3f3f3);
-  --ds-bg-secondary: #f9f9f9;
-  --ds-bg-tertiary: #f3f3f3;
-  --ds-bg-inset: #ededed;
-  --ds-bg-under: #f9f9f9;
+  --ds-bg-primary: #fcfcfd;
+  --ds-settings-rail-bg: #f3f4f7;
+  --ds-bg-sidebar: var(--ds-settings-rail-bg, #f3f4f7);
+  --ds-bg-secondary: #f5f6f9;
+  --ds-bg-tertiary: #eceef3;
+  --ds-bg-inset: #e6e9f0;
+  --ds-bg-under: #f3f4f7;
   /* Dock column reads as quiet inset paper on the white chat pane (D419). */
-  --ds-bg-dock: #fafafa;
-  --ds-bg-dock-raised: #ffffff;
+  --ds-bg-dock: #f6f7fa;
+  --ds-bg-dock-raised: #fcfcfd;
   --ds-work-panel-card: var(--ds-bg-elevated-opaque);
   --ds-work-panel-card-shadow: 0 1px 2px #121d2910, 0 3px 12px #26364d08;
-  --ds-bg-elevated: color-mix(in oklab, #ffffff 70%, transparent);
+  --ds-bg-elevated: color-mix(in oklab, #ffffff 82%, transparent);
   --ds-bg-elevated-opaque: #ffffff;
-  --ds-bg-hover: color-mix(in oklab, #1a1c1f 5%, transparent);
-  --ds-bg-active: color-mix(in oklab, #1a1c1f 8%, transparent);
+  --ds-bg-hover: color-mix(in oklab, #15181e 5.5%, transparent);
+  --ds-bg-active: color-mix(in oklab, #15181e 9%, transparent);
   --ds-bg-composer: #ffffff;
-  --ds-sidebar-glass-tint: color-mix(in oklab, var(--ds-bg-sidebar) 55%, transparent);
-  --ds-sidebar-glass-sheen-top: color-mix(in oklab, #ffffff 45%, transparent);
-  --ds-sidebar-glass-sheen-bottom: color-mix(in oklab, #ffffff 30%, transparent);
-  --ds-bg-chip: color-mix(in oklab, #1a1c1f 4%, transparent);
-  --ds-text-primary: #1a1c1f;
-  --ds-text-secondary: color-mix(in oklab, #1a1c1f 74%, transparent);
-  --ds-text-muted: #5d5d5d;
-  --ds-text-faint: #afafaf;
-  --ds-border-default: color-mix(in oklab, #1a1c1f 8%, transparent);
-  --ds-border-subtle: color-mix(in oklab, #1a1c1f 5%, transparent);
-  --ds-border-strong: color-mix(in oklab, #1a1c1f 12%, transparent);
-  --ds-tile: color-mix(in oklab, #1a1c1f 3.5%, transparent);
-  --ds-tile-hover: color-mix(in oklab, #1a1c1f 6%, transparent);
-  --ds-tile-deep: color-mix(in oklab, #1a1c1f 8%, transparent);
+  --ds-sidebar-glass-tint: color-mix(in oklab, var(--ds-bg-sidebar) 58%, transparent);
+  --ds-sidebar-glass-sheen-top: color-mix(in oklab, #ffffff 50%, transparent);
+  --ds-sidebar-glass-sheen-bottom: color-mix(in oklab, #ffffff 34%, transparent);
+  --ds-bg-chip: color-mix(in oklab, #15181e 4.5%, transparent);
+  --ds-text-primary: #15181e;
+  --ds-text-secondary: color-mix(in oklab, #15181e 74%, transparent);
+  --ds-text-muted: #5b6270;
+  --ds-text-faint: #9aa2b1;
+  --ds-border-default: color-mix(in oklab, #15181e 8.5%, transparent);
+  --ds-border-subtle: color-mix(in oklab, #15181e 5.5%, transparent);
+  --ds-border-strong: color-mix(in oklab, #15181e 13%, transparent);
+  --ds-tile: color-mix(in oklab, #15181e 3.2%, transparent);
+  --ds-tile-hover: color-mix(in oklab, #15181e 5.8%, transparent);
+  --ds-tile-deep: color-mix(in oklab, #15181e 8.5%, transparent);
   --ds-raised: #ffffff;
-  --ds-raised-shadow: 0 1px 2px rgba(0, 0, 0, 0.1), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
-  /* Light theme accent inverts: dark ink on pale surfaces. */
+  --ds-raised-shadow: 0 2px 6px rgba(15, 23, 42, 0.08), 0 0 0 0.5px rgba(15, 23, 42, 0.06);
+  --ds-main-ambient: radial-gradient(75% 42% at 50% 0%, color-mix(in oklab, #15181e 2.2%, transparent), transparent 72%);
+  --ds-bubble-user-bg: #f1f3f8;
+  --ds-bubble-user-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), inset 0 0 0 1px color-mix(in oklab, #15181e 6%, transparent);
+  --ds-tab-active-bg: #ffffff;
+  --ds-tab-active-shadow: 0 1px 3px rgba(15, 23, 42, 0.08), 0 0 0 0.5px rgba(15, 23, 42, 0.06);
+  --ds-card-border: color-mix(in oklab, #15181e 7%, transparent);
+  --ds-composer-ring: 0 0 0 1px color-mix(in oklab, #15181e 10%, transparent);
   --ds-accent: #1a1c1f;
   --ds-accent-hover: #303030;
   --ds-accent-soft: #5d5d5d;
@@ -383,9 +395,8 @@
     0 8px 32px rgba(0, 0, 0, 0.1),
     0 2px 8px rgba(0, 0, 0, 0.06);
   --ds-elevation-stroke: 0 0 0 0.5px color-mix(in oklab, #1a1c1f 12%, transparent);
-  /* Codex elevation-prominent exact (same dark/light formula). */
-  --ds-shadow-composer: 0 3px 7.5px #0000000a, 0 0 20px #0000000d;
-  --ds-bg-elevated-primary: color-mix(in oklab, #ffffff 70%, transparent);
+  --ds-shadow-composer: 0 6px 24px rgba(15, 23, 42, 0.07), 0 1px 3px rgba(15, 23, 42, 0.05), 0 0 0 1px color-mix(in oklab, #15181e 7%, transparent);
+  --ds-bg-elevated-primary: color-mix(in oklab, #ffffff 82%, transparent);
 }
 
 @theme {

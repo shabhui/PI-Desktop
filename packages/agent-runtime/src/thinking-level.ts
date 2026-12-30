@@ -1,5 +1,6 @@
 import { clampThinkingLevel as clampPiThinkingLevel, type Api, type Model, type SimpleStreamOptions } from "@earendil-works/pi-ai";
 import type {
+  CatalogApiStyle,
   ModelCost,
   ModelExperimentalMetadata,
   ModelInterleaved,
@@ -25,6 +26,8 @@ export type ModelConfig = {
   source: "pi" | "models.dev" | "generic";
   /** Published identity before account endpoint or wire-model overrides. */
   transcriptBinding?: { modelId: string; api: string; baseUrl: string };
+  /** Runtime-only evidence from the selected Magpie route, independent of the published API. */
+  magpieTransport?: { modelId: string; apiStyle: CatalogApiStyle; audioInput?: boolean };
   inputLimits?: Model<Api>["inputLimits"];
   promptCache?: Model<Api>["promptCache"];
   samplingParams?: Model<Api>["samplingParams"];

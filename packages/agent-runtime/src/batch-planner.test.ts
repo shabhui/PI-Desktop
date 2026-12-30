@@ -106,6 +106,51 @@ describe("Host file batch bindings", () => {
     expect(calls.at(-1)?.method).toBe("tools.fileBatchAbandon");
   });
 
+  it("closes after an in-flight registration and never publishes its late ticket", async () => {
+    const { planner, host, register } = fixture();
+    await planner.negotiate(false);
+    const batch = {}, args = {}, events: string[] = [];
+    let respond!: () => void;
+    const gate = new Promise<void>(resolve => { respond = resolve; });
+    host.call = async <T>(method: string) => {
+      if (method === "tools.fileBatchRegister") {
+        await gate;
+        events.push("registered");
+        return { ticket: "late-ticket" } as T;
+      }
+      events.push(method);
+      return { ok: true } as T;
+    };
+    const registering = register(batch, args);
+    planner.settleBatch(batch);
+    respond();
+    await expect(registering).rejects.toMatchObject({ name: "AbortError" });
+    await planner.drain();
+    expect(events).toEqual(["registered", "tools.fileBatchClose"]);
+    expect(await planner.execute(args, async () => planner.ticket("call-0"))).toBeUndefined();
+  });
+
+  it("does not fall through to an unticketed write when the batch closes during sealing", async () => {
+    const { planner, host, register } = fixture();
+    await planner.negotiate(false);
+    const batch = {}, args = {};
+    await register(batch, args);
+    let seal!: () => void;
+    const gate = new Promise<void>(resolve => { seal = resolve; });
+    host.call = async <T>(method: string) => {
+      if (method === "tools.fileBatchSeal") await gate;
+      return { ok: true } as T;
+    };
+    const execute = vi.fn(async () => ({ content: [], details: {} }));
+    const tool: AgentTool = { name: "Write", label: "Write", description: "test", parameters: Type.Object({}), execute };
+    const writing = withBatchTurn(tool, planner).execute("call-0", args);
+    planner.settleBatch(batch);
+    seal();
+    await expect(writing).rejects.toMatchObject({ name: "AbortError" });
+    await planner.drain();
+    expect(execute).not.toHaveBeenCalled();
+  });
+
   it("keeps unrelated batches separate and makes batch cleanup idempotent", async () => {
     const { planner, register, calls } = fixture(); await planner.negotiate(false);
     const a = {}, b = {}, argsA = {}, argsB = {};
@@ -128,4 +173,66 @@ describe("Host file batch bindings", () => {
     expect(await Promise.all([first, second])).toEqual(["ticket-2", "ticket-3"]);
     expect(planner.ticket("call-0")).toBeUndefined();
   });
+  it("backpressures whole delegated batches and cancels a waiting batch before registration", async () => {
+    const { planner, calls } = fixture();
+    await planner.negotiate(false);
+    const register = (batch: object, size: number, signal?: AbortSignal) =>
+      planner.register(batch, {}, { ordinal: 0, toolCallId: "id", toolName: "Read", args: {} },
+        { size, signal });
+    const first = {}, next = {}, cancelled = new AbortController();
+    await register(first, 32);
+    const waiting = register(next, 6);
+    const aborted = register({}, 1, cancelled.signal);
+    await Promise.resolve();
+    expect(calls.filter(c => c.method === "tools.fileBatchRegister")).toHaveLength(1);
+    cancelled.abort();
+    await expect(aborted).rejects.toMatchObject({ name: "AbortError" });
+    planner.settleBatch(first);
+    await waiting;
+    expect(calls.filter(c => c.method === "tools.fileBatchRegister")).toHaveLength(2);
+    planner.settleBatch(next);
+    await planner.drain();
+  });
+
+  it("removes a closed delegate batch from the head of the window queue", async () => {
+    const { planner, calls } = fixture();
+    await planner.negotiate(false);
+    const register = (batch: object, size: number, id: string) => planner.register(batch, {}, {
+      ordinal: 0, toolName: "Read", toolCallId: id, args: {},
+    }, { size });
+    const held = {}, closing = {}, small = {};
+    await register(held, 31, "held");
+    const cancelled = register(closing, 32, "closing").catch(error => error.name);
+    const waiting = register(small, 1, "small");
+    planner.settleBatch(closing);
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const registered = calls.filter(c => c.method === "tools.fileBatchRegister");
+      expect(registered.map(c => c.params)).toMatchObject([{ toolCallId: "held" }, { toolCallId: "small" }]);
+    } finally {
+      planner.settleBatch(held);
+      await waiting;
+      planner.settleBatch(small);
+      await planner.drain();
+    }
+    expect(await cancelled).toBe("AbortError");
+  });
+
+  it("keeps batch cleanup below the eight-slot abort and permission reserve", async () => {
+    const { planner, register, host } = fixture();
+    await planner.negotiate(false);
+    const args = Array.from({ length: 16 }, () => ({}));
+    await Promise.all(args.map(a => register({}, a)));
+    let active = 0, peak = 0, total = 0;
+    host.call = async <T>() => {
+      peak = Math.max(peak, ++active);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      active--; total++;
+      return { ok: true } as T;
+    };
+    await Promise.all(args.map(a => planner.settle(a)));
+    expect(total).toBe(16);
+    expect(peak).toBeLessThanOrEqual(4);
+  });
+
 });

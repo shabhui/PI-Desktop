@@ -255,15 +255,68 @@ fn layout_cache_path(data_dir: &Path, session_id: &str) -> Result<PathBuf> {
     Ok(transcript_path(data_dir, session_id)?.with_extension("jsonl.layout"))
 }
 
+fn cached_layout(data_dir: &Path, session_id: &str) -> Option<Arc<TranscriptLayout>> {
+    layout_cache()
+        .lock()
+        .ok()?
+        .get(&layout_key(data_dir, session_id))
+        .cloned()
+}
+
+pub(super) fn fork_layout(data_dir: &Path, session_id: &str) -> Result<Arc<TranscriptLayout>> {
+    if let Some(cached) = cached_layout(data_dir, session_id) {
+        let path = transcript_path(data_dir, session_id)?;
+        if let Ok(metadata) = fs::metadata(&path) {
+            if metadata.len() >= cached.file_len
+                && cached.identity.is_available()
+                && file_identity(&path, &metadata) == cached.identity
+                && cached.modification_stamp.is_some()
+                && modification_stamp(&path, &metadata) == cached.modification_stamp
+            {
+                if metadata.len() == cached.file_len {
+                    return Ok(cached);
+                }
+                return Ok(Arc::new(scan_layout(&path, Arc::unwrap_or_clone(cached))?));
+            }
+        }
+    }
+    Ok(Arc::new(scan_current_file(data_dir, session_id)?))
+}
+
+pub(super) fn fork_is_current(
+    data_dir: &Path,
+    session_id: &str,
+    snapshot: &TranscriptLayout,
+    allow_append: bool,
+) -> Result<bool> {
+    let path = transcript_path(data_dir, session_id)?;
+    let metadata = match fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(snapshot.file_len == 0 && !snapshot.identity.is_available());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.len() < snapshot.file_len || file_identity(&path, &metadata) != snapshot.identity {
+        return Ok(false);
+    }
+    let stamp = modification_stamp(&path, &metadata);
+    if stamp.is_some() && stamp == snapshot.modification_stamp {
+        return Ok(true);
+    }
+    Ok(allow_append
+        && stamp.is_some()
+        && snapshot.append_lineage.is_some()
+        && cached_layout(data_dir, session_id).is_some_and(|current| {
+            current.modification_stamp == stamp && current.append_lineage == snapshot.append_lineage
+        }))
+}
+
 /// Return an up-to-date layout, reusing the process cache or a validated disk
 /// cache and scanning only the appended tail.
 pub(crate) fn session_layout(data_dir: &Path, session_id: &str) -> Result<Arc<TranscriptLayout>> {
     let key = layout_key(data_dir, session_id);
-    let cached = layout_cache()
-        .lock()
-        .ok()
-        .and_then(|guard| guard.get(&key).cloned())
-        .unwrap_or_default();
+    let cached = cached_layout(data_dir, session_id).unwrap_or_default();
     let layout = refresh_shared_layout(data_dir, session_id, cached)?;
     if let Ok(mut guard) = layout_cache().lock() {
         guard.insert(key, Arc::clone(&layout));
@@ -336,6 +389,28 @@ fn cache_rebuilt_layout(data_dir: &Path, session_id: &str, layout: &Arc<Transcri
     if let Err(error) = store_layout_cache(data_dir, session_id, layout) {
         tracing::warn!(%error, "failed to persist rebuilt transcript layout cache");
     }
+}
+
+pub(super) fn install_written_layout(
+    data_dir: &Path,
+    session_id: &str,
+    mut layout: TranscriptLayout,
+) -> Result<()> {
+    let path = transcript_path(data_dir, session_id)?;
+    let file = File::open(&path)?;
+    let metadata = file.metadata()?;
+    anyhow::ensure!(
+        metadata.len() == layout.file_len,
+        "transcript length changed"
+    );
+    layout.identity = opened_file_identity(&file, &metadata);
+    layout.modification_stamp = modification_stamp(&path, &metadata);
+    if layout.identity.is_available() && layout.modification_stamp.is_some() {
+        layout.append_lineage = Some(uuid::Uuid::new_v4());
+        layout.canonical_positions = OnceLock::new();
+        cache_rebuilt_layout(data_dir, session_id, &Arc::new(layout));
+    }
+    super::binary_integrity::appended(&path, file)
 }
 
 /// Refresh the supplied layout only after validating its file identity.

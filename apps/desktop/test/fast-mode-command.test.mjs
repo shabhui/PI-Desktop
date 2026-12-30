@@ -153,3 +153,49 @@ test("the Composer marks Fast only when the switch is on for an allowed model", 
   assert.equal(sessionFastModeActive(completions, "chat", { fastMode: true }), false);
   assert.equal(sessionFastModeActive(undefined, undefined, { fastMode: true }), false);
 });
+
+test("Magpie uses the selected model's advertised protocol for /fast and the Composer marker", async (t) => {
+  const gateway = { ...completions, id: "magpie", baseUrl: "https://relay.example/v1", models: [
+    { id: "group/fast", fastModeAllowed: true }, { id: "auto/other", fastModeAllowed: true },
+  ] };
+  const catalog = [
+    { providerId: gateway.id, modelId: "group/fast", magpieApiStyle: "responses" },
+    { providerId: gateway.id, modelId: "auto/other", magpieApiStyle: "anthropic_messages" },
+  ];
+  const { toasts, configures } = setup(t, { providers: [gateway], providerModels: { magpie: catalog },
+    sessions: [session(gateway, "group/fast")], activeSessionId: "s1" });
+  await runPaletteCommand("builtin.session.fast");
+  assert.equal(configures[0]?.fastMode, true);
+  assert.equal(toasts[0].message, en.chat.fastModeOnUsage);
+  assert.equal(sessionFastModeActive(gateway, "group/fast", { fastMode: true }, catalog), true);
+  assert.equal(sessionFastModeActive({ ...gateway, apiStyle: "responses" }, "auto/other", { fastMode: true }, catalog), false);
+  const ordinary = { ...gateway, id: "plain" };
+  assert.equal(sessionFastModeActive(ordinary, "group/fast", { fastMode: true },
+    [{ ...catalog[0], providerId: "plain" }]), false);
+});
+
+test("/fast refreshes a cold Magpie catalog and never toggles another session while waiting", async (t) => {
+  const gateway = { ...completions, id: "magpie", baseUrl: "https://relay.example/v1" };
+  const original = session(gateway, "chat");
+  const cold = { providerId: gateway.id, modelId: "chat" };
+  const warm = { ...cold, magpieApiStyle: "responses" };
+  const { configures } = setup(t, { providers: [gateway], providerModels: { magpie: [cold] },
+    sessions: [original], activeSessionId: original.id });
+  const load = t.mock.method(api, "listProviderModels", async () => ({ source: "remote", models: [warm] }));
+  await runPaletteCommand("builtin.session.fast");
+  assert.equal(load.mock.callCount(), 1);
+  assert.equal(configures[0]?.fastMode, true);
+  const oldLoad = useAppStore.getState().loadProviderModels;
+  try {
+    useAppStore.setState({ sessions: [original], providerModels: { magpie: [cold] },
+      loadProviderModels: async () => {
+        useAppStore.setState({ activeSessionId: "another", sessions: [{ ...original, id: "another" }],
+          providerModels: { magpie: [warm] } });
+      } });
+    await runPaletteCommand("builtin.session.fast");
+    assert.equal(useAppStore.getState().activeSessionId, "another");
+    assert.equal(configures.length, 1);
+  } finally {
+    useAppStore.setState({ loadProviderModels: oldLoad });
+  }
+});

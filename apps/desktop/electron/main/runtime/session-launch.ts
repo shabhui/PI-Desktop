@@ -9,8 +9,9 @@ import type { ModeCatalogService } from "./mode-catalog";
 import { legacyPtcResources } from "./legacy-ptc";
 import {
   capabilitiesFromModelConfig,
-  clampThinkingLevel,
+  createLaunchSecretLookup,
   loadCustomSystemPrompt,
+  subagentProviderPart,
   loadInstructionChain,
   loadSubagentDefinitions,
   modelConfigWithBinding,
@@ -23,12 +24,11 @@ import {
   type CommandShellCatalog,
   GEN_UI_DIRECTORY_NAME,
   acceptsCodemodePreference,
-  imageGenerationBindings,
   isAgentLikeMode,
   isCommandShellCatalog,
-  isImageOnlyChatModel,
   isLocalEngineBaseUrl,
   JEV_API_KEY_SECRET_REF,
+  magpieGateway,
   type McpServerRecord,
   type Mode,
   type ModeDefinition,
@@ -37,9 +37,11 @@ import {
   type ModelInfo,
   modelWireIdsEqual,
   normalizeMode,
+  normalizeSubagentConcurrencyLimit,
+  normalizeModelRequestSettings,
   type SessionThinkingLevel,
   ErrorCodes as SharedErrorCodes,
-  trustedExtensionAgentKeyFromProviderId,
+  type UserSkillRecord,
   type UserSubagentRecord,
 } from "@pi-desktop/shared";
 import { getActiveRemoteHostsBoot } from "../bootstrap/remote-hosts";
@@ -56,8 +58,8 @@ import { createUserSkillResolver } from "./user-skill-resolver";
 import { createSessionSkillScopes } from "./session-skill-scopes";
 import type { UserMcpRuntime } from "../user-mcp";
 import type { RuntimeState } from "./context";
-import { probeModelList } from "../model-discovery";
 import type { RuntimeProvider } from "./provider-catalog";
+import { probeModelList } from "../model-discovery";
 import { prepareExpertForTurnLaunch, type ExpertServices, type ExpertSidecarPayload } from "../experts/index";
 import { normalizeBaseMode, normalizeProviderRetryRules, type SessionExpertBinding } from "@pi-desktop/shared";
 
@@ -93,6 +95,7 @@ export type SessionLaunchRuntimeDependencies = {
     provider: RuntimeProvider,
     modelId: string,
     catalogModelConfig: Parameters<typeof modelConfigWithBinding>[0],
+    options?: { deferContextPercent?: boolean },
   ) => {
     modelConfig: ReturnType<typeof modelConfigWithBinding>;
     capabilities: ReturnType<typeof capabilitiesFromModelConfig>;
@@ -271,7 +274,6 @@ export function createSessionLaunchRuntime({
     if (!root) throw new Error("isolated worktree location unavailable");
     return root;
   }
-
   async function discoveredContextWindow(
     provider: RuntimeProvider,
     modelId: string,
@@ -284,7 +286,11 @@ export function createSessionLaunchRuntime({
     credential?: { apiKey?: string },
   ): Promise<number | undefined> {
     const baseUrl = (provider.baseUrl ?? "").trim().replace(/\/+$/, "");
-    if (isLocalEngineBaseUrl(baseUrl)) {
+    // Magpie agent routes are loopback too, but their window and per-model
+    // transport come from the Magpie resolver; a raw `/v1/models` probe would
+    // bypass the configured route.
+    const magpie = magpieGateway(provider.name, provider.baseUrl, provider.id);
+    if (!magpie && isLocalEngineBaseUrl(baseUrl)) {
       try {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 1_500);
@@ -312,6 +318,7 @@ export function createSessionLaunchRuntime({
         // Fall back to the cached discovery below.
       }
     }
+    if (magpie) return undefined;
     try {
       const { models } = await runtimeState.host!.call<{
         models: (Pick<ModelInfo, "modelId" | "discoveryState"> & { reportedContextWindow?: number })[];
@@ -334,7 +341,7 @@ export function createSessionLaunchRuntime({
   }
 
   const resolveSessionModel = createSessionModelResolver({ runtimeState, modelsDevCatalog, vendorOAuth,
-    bindingForModel, normalizeThinkingLevel, discoveredContextWindow });
+    bindingForModel, normalizeThinkingLevel, logger, discoveredContextWindow });
 
   async function resolveAgentRuntimeLaunch(
     sessionId: string,
@@ -365,7 +372,7 @@ export function createSessionLaunchRuntime({
     const commandShell = remoteWorkspace
       ? await remoteBoot!.workspaceCommandShell(remoteWorkspace.hostKey)
       : (await resolveEffectiveCommandShell()).effective!;
-    const { provider, providers, secret, modelId, baseUrl, apiStyle, storedModel, modelConfig, thinkingCapabilities, thinkingLevel } =
+    const { provider, providers, secret, modelId, baseUrl, apiStyle, storedModel, modelConfig, thinkingCapabilities, thinkingLevel, resolveEndpointModel, binding: { magpieWindow } } =
       await resolveSessionModel(sessionId, session, settings, overrides);
     const projectPath =
       typeof session.projectPath === "string" && session.projectPath.trim()
@@ -509,7 +516,7 @@ export function createSessionLaunchRuntime({
     if (catalog) {
       runtimeState.sidecar?.setRoleValidator(async (sessionId, expectedMode, role) => {
         const detail = await runtimeState.host?.call<{ session?: { mode?: string; projectPath?: string } }>(
-          "session.get", { id: sessionId, messageLimit: 1 },
+          "session.getMetadata", { id: sessionId },
         );
         if (!detail?.session || normalizeMode(detail.session.mode) !== expectedMode) return false;
         const saved = await legacyPtcResources(runtimeState.host, catalog, expectedMode, sessionId);
@@ -518,11 +525,13 @@ export function createSessionLaunchRuntime({
         return current.definitions.some(candidate => isDeepStrictEqual(candidate, role));
       });
     }
+    const getSecret = createLaunchSecretLookup(async id => id === provider.id
+      ? secret.value : (await runtimeState.host!.call<{ value?: string }>("providers.getSecret", { id })).value);
+    const sameParentModel = (id: string, model: string) => id === provider.id && modelWireIdsEqual(model, modelId);
     const subagentBindings = await resolveSubagentProviders({
       definitions: subagentCatalog.definitions,
       providers: providers.providers,
-      getSecret: async (id: string) =>
-        (await runtimeState.host!.call<{ value?: string }>("providers.getSecret", { id })).value,
+      getSecret,
       resolveVendorBinding: async (pinned, pinnedModelId) => {
         const vendor = await vendorOAuth.bindingFor(pinned.id, pinnedModelId);
         const row = providers.providers.find(candidate => candidate.id === pinned.id);
@@ -530,7 +539,7 @@ export function createSessionLaunchRuntime({
         return { ...vendor, modelConfig: effectiveSubagentModelConfig(row, pinnedModelId, vendor.modelConfig).modelConfig };
       },
       resolveModel: async (pinned, pinnedModelId) => {
-        if (pinned.id === provider.id && modelWireIdsEqual(pinnedModelId, modelId)) {
+        if (sameParentModel(pinned.id, pinnedModelId)) {
           return { modelConfig, capabilities: thinkingCapabilities };
         }
         const catalogModelConfig = catalogModelConfigFor(modelsDevCatalog, {
@@ -542,29 +551,29 @@ export function createSessionLaunchRuntime({
         });
         const configuredProvider = providers.providers.find(candidate => candidate.id === pinned.id);
         return configuredProvider
-          ? effectiveSubagentModelConfig(configuredProvider, pinnedModelId, catalogModelConfig)
+          ? effectiveSubagentModelConfig(configuredProvider, pinnedModelId, catalogModelConfig, { deferContextPercent: true })
           : {
               modelConfig: catalogModelConfig,
               capabilities: capabilitiesFromModelConfig(catalogModelConfig),
             };
       },
     });
-    // Delegation model catalog: every model binding flagged
-    // `availableForSubagents` is pre-resolved so the system prompt can list
-    // them and the parent agent can pass them to `Task.model` without an
-    // extra RPC round-trip. Statically pinned entries from definitions take
-    // precedence — they were resolved above with stricter diagnostics.
+    await Promise.all(Object.values(subagentBindings.providers).map(async (binding) => {
+      if (!binding.modelConfig || binding.authKind === OAUTH_AUTH_KIND || sameParentModel(binding.id, binding.modelId)) return;
+      const row = providers.providers.find((candidate) => candidate.id === binding.id);
+      binding.modelConfig = await resolveEndpointModel(
+        binding, binding.modelId, binding.modelConfig, row && bindingForModel(row, binding.modelId),
+      );
+      if (binding.modelConfig.magpieTransport) binding.apiStyle = binding.modelConfig.magpieTransport.apiStyle;
+    }));
+    // Advertise resolved opted-in bindings, but authorize overrides freshly
+    // in Main at dispatch. Definition pins remain independently resolved.
+    const enabledProviders = providers.providers.filter((row) => row.enabled);
     const subagentModelKeys: string[] = [];
-    for (const row of providers.providers) {
-      if (!row.enabled) continue;
+    for (const row of enabledProviders) {
       for (const binding of row.models ?? []) {
         if (!binding.availableForSubagents) continue;
-        let key = `${row.vendorKey ?? row.name}/${binding.id}`;
-        // Two provider rows can share a vendor alias. Opting in one row must
-        // not authorize the credential-bearing pin resolved from another row.
-        if (subagentBindings.providers[key]?.id && subagentBindings.providers[key].id !== row.id) {
-          key = `${row.id}/${binding.id}`;
-        }
+        const key = `${subagentProviderPart(row, enabledProviders)}/${binding.id}`;
         if (subagentBindings.providers[key]) {
           subagentModelKeys.push(key);
           continue; // already resolved, and independently opted in
@@ -573,12 +582,7 @@ export function createSessionLaunchRuntime({
         let apiKey = "";
         if (!isVendorAccount && row.authKind !== "none") {
           try {
-            apiKey =
-              (
-                await runtimeState.host!.call<{ value?: string }>("providers.getSecret", {
-                  id: row.id,
-                })
-              ).value ?? "";
+            apiKey = (await getSecret(row.id)) ?? "";
           } catch {
             continue; // skip if secret unavailable
           }
@@ -605,9 +609,14 @@ export function createSessionLaunchRuntime({
             modelId: binding.id,
           });
         }
-        const { modelConfig: mc, capabilities: caps } = row.id === provider.id && modelWireIdsEqual(binding.id, modelId)
+        const sameModel = sameParentModel(row.id, binding.id);
+        const effective = sameModel
           ? { modelConfig, capabilities: thinkingCapabilities }
-          : effectiveSubagentModelConfig(row, binding.id, catalogModelConfig);
+          : effectiveSubagentModelConfig(row, binding.id, catalogModelConfig, { deferContextPercent: !isVendorAccount });
+        const mc = !sameModel && effective.modelConfig && row.authKind !== OAUTH_AUTH_KIND
+          ? await resolveEndpointModel({ ...row, apiKey }, binding.id, effective.modelConfig, binding)
+          : effective.modelConfig;
+        const caps = effective.capabilities;
         subagentBindings.providers[key] = {
           id: row.id,
           name: row.name,
@@ -617,8 +626,14 @@ export function createSessionLaunchRuntime({
           apiKey,
           ...(row.authKind ? { authKind: row.authKind } : {}),
           ...(row.apiStyle ? { apiStyle: row.apiStyle } : {}),
+          ...(mc?.magpieTransport ? { apiStyle: mc.magpieTransport.apiStyle } : {}),
           ...optionalProviderHeaders(row.headers),
-          supportsReasoning: caps.supportsReasoning, supportedThinkingLevels: [...caps.supportedThinkingLevels],
+          ...(row.maxConcurrentRequests !== undefined
+            ? { maxConcurrentRequests: row.maxConcurrentRequests }
+            : {}),
+          ...(row.updatedAt ? { updatedAt: row.updatedAt } : {}),
+          supportsReasoning: caps.supportsReasoning,
+          supportedThinkingLevels: [...caps.supportedThinkingLevels],
           ...(mc ? { modelConfig: mc } : {}),
         };
         subagentModelKeys.push(key);
@@ -719,7 +734,9 @@ export function createSessionLaunchRuntime({
         ...(overrides.turnId ? { turnId: overrides.turnId } : {}),
         thinkingLevel,
         providerRetryRules: normalizeProviderRetryRules(settings.providerRetryRules),
+        ...normalizeModelRequestSettings(settings),
         infiniteProviderRetry: settings.infiniteProviderRetry === true,
+        maxSubagentConcurrency: normalizeSubagentConcurrencyLimit(settings.maxSubagentConcurrency),
         backgroundJobContinuationEnabled: settings.backgroundJobContinuationEnabled !== false && mode === "agent",
         // Honor `/fast` only for models allowed in settings (ADR 0334).
         fastMode: session.fastMode === true && storedModel?.fastModeAllowed === true,
@@ -755,8 +772,13 @@ export function createSessionLaunchRuntime({
           apiKey: secret.value || "",
           authKind: provider.authKind,
           extensionAgentKey: provider.extensionAgentKey,
-          apiStyle,
+          apiStyle: modelConfig.magpieTransport?.apiStyle ?? apiStyle,
           ...optionalProviderHeaders(provider.headers),
+          ...(provider.maxConcurrentRequests !== undefined
+            ? { maxConcurrentRequests: provider.maxConcurrentRequests }
+            : {}),
+          ...(provider.updatedAt ? { updatedAt: provider.updatedAt } : {}),
+          ...(magpieWindow ? { magpieWindow } : {}),
           supportsReasoning: thinkingCapabilities.supportsReasoning,
           supportsVision: visionFromModelConfig(modelConfig),
           supportedThinkingLevels: [...thinkingCapabilities.supportedThinkingLevels],
@@ -798,6 +820,7 @@ export function createSessionLaunchRuntime({
         subagents,
         subagentProviders: subagentBindings.providers,
         subagentModelKeys,
+        requireSubagentModelAuthorization: true,
       },
     };
   }

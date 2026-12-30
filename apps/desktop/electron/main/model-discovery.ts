@@ -20,12 +20,18 @@ import { fetchProviderMetadata } from "./provider-metadata-fetch.ts";
 import {
   discoveryProbeUrl,
   discoveryStyleForApiStyle,
+  magpieModelTransport,
+  magpieMedia,
+  type MagpieMedia,
+  type ModelInfo,
   type DiscoveryStyle,
 } from "@pi-desktop/shared";
 
 export type DiscoveredModel = {
   modelId: string;
   displayName: string;
+  magpieApiStyle?: ModelInfo["magpieApiStyle"];
+  magpieMedia?: MagpieMedia;
   /**
    * Capacity the service itself reported on its model-list row
    * (`context_window` / `context_length` / `inputTokenLimit` / …). Endpoint-
@@ -116,6 +122,7 @@ function reportedContextWindow(row: Record<string, unknown> | null): number | un
     "max_model_len",
     "context_window",
     "context_length",
+    "max_input_tokens",
     "inputTokenLimit",
     "contextWindow",
   ]);
@@ -192,10 +199,12 @@ export function normalizeModelList(
           : modelId;
       const contextWindow = reportedContextWindow(item);
       const maxTokens = reportedMaxTokens(item);
+      const transport = magpieModelTransport(item);
       return [
         {
           modelId,
           displayName,
+          ...(transport && item ? { magpieApiStyle: transport.apiStyle, magpieMedia: magpieMedia(item, transport.apiStyle) } : {}),
           ...(contextWindow !== undefined ? { contextWindow } : {}),
           ...(maxTokens !== undefined ? { maxTokens } : {}),
         },

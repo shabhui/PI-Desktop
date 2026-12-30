@@ -7,12 +7,30 @@ const getWorkspaceFileListing = vi.hoisted(() => vi.fn());
 
 vi.mock("./fs-index.js", () => ({ getWorkspaceFileListing }));
 
-import { resolveChatFileRef } from "./chat-ref-resolve.js";
+import { isChatRefOutsideRoots, resolveChatFileRef } from "./chat-ref-resolve.js";
 
 const roots: string[] = [];
 
 afterAll(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+it.runIf(process.platform === "win32")("opens mixed rooted drive references only at their exact location", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-rooted-drive-"));
+  roots.push(root);
+  const project = [{ path: root, name: "project", primary: true }];
+  const file = join(root, "reports #1", "100% [raw].md");
+  await mkdir(dirname(file));
+  await writeFile(file, "report");
+  for (const prefix of ["/", "\\"]) {
+    const ref = `${prefix}${root}/reports #1\\100% [raw].md:12:3`;
+    expect(await isChatRefOutsideRoots(ref, { project })).toBe(false);
+    expect(await resolveChatFileRef(ref, { project })).toMatchObject({
+      root: "workspace", absolutePath: file, matchedBy: "exact-absolute",
+    });
+    const missing = `${prefix}${root}/other/100% [raw].md`;
+    expect(await resolveChatFileRef(missing, { project })).toBeNull();
+  }
 });
 
 it("does not resolve a shorthand from an incomplete workspace listing", async () => {

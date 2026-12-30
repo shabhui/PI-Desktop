@@ -518,7 +518,21 @@
   Every version other than v11, whether older or newer, is rejected before the
   conversation surface becomes interactive, so Plan approval/state events and
   context checkpoints cannot be silently lost.
-- **Specs linked**: `03-runtime/05-host-core-rust.md`, `03-runtime/06-host-rpc-protocol.md`
+- **Startup cleanup isolation**: In a synthetic profile, seed an active scratch
+  tree, an expired live scratch tree, and orphan scratch/visualization/review
+  trees. Gate recursive removal at the filesystem boundary and verify protocol
+  v11 handshake and `settings.get` respond before releasing the gate. Repeat
+  separately for all three owned roots. With a large packaged fixture, verify
+  readiness while detached cleanup is still pending rather than merely raising
+  the RPC deadline. Preserve active scratch, age-independent live cards/review,
+  newly created session paths and reused old names. Interrupt cleanup and restart
+  to reclaim reserved trees, including partially deleted ones. Reject redirected
+  bases and session/tombstone entries without touching external marker files;
+  a failed session-list query must retire nothing. Rust regression coverage lives
+  in `rpc/session_deletion_tests.rs` and `session_cleanup/tests.rs`. Run packaged
+  verification only against isolated synthetic data, never the user's running
+  app or existing profile.
+- **Specs linked**: `03-runtime/05-host-core-rust.md`, `03-runtime/06-host-rpc-protocol.md`, `03-runtime/03-tools-and-permissions.md`
 - **Acceptance**: A (bridge normal)
 - **Milestone**: M1
 - **Status**: Automated (protocol smoke)
@@ -606,13 +620,33 @@
 
 ## E2E-032: Backend crash triggers supervised restart
 
-- **Preconditions**: App running; host-core and sidecar healthy.
-- **Steps**: 1) Kill the host-core (or sidecar) process externally. 2) Observe app behavior.
-- **Expected**: In-flight RPCs fail fast (no long hang); `hostStatus` shows degraded then restored; child restarts with backoff; after 3 failed restarts in 2 minutes the app stays degraded with a visible fatal status. Repeat the kill with the main window closed: the crash is still logged (with the child's last stderr lines), the child still restarts, and no unhandled renderer-send error appears — supervision is independent of a live window.
+- **Preconditions**: Isolated Desktop with healthy Host and Sidecar, two synthetic
+  sessions, and a deterministic local provider that can hold their replies open.
+- **Steps**: Start a turn in both sessions, keep one in the background, and kill
+  Host. Observe recovery and release both replies. Repeat with a Sidecar kill,
+  including a parked parent, then submit fresh prompts in both sessions. Delay
+  reconciliation status while a newer turn starts or the queried Sidecar retires.
+- **Expected**: In-flight RPCs fail fast; `hostStatus` degrades then restores and
+  only the failed child restarts with backoff. Host recovery preserves live turn
+  IDs. Sidecar recovery captures and settles all owned foreground/background
+  turns before restart, without replaying interrupted or paused execution.
+  Confirmed idle orphan owners finish as `aborted` / `HOST_UNAVAILABLE` with their
+  captured turn IDs. A live status keeps busy state; an invalid/failed read is
+  unknown, not idle. Changed Sidecars and newer turn generations invalidate stale
+  status replies, and start/terminal events supersede renderer reconciliation.
+  Both sessions can start new durable turns after recovery. After three failed
+  restarts in two minutes, remain degraded with visible fatal status. Repeat with
+  the main window closed: recovery still runs, logs the last stderr lines, and
+  emits no unhandled renderer-send error.
 - **Specs linked**: `03-runtime/07-process-model.md`
 - **Acceptance**: Quality (main path no crash)
 - **Milestone**: M5
-- **Status**: Automated (`scripts/e2e-supervision.mjs` — SIGKILL host-core, assert restart + healthy RPC)
+- **Status**: Existing Host restart probe: `scripts/e2e-supervision.mjs`.
+  `seven-area-main-wiring.test.mjs` covers captured settlement, invalid/failed
+  reads, and Sidecar/turn generation guards; `session-runtime-updates.test.mjs`
+  covers renderer reconciliation races. The added two-session Desktop journey,
+  exhausted-retry budget, and window-closed sequences remain documented, not
+  established by those focused regression commands.
 
 ## E2E-194: Broken stdout does not crash the main process
 

@@ -2,6 +2,8 @@ use super::*;
 use serde_json::json;
 use std::collections::BTreeMap;
 
+mod magpie;
+
 fn test_context() -> (tempfile::TempDir, Database, SecretStore) {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&dir.path().join("pi.sqlite")).unwrap();
@@ -30,6 +32,7 @@ fn switching_provider_to_no_auth_clears_its_api_key() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -61,6 +64,7 @@ fn switching_provider_to_no_auth_clears_its_api_key() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -110,6 +114,7 @@ fn reasoning_override_roundtrips_and_preserves_provider_config() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: Some(true),
             supported_thinking_levels: Some(vec!["off".into(), "high".into()]),
@@ -158,6 +163,7 @@ fn reasoning_override_roundtrips_and_preserves_provider_config() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: Some(false),
             supported_thinking_levels: Some(vec!["off".into(), "low".into()]),
@@ -210,6 +216,7 @@ fn reasoning_override_roundtrips_and_preserves_provider_config() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -253,6 +260,7 @@ fn model_bindings_roundtrip_and_legacy_model_migrates_on_read() {
                     supports_reasoning_effort: None,
                     supports_images: Some(true),
                     supports_documents: None,
+                    supports_video: Some(true),
                     available_for_subagents: Some(true),
                     native_web_search: None,
                     fast_mode_allowed: Some(true),
@@ -272,6 +280,7 @@ fn model_bindings_roundtrip_and_legacy_model_migrates_on_read() {
                     supports_reasoning_effort: None,
                     supports_images: None,
                     supports_documents: Some(false),
+                    supports_video: None,
                     available_for_subagents: None,
                     native_web_search: None,
                     fast_mode_allowed: None,
@@ -285,6 +294,7 @@ fn model_bindings_roundtrip_and_legacy_model_migrates_on_read() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -323,6 +333,7 @@ fn model_bindings_roundtrip_and_legacy_model_migrates_on_read() {
     // persisted, while "follow the catalog" stays absent instead of being
     // frozen into a false that a later catalog fix could not correct.
     assert_eq!(config["models"][0]["supportsImages"], true);
+    assert_eq!(config["models"][0]["supportsVideo"], true);
     assert_eq!(config["models"][0]["availableForSubagents"], true);
     assert!(config["models"][0].get("supportsDocuments").is_none());
     assert_eq!(config["models"][1]["supportsDocuments"], false);
@@ -357,6 +368,7 @@ fn model_bindings_roundtrip_and_legacy_model_migrates_on_read() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -395,6 +407,7 @@ fn binding_with_alias(id: &str, alias: Option<&str>) -> ModelBinding {
         supports_reasoning_effort: None,
         supports_images: None,
         supports_documents: None,
+        supports_video: None,
         available_for_subagents: None,
         native_web_search: None,
         fast_mode_allowed: None,
@@ -445,6 +458,7 @@ fn alias_survives_the_provider_config_round_trip() {
         &LimitOverrides {
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
         },
     )
@@ -479,6 +493,7 @@ fn empty_thinking_signature_binding_survives_provider_storage_round_trip() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -531,6 +546,7 @@ fn alias_survives_provider_create_and_update() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -558,6 +574,7 @@ fn alias_survives_provider_create_and_update() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -626,6 +643,7 @@ fn over_long_alias_leaves_stored_secrets_untouched() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -655,6 +673,7 @@ fn over_long_alias_leaves_stored_secrets_untouched() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -688,6 +707,7 @@ fn over_long_alias_leaves_stored_secrets_untouched() {
             supported_thinking_levels: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             enabled: None,
         },
@@ -724,6 +744,7 @@ fn over_long_alias_is_rejected_by_the_write_paths() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -751,6 +772,7 @@ fn over_long_alias_is_rejected_by_the_write_paths() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -776,6 +798,7 @@ fn over_long_alias_is_rejected_by_the_write_paths() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -809,6 +832,7 @@ fn limit_overrides_roundtrip_and_clear_with_zero() {
             context_window: Some(200_000),
             max_output_tokens: Some(32_000),
             temperature: Some(0.7),
+            max_concurrent_requests: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
         },
@@ -839,6 +863,7 @@ fn limit_overrides_roundtrip_and_clear_with_zero() {
             context_window: Some(131_072),
             max_output_tokens: None,
             temperature: Some(0.0),
+            max_concurrent_requests: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
             enabled: None,
@@ -872,6 +897,7 @@ fn provider_without_override_omits_reasoning_capability() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -906,6 +932,7 @@ fn thinking_levels_override_normalizes_and_can_clear() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: Some(true),
             supported_thinking_levels: Some(vec![
@@ -942,6 +969,7 @@ fn thinking_levels_override_normalizes_and_can_clear() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: Some(vec![]),
@@ -987,6 +1015,7 @@ fn discovered_models_are_cached_without_overwriting_user_rows() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -1099,6 +1128,7 @@ fn deleting_a_binding_and_saving_forgets_its_cached_parameters() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -1156,6 +1186,7 @@ fn deleting_a_binding_and_saving_forgets_its_cached_parameters() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -1200,6 +1231,7 @@ fn a_probe_answer_forgets_models_it_no_longer_publishes() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -1350,6 +1382,7 @@ fn changing_the_endpoint_forgets_the_discovered_answer() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -1401,6 +1434,7 @@ fn changing_the_endpoint_forgets_the_discovered_answer() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -1466,6 +1500,7 @@ fn an_oauth_credential_alone_makes_the_provider_ready() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -1509,6 +1544,7 @@ fn an_oauth_credential_alone_makes_the_provider_ready() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -1566,6 +1602,7 @@ fn a_provider_can_hold_both_an_api_key_and_a_vendor_account() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -1611,6 +1648,7 @@ fn blank_update(id: String) -> ProviderUpdateInput {
         headers: None,
         context_window: None,
         max_output_tokens: None,
+        max_concurrent_requests: None,
         temperature: None,
         supports_reasoning: None,
         supported_thinking_levels: None,
@@ -1642,6 +1680,7 @@ fn headers_roundtrip_migrate_user_agent_clear_and_reject() {
             ])),
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -1748,6 +1787,7 @@ fn binding_with_limits(id: &str, context_window: u32, max_tokens: u32) -> ModelB
         supports_reasoning_effort: None,
         supports_images: None,
         supports_documents: None,
+        supports_video: None,
         available_for_subagents: None,
         native_web_search: None,
         fast_mode_allowed: None,
@@ -1786,6 +1826,7 @@ fn a_stored_array_survives_an_entry_that_lost_a_field() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -1868,6 +1909,7 @@ fn degraded_model_array_cannot_be_overwritten_by_update() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -1955,6 +1997,7 @@ fn header_values_fold_fullwidth_and_reject_non_latin1() {
             headers: Some(headers),
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -1988,6 +2031,7 @@ fn header_values_fold_fullwidth_and_reject_non_latin1() {
             )])),
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -2087,6 +2131,7 @@ fn provider_api_keys_fold_fullwidth_on_write_and_read() {
             headers: None,
             context_window: None,
             max_output_tokens: None,
+            max_concurrent_requests: None,
             temperature: None,
             supports_reasoning: None,
             supported_thinking_levels: None,
@@ -2206,4 +2251,99 @@ fn reasoning_effort_override_survives_provider_create_update_and_read() {
             value
         );
     }
+}
+#[test]
+fn provider_request_concurrency_limit_roundtrips_updates_and_clears() {
+    let (_dir, db, secrets) = test_context();
+    let input: ProviderCreateInput = serde_json::from_value(json!({
+        "name": "Limited gateway",
+        "authKind": "none",
+        "defaultModelId": "model-a",
+        "maxConcurrentRequests": 2
+    }))
+    .unwrap();
+    let provider = create_provider(&db, &secrets, input).unwrap();
+    assert_eq!(
+        serde_json::to_value(&provider).unwrap()["maxConcurrentRequests"],
+        2
+    );
+
+    let stored: String = db
+        .conn()
+        .query_row(
+            "SELECT config_json FROM providers WHERE id = ?1",
+            params![provider.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stored).unwrap()["limits"]
+            ["maxConcurrentRequests"],
+        2
+    );
+    let future_revision = 2_000_000_000_000_i64;
+    db.conn()
+        .execute(
+            "UPDATE providers SET updated_at = ?2 WHERE id = ?1",
+            params![provider.id, future_revision],
+        )
+        .unwrap();
+
+    let updated = update_provider(
+        &db,
+        &secrets,
+        serde_json::from_value(json!({
+            "id": provider.id,
+            "maxConcurrentRequests": 4
+        }))
+        .unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&updated).unwrap()["maxConcurrentRequests"],
+        4
+    );
+    let updated_revision: i64 = db
+        .conn()
+        .query_row(
+            "SELECT updated_at FROM providers WHERE id = ?1",
+            params![provider.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(updated_revision > future_revision);
+
+    let cleared = update_provider(
+        &db,
+        &secrets,
+        serde_json::from_value(json!({
+            "id": provider.id,
+            "maxConcurrentRequests": 0
+        }))
+        .unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(serde_json::to_value(&cleared)
+        .unwrap()
+        .get("maxConcurrentRequests")
+        .is_none());
+
+    let cleared_revision: i64 = db
+        .conn()
+        .query_row(
+            "SELECT updated_at FROM providers WHERE id = ?1",
+            params![provider.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(cleared_revision > updated_revision);
+    let invalid: ProviderCreateInput = serde_json::from_value(json!({
+        "name": "Invalid limit",
+        "authKind": "none",
+        "maxConcurrentRequests": 257
+    }))
+    .unwrap();
+    assert!(create_provider(&db, &secrets, invalid).is_err());
 }

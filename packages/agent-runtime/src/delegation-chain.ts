@@ -42,15 +42,30 @@ export class DelegationChainRegistry {
   /** Merge restored archives without discarding live runs or their read budgets. */
   hydrateMissing(chains: DelegationChain[]): void {
     for (const chain of chains) {
-      if (!this.chains.has(chain.delegateSessionId)) this.install(chain);
+      const current = this.chains.get(chain.delegateSessionId);
+      if (!current) {
+        this.install(chain);
+      } else if (current.agentName === chain.agentName) {
+        this.install({
+          ...current,
+          toolCallIds: [...new Set([...chain.toolCallIds, ...current.toolCallIds])],
+          delegationIds: [...new Set([...chain.delegationIds, ...current.delegationIds])],
+          originalTask: chain.originalTask ?? current.originalTask,
+          readFiles: [...new Set([...chain.readFiles, ...current.readFiles])],
+          readLineCount: Math.max(chain.readLineCount, current.readLineCount),
+        });
+      }
     }
     this.evictOverflow();
   }
 
   lookup(delegationId: string): DelegationChain | undefined {
     const sessionId = this.byDelegationId.get(delegationId);
-    if (!sessionId) return undefined;
-    return this.chains.get(sessionId);
+    if (sessionId) return this.chains.get(sessionId);
+    const matches = [...this.chains.values()].filter(
+      (chain) => chain.delegateSessionId === delegationId || chain.toolCallIds.includes(delegationId),
+    );
+    return matches.length === 1 ? matches[0] : undefined;
   }
 
   resolveResume(options: {

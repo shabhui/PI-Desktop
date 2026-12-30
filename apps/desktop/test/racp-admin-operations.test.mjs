@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { glob, readFile, readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import test from "node:test";
 import { IPC, JEV_API_KEY_SECRET_REF, RACP_OPERATIONS, REDACTED_PROXY_PASSWORD, REDACTED_VALUE } from "@pi-desktop/shared";
 import { webui } from "./helpers/lan-webui-fixture.mjs";
@@ -497,7 +497,7 @@ test("a phone uploads a plugin package and a skill, which exist only while they 
   const { pair, handlers, dataDir } = await setup(t);
   const read = [];
   const take = (result) => async (input) => {
-    read.push({ ...input, text: await readFile(input.uploadPath, "utf8"), uploadPath: input.uploadPath.split("/").at(-1) });
+    read.push({ ...input, text: await readFile(input.uploadPath, "utf8"), uploadPath: basename(input.uploadPath) });
     return result;
   };
   handlers.set({
@@ -535,6 +535,13 @@ test("a phone runs a scheduled task and reads what it wrote", async (t) => {
   assert.deepEqual((await invoke(IPC.invoke.sessionList)).sessions, [{ id: "s-a1", title: "Fix login", projectPath: "/work/a", mode: "agent", updatedAt: "2026-11-01" }], "runs are not offered as a target");
   assert.equal((await invoke(IPC.invoke.projectList)).projects[0].path, "/work/a");
   assert.equal(received.filter(([channel]) => channel === IPC.invoke.sessionList).length, 1, "both lists come from one read");
+  const armed = { prompt: "Check the result", workspacePath: "/work/a", sessionMode: "reuse", targetSessionId: "s-a1", runOnSessionStop: true };
+  await invoke(IPC.invoke.scheduledCreate, armed);
+  assert.deepEqual(received.find(([channel]) => channel === IPC.invoke.scheduledCreate)[1], [armed]);
+  await invoke(IPC.invoke.scheduledUpdate, { id: "task-1", runOnSessionStop: false });
+  assert.deepEqual(received.find(([channel]) => channel === IPC.invoke.scheduledUpdate)[1], [{ id: "task-1", runOnSessionStop: false }]);
+  await assert.rejects(page.call("scheduled/update", { id: "task-1", runOnSessionStop: "true" }), { code: "INVALID_ARGUMENT" });
+  await assert.rejects(page.call("scheduled/execute", { id: "task-1", trigger: "sessionStop" }), { code: "INVALID_ARGUMENT" });
   assert.deepEqual(await invoke(IPC.invoke.scheduledExecute, "task-1"), { sessionId: "s-run" });
   assert.deepEqual(received.find(([channel]) => channel === IPC.invoke.scheduledExecute)[1], ["task-1"], "a run a person starts is not marked automatic");
   const { session } = await invoke(IPC.invoke.sessionGet, { id: "s-a1", messageLimit: 60 });

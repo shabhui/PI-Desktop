@@ -8,7 +8,7 @@ function hostFor(sessions, selected = "/local/app", groups = [{ primaryPath: "re
   const calls = [];
   return { calls, async call(method, params) {
     calls.push({ method, params });
-    if (method === "session.get") return { session: sessions[params.id] };
+    if (method === "session.getMetadata") return { session: sessions[params.id] };
     if (method === "workspace.get") return { workspace: { path: selected } };
     if (method === "project.groups.list") return { groups };
     assert.fail("Unexpected persistence request: " + method);
@@ -18,6 +18,10 @@ test("a retained remote file view follows its own group while a local project is
   const host = hostFor({ remote: { projectPath: "remote-project:group" }, local: { projectPath: "/local/app" } });
   assert.deepEqual(await remoteWorkspaceForFiles(() => host, "remote"), remote);
   assert.equal(await remoteWorkspaceForFiles(() => host, "local"), null);
+  assert.deepEqual(host.calls.filter(call => call.method.startsWith("session.")), [
+    { method: "session.getMetadata", params: { id: "remote" } },
+    { method: "session.getMetadata", params: { id: "local" } },
+  ]);
   assert.equal(host.calls.some(call => call.method === "workspace.get"), false);
 });
 test("a home file view resolves the currently selected remote group without a remote session", async () => {

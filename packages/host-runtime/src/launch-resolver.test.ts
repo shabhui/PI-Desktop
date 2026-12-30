@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { createHeadlessLaunchResolver, type HostProviderRecord } from "./launch-resolver.js";
 
@@ -22,6 +22,8 @@ function hostWith(providers: HostProviderRecord[], secrets: Record<string, strin
             } as T;
           case "providers.list":
             return { providers } as T;
+          case "settings.get":
+            return {} as T;
           case "providers.getSecret":
             return { value: secrets[String(params.id)] } as T;
           case "skills.active":
@@ -56,6 +58,54 @@ const provider: HostProviderRecord = {
 };
 
 describe("createHeadlessLaunchResolver", () => {
+  it("reads Magpie thinking levels from the saved route without discovery or credential lookup", async () => {
+    const row: HostProviderRecord = {
+      ...provider,
+      name: "Magpie",
+      baseUrl: "https://catalog.test/agent/pi/v1",
+      models: [
+        { ...provider.models![0]!, id: "primary" },
+        { ...provider.models![0]!, id: "group/primary", thinkingLevels: ["low", "high"], defaultThinkingLevel: "high" },
+      ],
+    };
+    const { host, calls } = hostWith([row]);
+    const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+    const fetcher = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ data: [] }));
+    try {
+      const session = { providerId: row.id, modelId: "group/primary" };
+      expect(await resolver.modelTarget(session)).toEqual({
+        ...session, supportsReasoning: true, supportedThinkingLevels: ["low", "high"], defaultThinkingLevel: "high",
+      });
+      expect(fetcher).not.toHaveBeenCalled();
+      expect(calls.some(call => call.method === "providers.getSecret")).toBe(false);
+    } finally { fetcher.mockRestore(); }
+  });
+
+  it("resolves Magpie routes before applying the parent and delegate window percentages", async () => {
+    const row = { ...provider, name: "Magpie", baseUrl: "https://headless.test/agent/pi/v1", models:
+      ["group/primary", "agent/secondary"].map(id => ({ ...provider.models![0]!, id, availableForSubagents: true,
+        contextWindowPercent: 50, contextWindow: 1_000_000 })) };
+    const { host, calls } = hostWith([row], { p1: "fixture" });
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ data: [
+      { id: "group/primary", context_window: 400_000, magpie_prefers: "/v1/messages" },
+      { id: "agent/secondary", context_window: 600_000, magpie_prefers: "/v1/responses" },
+    ] }));
+    try {
+      const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+      const { sidecarParams } = await resolver.resolve("magpie", { providerId: row.id, modelId: "group/primary" }, {
+        streamIdleTimeoutSeconds: 0, compactionThinkingLevel: "medium",
+      });
+      expect(sidecarParams).toMatchObject({ streamIdleTimeoutSeconds: 0, compactionThinkingLevel: "medium",
+        provider: { apiStyle: "anthropic_messages", modelConfig: { contextWindow: 200_000, ceilingContextWindow: 400_000 } } });
+      expect(sidecarParams.subagentProviders).toMatchObject({
+        "openai/group/primary": { apiStyle: "anthropic_messages", modelConfig: { contextWindow: 200_000 } },
+        "openai/agent/secondary": { apiStyle: "responses", modelConfig: { contextWindow: 300_000, ceilingContextWindow: 600_000 } },
+      });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(calls.filter(call => call.method === "providers.getSecret")).toHaveLength(1);
+    } finally { fetcher.mockRestore(); }
+  });
+
   it("launches with the same saved context cap after a new session selects the model", async () => {
     const row = { ...provider, models: [{ ...provider.models![0]!, contextWindow: 1_000_000, contextWindowPercent: 20 }] };
     const { host } = hostWith([row], { p1: "fixture" });
@@ -127,6 +177,20 @@ describe("createHeadlessLaunchResolver", () => {
     );
     expect(launch.sidecarParams.providerRetryRules).toEqual([{ providerId: "p1", keyword: "busy", statusCode: 409 }]);
     expect(launch.sidecarParams.infiniteProviderRetry).toBe(true);
+  });
+
+  it("forwards the subagent concurrency setting independently of provider limits", async () => {
+    const { host } = hostWith([{ ...provider, maxConcurrentRequests: 3 }], { p1: "sk-test" });
+    const resolver = createHeadlessLaunchResolver({ getHost: () => host, dataDir: "/data", log: () => undefined });
+    for (const [value, expected] of [[undefined, 10], [1, 1], [64, 64], ["8", 10]]) {
+      const launch = await resolver.resolve(
+        "s1",
+        { providerId: "p1", modelId: "gpt-a" },
+        { maxSubagentConcurrency: value },
+      );
+      expect(launch.sidecarParams.maxSubagentConcurrency).toBe(expected);
+      expect(launch.sidecarParams.provider.maxConcurrentRequests).toBe(3);
+    }
   });
 
   it("falls back to the default provider and refuses a provider without a secret", async () => {

@@ -20,10 +20,10 @@ const [
   releaseAsarScriptSource,
 ] = await Promise.all([
   read("../../../.github/workflows/ci.yml"),
-  read("../../../.github/workflows/release.yml"),
+  read("../../../personal-edition/upstream-workflows/release.yml"),
   read("../package.json"),
-  read("../../../.github/workflows/linux-package.yml"),
-  read("../../../.github/workflows/mirror-to-cnb.yml"),
+  read("../../../personal-edition/upstream-workflows/linux-package.yml"),
+  read("../../../personal-edition/upstream-workflows/mirror-to-cnb.yml"),
   read("../../../packages/agent-runtime/package.json"),
   read("../../../packages/i18n/package.json"),
   read("../../../packages/plugin-sdk/package.json"),
@@ -31,6 +31,10 @@ const [
   read("../../../scripts/release-macos.sh"),
   read("../../../scripts/export-linux-asar.mjs"),
 ]);
+
+test("the personal edition keeps upstream automation outside the active workflows directory", async () => {
+  await assert.rejects(access(new URL("../../../.github/workflows", import.meta.url)), { code: "ENOENT" });
+});
 
 test("CI skips documentation-only pushes and pull requests", () => {
   assert.equal(

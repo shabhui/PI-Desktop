@@ -92,6 +92,17 @@ test("formats cyclic values without throwing and humanizes plugin names", () => 
   assert.equal(getToolDisplayName("plugin_issue_tracker_create"), "Issue Tracker Create");
 });
 
+test("omits image bytes from the duplicate transcript display string", () => {
+  const value = {
+    ok: true,
+    images: [{ data: "A".repeat(4096), mimeType: "image/png" }],
+  };
+  const formatted = formatToolValue(value);
+  assert.ok(formatted.length < 300);
+  assert.match(formatted, /image data omitted from display/);
+  assert.match(formatted, /4096 base64 chars/);
+});
+
 test("formats processing time in the compact transcript style", () => {
   assert.equal(formatToolDuration(0), "0s");
   assert.equal(formatToolDuration(59.9), "59s");

@@ -9,10 +9,11 @@
  *
  * The authoritative enforcement lives in host-core, because only the Host owns
  * the symlink-aware path resolver and the state of the delegate's worktree.
- * This module owns parsing, value equality, and the tool policy that decides
- * which tools a scoped delegate may be offered at all: a tool that can write
- * without naming a path (`Bash`, plugin/MCP tools, desktop actions) cannot be
- * held to the same boundary, so a scoped delegation does not receive it.
+ * This module owns parsing, value equality, and the tool policy for scoped
+ * delegates. The Host can enforce the path boundary only for Write/Edit. Bash
+ * may be retained for a non-empty scope, but is never covered by that boundary;
+ * the runtime must send it through Host's `ask` permission mode. Opaque tools
+ * stay withheld.
  */
 
 /** Tool names whose write target is a `path` the Host can resolve and check. */
@@ -110,9 +111,10 @@ export function sameWriteScope(
 }
 
 /**
- * The tool names a scoped delegation may be offered. `withheld` is reported so
- * the parent learns what the boundary cost it instead of silently losing a
- * capability it asked for.
+ * Tool names a scoped delegation may be offered. Bash is retained only for a
+ * non-empty write scope and must be sent through Host's `ask` permission mode
+ * by the runtime; the path boundary cannot constrain shell writes. `withheld`
+ * is reported so the parent learns what the boundary cost it.
  */
 export function scopeSafeToolNames(
   names: readonly string[],
@@ -122,7 +124,8 @@ export function scopeSafeToolNames(
   const kept: string[] = [];
   const withheld: string[] = [];
   for (const name of names) {
-    if (SCOPE_SAFE_TOOL_NAMES.has(name) && (scope.length || !isScopeConstrainableTool(name))) kept.push(name);
+    if (SCOPE_SAFE_TOOL_NAMES.has(name) && (scope.length > 0 || !isScopeConstrainableTool(name))) kept.push(name);
+    else if (name === "Bash" && scope.length > 0) kept.push(name);
     else withheld.push(name);
   }
   return { kept, withheld };

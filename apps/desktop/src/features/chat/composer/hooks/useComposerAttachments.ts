@@ -6,7 +6,7 @@ import {
   type DragEvent as ReactDragEvent,
 } from "react";
 import type { TFunction } from "i18next";
-import { COMPOSER_FILE_DRAG_TYPE, FILE_LINES_CLIPBOARD_TYPE, MAX_FILE_LINE_REFERENCES, browserElementFileName, parseFileLineReference, parseSessionLinks, sessionLinkSpans, type BrowserElementAttachment, type FileLineReference } from "@pi-desktop/shared";
+import { COMPOSER_FILE_DRAG_TYPE, FILE_LINES_CLIPBOARD_TYPE, MAX_FILE_LINE_REFERENCES, browserElementFileName, parseFileLineReference, parseSessionLinks, sessionLinkSpans, type BrowserElementAttachment, type ComposerPastedFile, type FileLineReference } from "@pi-desktop/shared";
 import { materializeDraftSession, useAppStore } from "../../../../stores/app-store";
 import { api } from "../../../../lib/api";
 import {
@@ -41,6 +41,85 @@ import { onComposerBrowserElement, type SaveBrowserElement } from "../browser-el
 
 function retainedDraftFiles(sessionId: string, references: readonly { path: string }[]) {
   return sessionId ? undefined : references.map(item => item.path).filter(isDraftAttachmentPath);
+}
+
+const MAX_PASTED_FILES = 20;
+const MAX_PASTED_FILE_BYTES = 64 * 1024 * 1024;
+const MAX_PASTED_TOTAL_BYTES = 128 * 1024 * 1024;
+const PASTE_BATCH_FILE_LIMIT = 4;
+const PASTE_BATCH_BYTE_LIMIT = 16 * 1024 * 1024;
+
+function yieldComposerTask(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function assertPastedFilesWithinLimits(files: readonly File[], retainedCount: number, translate: TFunction): void {
+  if (files.length + retainedCount > MAX_PASTED_FILES) {
+    throw new Error(translate("chat.attachmentCountLimit", { limit: MAX_PASTED_FILES }));
+  }
+  let totalBytes = 0;
+  for (const file of files) {
+    if (file.size > MAX_PASTED_FILE_BYTES) {
+      throw new Error(translate("chat.attachmentFileSizeLimit", { limit: MAX_PASTED_FILE_BYTES / 1024 / 1024 }));
+    }
+    totalBytes += file.size;
+    if (totalBytes > MAX_PASTED_TOTAL_BYTES) {
+      throw new Error(translate("chat.attachmentTotalSizeLimit", { limit: MAX_PASTED_TOTAL_BYTES / 1024 / 1024 }));
+    }
+  }
+}
+
+async function readFilePayloadsBounded(files: readonly File[], translate: TFunction) {
+  const payload: Array<{ name?: string; mimeType?: string; data: ArrayBuffer }> = [];
+  for (const file of files) {
+    if (payload.length > 0) await yieldComposerTask();
+    const data = await file.arrayBuffer();
+    if (data.byteLength !== file.size) throw new Error(translate("chat.attachmentReadChanged"));
+    payload.push({
+      name: file.name || undefined,
+      mimeType: file.type || undefined,
+      data,
+    });
+  }
+  return payload;
+}
+
+async function pasteFilesInBoundedBatches(
+  sessionId: string,
+  files: readonly File[],
+  translate: TFunction,
+  retain?: string[],
+): Promise<{ files: ComposerPastedFile[] }> {
+  if (!files.length) return { files: [] };
+  assertPastedFilesWithinLimits(files, retain?.length ?? 0, translate);
+  const saved: ComposerPastedFile[] = [];
+  let batchRetain = retain;
+  let batchFiles: File[] = [];
+  let batchBytes = 0;
+  const flush = async () => {
+    if (!batchFiles.length) return;
+    await yieldComposerTask();
+    const payload = await readFilePayloadsBounded(batchFiles, translate);
+    const result = await api.pasteFiles(sessionId, payload, batchRetain);
+    if (Array.isArray(batchRetain)) {
+      batchRetain = [...batchRetain, ...result.files.map(file => file.path).filter(isDraftAttachmentPath)];
+    }
+    saved.push(...result.files);
+    batchFiles = [];
+    batchBytes = 0;
+  };
+  for (const file of files) {
+    if (
+      batchFiles.length > 0 &&
+      (batchFiles.length >= PASTE_BATCH_FILE_LIMIT || batchBytes + file.size > PASTE_BATCH_BYTE_LIMIT)
+    ) {
+      await flush();
+    }
+    batchFiles.push(file);
+    batchBytes += file.size;
+  }
+  await flush();
+  return { files: saved };
 }
 
 type UseComposerAttachmentsOptions = {
@@ -235,7 +314,7 @@ export function useComposerAttachments({
       const token = nextChipToken();
       pasted = pasted.slice(0, span.start) + token + pasted.slice(span.end);
       sessionReferences.unshift(
-        createFileReference(span.id, sessionChipName(span.id), ownerSessionId, {
+        createFileReference(span.fullHistory ? text.slice(span.start, span.end) : span.id, sessionChipName(span.id), ownerSessionId, {
           kind: "session",
           token,
         }),
@@ -342,34 +421,12 @@ export function useComposerAttachments({
       const sourceRevision = readComposerDraftRevision(sourceDraftKey);
       setPasting(true);
       try {
-        // 合成截图已有字节，无需启动系统目录探测进程；磁盘文件仍走原路径。
+        // Synthesized screenshots already carry bytes; only disk files probe native paths.
         const native = !isLargeTextPaste && !screenshotPaste ? await api.readClipboardDirectories() : null;
         if (!native && !files.length && !isLargeTextPaste) {
           if (hasNativeFileTypes) throw new Error(t("chat.directoryPasteUnavailable"));
           return;
         }
-        const payload = native ? [] : files.length
-          ? await Promise.all(
-              files.map(async (file) => ({
-                name: file.name || undefined,
-                mimeType: file.type || undefined,
-                data: await file.arrayBuffer(),
-              })),
-            )
-          : (() => {
-              const bytes = new TextEncoder().encode(text);
-              return [
-                {
-                  name: `pasted-text-${crypto.randomUUID().slice(0, 8)}.txt`,
-                  mimeType: "text/plain",
-                  recordHistory: true,
-                  data: bytes.buffer.slice(
-                    bytes.byteOffset,
-                    bytes.byteOffset + bytes.byteLength,
-                  ) as ArrayBuffer,
-                },
-              ];
-            })();
         if (!sourceSessionId) {
           const current = useAppStore.getState();
           if (current.activeSessionId || (current.workspace?.path ?? "") !== sourceWorkspacePath) return;
@@ -384,8 +441,19 @@ export function useComposerAttachments({
           result = { files: native.items.map(item => item.kind === "directory"
             ? { path: item.path, name: item.name, kind: "directory" as const, mimeType: undefined, size: undefined, localReference: undefined }
             : imported.files[index++]) };
+        } else if (files.length) {
+          result = await pasteFilesInBoundedBatches(sessionId, files, t, retain);
         } else {
-          result = await api.pasteFiles(sessionId, payload, retain);
+          const bytes = new TextEncoder().encode(text);
+          result = await api.pasteFiles(sessionId, [{
+            name: `pasted-text-${crypto.randomUUID().slice(0, 8)}.txt`,
+            mimeType: "text/plain",
+            recordHistory: true,
+            data: bytes.buffer.slice(
+              bytes.byteOffset,
+              bytes.byteOffset + bytes.byteLength,
+            ) as ArrayBuffer,
+          }], retain);
         }
         if (!sessionId && (useAppStore.getState().activeSessionId || (useAppStore.getState().workspace?.path ?? "") !== sourceWorkspacePath)) return;
         if (readComposerDraftRevision(sourceDraftKey) !== sourceRevision) {
@@ -498,19 +566,12 @@ export function useComposerAttachments({
       const project = useAppStore.getState().workspace?.path;
 
       const pasted = fileItems.length
-        ? await api
-            .pasteFiles(
-              sessionId,
-              await Promise.all(
-                fileItems.map(async ({ file }) => ({
-                  name: file.name || undefined,
-                  mimeType: file.type || undefined,
-                  data: await file.arrayBuffer(),
-                })),
-              ),
-              retainedDraftFiles(sessionId, previousReferences),
-            )
-            .then((result) => result.files)
+        ? (await pasteFilesInBoundedBatches(
+            sessionId,
+            fileItems.map(({ file }) => file),
+            t,
+            retainedDraftFiles(sessionId, previousReferences),
+          )).files
         : [];
       if (!sessionId && (useAppStore.getState().activeSessionId || project !== useAppStore.getState().workspace?.path)) return;
       const chips = pasted.map((file) => {

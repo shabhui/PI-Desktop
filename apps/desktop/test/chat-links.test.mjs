@@ -8,6 +8,8 @@ import rehypeSanitize from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
+import { CHAT_LINK_SCAN_LIMITS } from "../src/lib/chat-link-scanner.ts";
+import { markdownImageFileTarget, remarkLocalImagePaths } from "../src/lib/markdown-image-paths.ts";
 import {
   fileDirOf,
   getToolPreviewTarget,
@@ -166,6 +168,116 @@ test("file URL links survive sanitization only as references for main-process re
     const markup = renderSanitizedMarkdown("[Open animation](<" + url + ">)");
     assertMarkdownLinkClick(markup, path);
     assert.doesNotMatch(markup, /href="file:/i);
+  }
+});
+
+function renderLocalLinkAndImage(destination, root, baseDir) {
+  const markup = renderToStaticMarkup(React.createElement(ReactMarkdown, {
+    remarkPlugins: [remarkGfm, remarkLocalImagePaths, remarkChatFileLinks(root, baseDir)],
+    rehypePlugins: [rehypeRaw, rehypeSanitize],
+    children: "[file](" + destination + ") ![preview](" + destination + ")",
+  }));
+  const href = markup.match(/<a href="([^"]+)"/)?.[1];
+  const src = markup.match(/<img src="([^"]+)"/)?.[1];
+  assert.ok(href && src, markup);
+  return { markup, href, src };
+}
+
+test("explicit local links and images resolve to the same exact path after sanitization", () => {
+  const root = "D:/Project";
+  const mixed = "/d:\\ProJect/.PI\\_项目\\[预览]\\报告 #1 100%.PNG";
+  const native = "D:\\Project\\.cache\\#归档\\报告 [1] 100%.PNG";
+  for (const [destination, expected] of [
+    ["<" + native + ">", native],
+    [native, native],
+    ["<" + mixed + ">", mixed],
+    [mixed, mixed],
+    ["\\D:\\Project\\.cache\\[预览]\\报告.png", "\\D:\\Project\\.cache\\[预览]\\报告.png"],
+    ["file:///D:/Project/a%20b.png", "D:/Project/a b.png"],
+    ["file:///tmp/myimage", "/tmp/myimage"],
+    ["file://localhost/D:/Project/render%201", "D:/Project/render 1"],
+    ["file:///d:/Project/%E5%9B%BE%20%23%5B1%5D%2520.png", "d:/Project/图 #[1]%20.png"],
+    ["file://localhost/tmp/A%2523%25.png", "/tmp/A%23%.png"],
+    ["/tmp/图 [1] 100%.png", "/tmp/图 [1] 100%.png"],
+  ]) {
+    const { markup, href, src } = renderLocalLinkAndImage(destination, root);
+    assert.equal(markdownImageFileTarget(src, root), expected, destination);
+    assert.equal(markdownLinkFileTarget(href, root)?.path, expected, destination);
+    assertMarkdownLinkClick(markup, expected);
+  }
+});
+
+test("spaced dot-relative links and images resolve from the same Markdown directory", () => {
+  const root = "D:/Project";
+  const baseDir = "docs";
+  for (const [destination, expected] of [
+    ["./images/fig 1.png", "docs/images/fig 1.png"],
+    ["../images/fig 2%2520.png", "images/fig 2%20.png"],
+    ["../../outside/fig 3.png", null],
+  ]) {
+    const { href, src } = renderLocalLinkAndImage(destination, root, baseDir);
+    assert.equal(markdownImageFileTarget(src, root, baseDir), expected, destination);
+    assert.equal(markdownLinkFileTarget(href, root, baseDir)?.path ?? null, expected, destination);
+  }
+});
+
+test("spaced destination recovery shares limits across paragraphs and preserves unprocessed text", () => {
+  const processor = unified().use(remarkParse).use(remarkLocalImagePaths);
+  const { maxLinks, maxFileCandidates, maxScanWorkCodeUnits } = CHAT_LINK_SCAN_LIMITS;
+  const link = "[report](D:/My docs/report.md)";
+  const image = "![chart](D:/My docs/chart.png)";
+  const source = link.repeat(maxLinks - 1) + "\n\n" + image + link + " tail";
+  const [first, second] = processor.parse(source).children;
+  assert.equal(first.children.filter((node) => node.type === "link").length, maxLinks - 1);
+  assert.equal(second.children[0].type, "image");
+  assert.equal(second.children[1].value, link + " tail");
+
+  const unmatched = "[report](D:/A &amp; B/report.md)\n\n";
+  const mixed = processor.parse(unmatched.trimEnd() + " " + image).children[0];
+  assert.equal(mixed.children.at(-1).type, "image");
+  assert.equal(mixed.children.at(-1).url, "D:/My docs/chart.png");
+  const exhausted = processor.parse(unmatched.repeat(maxFileCandidates) + image);
+  assert.equal(exhausted.children.at(-1).children[0].value, image);
+
+  const longText = image + "x".repeat(maxScanWorkCodeUnits) + link;
+  const paragraph = processor.parse(longText).children[0];
+  assert.equal(paragraph.children[0].type, "image");
+  assert.ok(paragraph.children.at(-1).value?.endsWith(link));
+  assert.equal(paragraph.children.at(-1).position.end.offset, longText.length);
+});
+
+test("decorated explicit file names retain source positions inside the workspace", () => {
+  const path = "d:\\Person\\[项目]\\第 #1 版 100%.TS";
+  for (const [destination, expected, line, column] of [
+    ["<" + path + ":12:3>", path, 12, 3],
+    [path + "#L8-L10", path, 8, undefined],
+    ["file:///D:/Person/Code%23%5B1%5D.ts#L10", "D:/Person/Code#[1].ts", 10, undefined],
+    ["./test%20%5B1%5D.ts:23:4", "src/test [1].ts", 23, 4],
+  ]) {
+    const markup = renderSanitizedMarkdown("[open](" + destination + ")");
+    const href = markup.match(/<a href="([^"]+)"/)?.[1];
+    assert.ok(href, markup);
+    const calls = [];
+    handleMarkdownFileLinkClick({ preventDefault() {} }, href, "D:/person", "src", (...args) => calls.push(args));
+    assert.deepEqual(calls, [[expected, "src", undefined, { line, column, allowDirectory: true }]], destination);
+  }
+});
+
+test("local Markdown destinations reject nonlocal file URLs and decoded controls", () => {
+  for (const destination of [
+    "file://host/share/name.png", "file:relative.png", "file:///%5Cserver/share/name.png",
+    "file:///tmp/..//server/share/name.png", "file://localhost/%2Fserver/name.png",
+    "file:///D:/path%00.png", "file:///D:/path%09.png", "file:///D:/path%7F.png",
+    "file:///D:/path.png?query", "file:///D:/path.png#fragment", "file:///D:/file%ZZ.png",
+  ]) {
+    const markup = renderSanitizedMarkdown("[open](" + destination + ")");
+    assert.doesNotMatch(markup, /<a href=/, destination);
+    assert.equal(markdownLinkFileTarget(destination, "D:/"), null, destination);
+    assert.equal(markdownImageFileTarget(destination, "D:/"), null, destination);
+  }
+  for (const destination of ["D:/a%00.png", "D:/a%09.png", "a%0D.png", "./foo%1F.png", "/tmp/x%7f.png"]) {
+    assert.equal(markdownLinkFileTarget(destination, "D:/"), null, destination);
+    assert.equal(markdownImageFileTarget(destination, "D:/"), null, destination);
   }
 });
 

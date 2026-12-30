@@ -136,8 +136,8 @@ function decodeBase64Prefix(data: string, chars: number): Uint8Array | undefined
   }
 }
 
-/** Header-only bytes cover every format except a JPEG with a large EXIF block. */
-const BASE64_HEADER_CHARS = 87_384;
+const BASE64_HEADER_CHARS = 64;
+const JPEG_HEADER_CHARS = [1024, 87_384];
 
 /** `probeImageDimensions` for a base64 payload, decoding only what it needs. */
 export function probeBase64ImageDimensions(data: string): ImageDimensions | undefined {
@@ -146,6 +146,13 @@ export function probeBase64ImageDimensions(data: string): ImageDimensions | unde
   const dimensions = probeImageDimensions(head);
   if (dimensions || data.length <= BASE64_HEADER_CHARS) return dimensions;
   const isJpeg = head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff;
+  if (!isJpeg && !/\s/.test(data.slice(0, BASE64_HEADER_CHARS))) return undefined;
+  for (const size of JPEG_HEADER_CHARS) {
+    const prefix = decodeBase64Prefix(data, size);
+    if (!prefix) return undefined;
+    const sizeHint = probeImageDimensions(prefix);
+    if (sizeHint || data.length <= size) return sizeHint;
+  }
   if (!isJpeg) return undefined;
   const full = decodeBase64Prefix(data, data.length + 4);
   return full ? probeImageDimensions(full) : undefined;

@@ -9,10 +9,9 @@ import {
   formatDuration,
   formatMoment,
   formatRelativeMoment,
-  formatScheduleClock,
 } from "./scheduled-format";
 import { resolveSelectedRun, runDurationMs } from "./scheduled-runs";
-import { cadenceHasClock, cadenceLabel, RUN_STATUS_I18N_KEYS } from "./scheduled-labels";
+import { RUN_STATUS_I18N_KEYS, taskScheduleLabel } from "./scheduled-labels";
 import { resolveTargetSessionDisplay } from "./scheduled-target-session";
 import { ScheduledRunHistory } from "./ScheduledRunHistory";
 import { ScheduledRunTranscript } from "./ScheduledRunTranscript";
@@ -77,8 +76,6 @@ export function ScheduledTaskDetail({
   const [instructionOpen, setInstructionOpen] = useState(false);
   const latest = runs[0] ?? null;
   const latestDuration = runDurationMs(latest);
-  const clock = cadenceHasClock(task.cadence) ? formatScheduleClock(task.schedule) : null;
-  const cadence = cadenceLabel(t, task);
   const selectedRun = resolveSelectedRun(runs, selectedRunId);
   const selectedDuration = runDurationMs(selectedRun);
   const selectedSessionId = selectedRun?.sessionId ?? null;
@@ -89,6 +86,9 @@ export function ScheduledTaskDetail({
       : null;
   const targetSessionLabel = (() => {
     if (!targetSession) return null;
+    if (task.runOnSessionStop && targetSession.kind !== "matched" && targetSession.kind !== "loading") {
+      return t("scheduled.stopTargetMissing");
+    }
     switch (targetSession.kind) {
       case "auto":
         return t("scheduled.targetSessionAuto");
@@ -165,8 +165,11 @@ export function ScheduledTaskDetail({
             runsError || t(runsLoaded ? "scheduled.neverRun" : "common.loading")
           )}
         </Fact>
-        <Fact label={t("scheduled.nextRun")}>{nextRun}</Fact>
-        <Fact label={t("scheduled.cadence")}>{clock ? `${cadence} · ${clock}` : cadence}</Fact>
+        <Fact label={t("scheduled.nextRun")}>
+          {task.enabled && task.runOnSessionStop && task.cadence === "manual" && targetSession?.kind === "matched"
+            ? t("scheduled.atSessionStop") : nextRun}
+        </Fact>
+        <Fact label={t("scheduled.cadence")}>{taskScheduleLabel(t, task)}</Fact>
         {project ? <Fact label={t("scheduled.detailProject")}>{project}</Fact> : null}
         <Fact label={t("scheduled.detailPermission")}>
           {t(PERMISSION_MODE_I18N_KEYS[task.permissionMode ?? "inherit"])}

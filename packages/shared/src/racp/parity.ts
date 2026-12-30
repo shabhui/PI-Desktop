@@ -311,8 +311,10 @@ export const COVERED_CHANNELS = {
 
 /** Each client does this on its own platform. */
 export const CLIENT_CHANNELS = [
+  "agentPause", "agentContinuePausedTurn",
   "appOpenFeedback", "appGetOnboarding", "appDismissOnboarding", "systemFontsList", "browserOpenExternal",
   "clipboardRecordPaste", "commandPaletteSearch", "commandPaletteExecute", "fsReveal", "fsOpen", "logOpenFolder",
+  "sessionGetCompactionFocus", "sessionSetCompactionFocus",
   "modesSkillsOpen", "notificationShowNative", "notificationSetViewingSession", "pluginSessionActive",
   "pluginComposerSuggestionResult", "projectOpenFolder", "projectGet", "projectSet", "projectClear",
   "sessionOpenScratchPath", "skillReveal", "startupAnimationOpenFolder", "subagentReveal", "updatesOpenReleases",

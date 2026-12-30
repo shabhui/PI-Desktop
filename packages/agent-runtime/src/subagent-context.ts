@@ -14,6 +14,7 @@
  * would compute for the same model.
  */
 
+import type { CompactionThinkingLevel } from "@pi-desktop/shared";
 import {
   type AgentMessage,
   type PrepareNextTurnContext,
@@ -152,6 +153,8 @@ export async function prepareDelegateTurnContext(input: {
   /** Built lazily: a boundary below the limit never pays for a registry. */
   summaryModels: () => Models;
   thinkingLevel?: ThinkingLevel;
+  compactionThinkingLevel?: CompactionThinkingLevel;
+  supportedThinkingLevels?: readonly ThinkingLevel[];
   signal: AbortSignal;
   /** False when `Agent.prompt(taskBrief)` will append the task after preflight. */
   retainTaskBriefOnDegradation?: boolean;
@@ -273,6 +276,8 @@ async function compactDelegateContext(
     retentionMode: DelegateRetentionMode;
     summaryModels: () => Models;
     thinkingLevel?: ThinkingLevel;
+    compactionThinkingLevel?: CompactionThinkingLevel;
+    supportedThinkingLevels?: readonly ThinkingLevel[];
     signal: AbortSignal;
   },
   budget: ContextBudget,
@@ -309,6 +314,9 @@ async function compactDelegateContext(
   // One summary budget for every request of this compaction, the same
   // bounded limits and single content correction the session uses (#3099).
   const summaryBudget = createSummaryRequestBudget({
+    model: input.model,
+    compactionThinkingLevel: input.compactionThinkingLevel,
+    supportedThinkingLevels: input.supportedThinkingLevels,
     contextWindow: budget.contextWindow,
     inputLimit: budget.inputLimit,
     hardLimit: budget.hardLimit,

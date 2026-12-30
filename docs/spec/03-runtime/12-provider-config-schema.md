@@ -59,6 +59,7 @@ Tables (canonical DDL in [04-data-storage](04-data-storage.md) §4.3–4.4, §4.
         "responses",
         "anthropic_messages",
         "google_generative_ai",
+        "hajimi_gemini",
         "openai_codex_responses",
         "pi_messages",
         "auto"
@@ -80,7 +81,12 @@ Tables (canonical DDL in [04-data-storage](04-data-storage.md) §4.3–4.4, §4.
         }
       }
     },
-    "defaultModelId": { "type": "string" },
+    "maxConcurrentRequests": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 256,
+      "description": "Optional per-provider-row ceiling for concurrent chat-model requests."
+    },
     "models": {
       "type": "array",
       "items": {
@@ -167,15 +173,73 @@ For OpenAI-compatible Chat Completions models, the runtime defaults
 model record may explicitly set it to `true` for an upstream that accepts
 `role: "developer"`; this override is model-scoped.
 
+`hajimi_gemini` is a separately selected compatibility profile, labeled
+"Hajimi Gemini (synchronous compatibility)" in English. It uses the configured
+Chat Completions endpoint with `stream: false` and waits for the complete JSON
+response before emitting text or tool events. All returned tool identities,
+JSON-object arguments, and actual wire schemas are checked before any tool call
+is exposed; unknown tools, malformed or duplicate calls, and structurally invalid
+arguments reject the whole batch. Validation does not coerce values or supply
+defaults; `format` remains an annotation. Normal tool checks and permissions apply.
+This profile reuses the existing Completions authentication, headers, timeout,
+cancellation, retry policy, and tool executor. It does not fall back to another
+model or modify existing provider rows. A caller's stored custom headers still
+override adapter defaults, including its default `codex_cli_rs` User-Agent.
+
+The profile is explicit opt-in: hostnames, model names, discovery hints, and
+model catalog API metadata cannot select it or replace a saved selection.
+Discovery uses the existing Bearer-authenticated `GET /models`; save, edit,
+copy, import, portable sync and reopen preserve the exact `hajimi_gemini` value.
+Imports also accept the explicit `hajimi-gemini` alias. No database migration is
+needed for the existing string-valued `apiStyle` field.
+
+The adapter sends history once, sorts tool declarations by name and schema object
+keys recursively, and places tools before messages in a stable envelope. Array
+order and literal schema data are preserved. It retains the session cache key
+unless caching is disabled. An explicit session also supplies a bounded hashed
+upstream `user`, scoped to account/API/sanitized endpoint/model/session without
+credentials or prompt content; disabling caching does not remove this identity.
+
+Only server-reported usage is counted. Cache aliases prefer the first positive
+measurement over an earlier supplied zero; missing counts stay zero. Cache writes
+and reasoning remain part of inclusive prompt/output totals. Invalid counts fail
+rather than being estimated or clamped. Stable requests do not prove cache hits.
+
+Same-adapter signed continuation retains the exact original argument strings for
+unchanged same-session history, bounded by 512 calls and 2 MiB of strings and
+hashed keys. IDs and signatures are preserved. Edited/stale evidence, eviction,
+session changes, adapter rebuild, or restart uses ordinary SDK serialization;
+caller argument replacements remain authoritative. This adds no persisted format
+or restart guarantee for raw strings; existing persisted signature replay remains.
+
+The first system/developer message uses the system role; subsequent instruction
+messages use the user role without changing their text. No dynamic head rewrite,
+protocol/model fallback, cache estimate, or Responses adaptation is introduced.
+The pinned MIT reference and full license are documented in
+`personal-edition/hajimi-gemini.md`; live-provider compatibility remains unverified.
+
+Personal Windows packages separately apply the unmodified `pi-desktop-patches`
+v2 script at commit `cb158b6df71a6b1164b3e3a99b04e05bf45c62f7` to the bundled
+Responses parser. At response finalization it splits concatenated complete JSON
+objects into calls and merges an adjacent empty named call with a populated
+`tool`/unnamed call. The upstream derived `_partN` identities and merge heuristic
+are retained; strict relays may reject derived IDs on continuation, and a literal
+tool named `tool` can be affected. Normal calls and unrelated parse errors remain.
+This packaging-only repair is for the Responses path, not Hajimi synchronous
+Completions or cache accounting. It does not switch saved providers or bypass tool
+validation/permissions. The original script, MIT license, and `.orig` backup ship
+with the personal package; ordinary upstream packaging remains unchanged.
+
 `authKind: "oauth"` marks a vendor-account row (ADR 0095, D237, D240): the credential
 is an OAuth grant under `secret:provider:<id>:oauth` rather than a pasted key,
 so the row carries no `secretRef` for it and launches with an empty key. The
 two account-only apiStyle values are vendor-account wire APIs — `openai_codex_responses`
 (the Codex conversation envelope) and `pi_messages` (the radius gateway) — and
 are not offered in the custom-provider dialog because neither works against a
-hand-typed base URL with a pasted key. New custom services offer only
-Chat Completions, Responses, Anthropic Messages, and Google Generative AI;
-OpenCode Go remains a named service. Existing non-OAuth rows with either
+hand-typed base URL with a pasted key. New custom services offer
+Chat Completions, Responses, Anthropic Messages, Google Generative AI, and
+Hajimi Gemini (synchronous compatibility); OpenCode Go remains a named service.
+Existing non-OAuth rows with either
 account-only style remain editable: their current format is shown as a disabled
 legacy option with an explanation and can be saved unchanged. Merely opening
 the editor does not derive another protocol, name, or URL from a matching
@@ -322,6 +386,23 @@ Overriding Anthropic OAuth's `claude-cli/…` User-Agent can make Claude Pro/Max
 reject the request. First OAuth login does not collect headers; they are
 edited on the account after it exists. Advanced UI is a compact key/value
 editor, not a dedicated User-Agent field.
+`maxConcurrentRequests` is an optional row-level chat request ceiling stored at
+`config_json.limits.maxConcurrentRequests`. Omission is unlimited. The Settings
+editors accept integers from 1 through 256; an update value of `0` clears a
+saved limit and is never persisted. Omitted updates preserve the current value.
+The Host rejects values above 256 before changing provider secrets or config.
+This additive JSON field needs no database migration.
+
+Within one agent sidecar, requests for every chat model and session bound to
+the same provider row share a FIFO queue; different provider rows have separate
+capacity, even when they use the same vendor. A permit lasts until the upstream
+stream ends. Lowering a limit does not preempt active requests; queued requests
+wait for a slot, and cancelling while queued does not dispatch an upstream
+request. Clearing the limit admits queued requests immediately. A persisted
+provider update refreshes existing sidecar registries; `updatedAt` revisions
+prevent an older session snapshot from restoring a superseded value. This
+ceiling applies to chat streams in the agent sidecar, not image generation,
+classifiers, discovery probes, or separate Electron-main one-shot calls.
 
 Copilot OAuth rows also retain the static IDE identity headers from the pinned
 pi-ai transport model (`Editor-Version`, `Editor-Plugin-Version`, and
@@ -628,6 +709,10 @@ Preserve the existing default. Missing or null means full window; reset at
 - behavior: persist config; if secretValue present, write secret store and set
   `secretRef`; legacy thinking fields may remain in
   `config_json.compatibility` but do not affect runtime resolution
+- `maxConcurrentRequests` is optional on create/update and stored under
+  `config_json.limits`; a positive integer from 1 to 256 sets the row-wide chat
+  request ceiling, `0` on update clears it, and omission leaves it unchanged.
+  The public row omits an unset value.
 - a plugin-owned row is refused with `PROVIDER_OWNED_BY_PLUGIN`; its declaration
   is the only writer of its own fields (§2)
 - out: `ProviderPublic`
@@ -869,3 +954,21 @@ metadata only: a configured binding keeps the wire ID the service served.
 
 Invalid or credential-bearing URLs still give no advice, and Cancel still does
 not persist draft changes.
+
+
+### Native Gemini audio and video input
+
+A model binding may set `supportsVideo` to follow or override its published
+video modality. Gemini models with audio input can receive audio attachments.
+For Magpie, the selected model's native Gemini route accepts audio by default.
+An explicit `input_modalities` or `modalities.input` list takes precedence,
+followed by the `supports_audio` flag. Other transports keep file references.
+
+Dropping a recording or using the file picker imports it into session scratch.
+Main checks the session roots, stores admitted files by content hash and sends
+their bytes as Gemini `inlineData` in prompt order. Local clipboard references
+remain metadata only. Audio and video share an 8 MiB raw budget per request.
+Empty or oversized new media is rejected. Restoring a session and changing
+models recheck the active transport and prioritize the newest media. The
+transcript stores attachment references and metadata. Dictation and live
+voice calls retain their separate transports.

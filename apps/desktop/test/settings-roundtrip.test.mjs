@@ -7,6 +7,30 @@ const renderer = await import("../src/lib/api.ts");
 const { createProviderCatalogRuntime } = await import("../electron/main/runtime/provider-catalog.ts");
 const main = createProviderCatalogRuntime({ getHost: () => null, modelsDevCatalog: {} });
 
+test("model request preferences survive both settings boundaries and validate before writing", () => {
+  const original = { defaultMode: "agent", theme: "light", defaultCommandShell: "windows-powershell" };
+  const read = (patch) => renderer.normalizeSettings(main.normalizeSettings({ ...original, ...patch }));
+  assert.equal(read({}).compactionThinkingLevel, "auto");
+  assert.equal(read({ compactionThinkingLevel: "omit" }).compactionThinkingLevel, "auto");
+  assert.equal(read({ streamIdleTimeoutSeconds: -5 }).streamIdleTimeoutSeconds, undefined);
+  for (const compactionThinkingLevel of ["auto", "off", "minimal", "low", "medium", "high", "xhigh", "max"]) {
+    for (const streamIdleTimeoutSeconds of [0, 30, 91, 3600]) {
+      const displayed = read({ compactionThinkingLevel, streamIdleTimeoutSeconds });
+      const stored = main.validateSettingsWrite(renderer.validateSettingsWrite(displayed));
+      assert.equal(stored.compactionThinkingLevel, compactionThinkingLevel);
+      assert.equal(stored.streamIdleTimeoutSeconds, streamIdleTimeoutSeconds);
+    }
+  }
+  for (const validate of [renderer.validateSettingsWrite, main.validateSettingsWrite]) {
+    for (const compactionThinkingLevel of ["omit", "very high", "", null, 1]) {
+      assert.throws(() => validate({ compactionThinkingLevel }), /compactionThinkingLevel/);
+    }
+    for (const streamIdleTimeoutSeconds of ["180", -1, 1, 29, 30.5, 3601, null, true, Infinity]) {
+      assert.throws(() => validate({ streamIdleTimeoutSeconds }), /streamIdleTimeoutSeconds/);
+    }
+  }
+});
+
 test("settings read-modify-write preserves disabled retry and unrelated preferences", () => {
   const previousWindow = globalThis.window;
   globalThis.window = { piDesktop: { platform: "win32" } };

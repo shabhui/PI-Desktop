@@ -41,7 +41,8 @@ export function optimisticUserMessage(
     const kind =
       reference.kind ??
       (IMAGE_PATH_PATTERN.test(reference.path) ? ("image" as const) : ("file" as const));
-    return reference.token && kind !== "image" && !reference.localReference ? [] : [{ reference, kind }];
+    return reference.token && kind !== "image" && !reference.mimeType?.startsWith("audio/") && !reference.localReference
+      ? [] : [{ reference, kind }];
   });
   const spans = locateInlinePromptPaths(
     content,

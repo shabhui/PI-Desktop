@@ -176,6 +176,9 @@ async function scenario(name, run, options = {}) {
   const host = async (method, params) => {
     switch (method) {
       case "session.restoreContext": return fixtureRestoreContext({ messages: state.history, compaction: state.compaction }, params);
+      case "session.getCompactionFocus":
+        assert.equal(params.sessionId, `convergence-${name}`);
+        return { focus: state.focus ?? "" };
       case "session.appendMessage":
         if (!state.history.some((row) => row.id === params.message.id)) state.history.push(params.message);
         return { ok: true };
@@ -451,15 +454,22 @@ try {
   // 6. Three automatic failures pause automatic compaction until a manual one succeeds.
   await scenario("failure-pause-manual-reset", async ({ state, params, sidecar }) => {
     let failing = true;
+    state.focus = "Remember the automatic priority marker";
     state.turn = (index) => ({ text: `Answer ${index}.`, usage: HIGH_USAGE });
     state.summary = () => failing ? { status: 400, message: "summary rejected by provider" } : { text: summaryText("manual", 400) };
     for (let turn = 1; turn <= 5; turn += 1) await sidecar().prompt(params, `Turn ${turn}.`);
     assert.equal(state.summaries.length, 3, "the fourth automatic attempt is refused unsent");
+    assert.ok(state.summaries.every(request => JSON.stringify(request).includes(state.focus)));
+    assert.ok(!JSON.stringify(state.turns).includes(state.focus));
     assert.ok(sidecar().failures().at(-1).includes("paused after 3 consecutive failures"));
     assert.equal(state.turns.length, 1);
 
     failing = false;
+    state.focus = "Use the updated manual priority marker";
     await sidecar().call("agent.compact", params);
+    assert.ok(JSON.stringify(state.summaries.at(-1)).includes(state.focus));
+    assert.ok(!JSON.stringify(state.summaries.at(-1)).includes("automatic priority marker"));
+    assert.ok(!JSON.stringify(state.checkpoints).includes(state.focus));
     assert.equal(state.checkpoints.length, 1);
     await sidecar().prompt(params, "Turn 6.");
     assert.equal(state.turns.length, 2, "requests flow again after the manual reset");

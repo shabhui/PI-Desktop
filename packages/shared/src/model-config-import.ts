@@ -89,6 +89,8 @@ const API_STYLE_ALIASES: Record<string, CatalogApiStyle> = {
   "pi-messages": "pi_messages",
   opencode_go: "opencode_go",
   "opencode-go": "opencode_go",
+  hajimi_gemini: "hajimi_gemini",
+  "hajimi-gemini": "hajimi_gemini",
 };
 
 export function isModelConfigImportSource(

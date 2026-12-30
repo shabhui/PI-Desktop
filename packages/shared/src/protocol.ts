@@ -9,6 +9,7 @@ export type ComposerReferenceRequest = {
 
 export const PROTOCOL_VERSION = 11 as const;
 export const SCHEMA_VERSION = 46 as const;
+export const MAX_SESSION_COMPACTION_FOCUS = 2_000;
 export const APP_ID = "net.aiuo.pi-desktop";
 export const APP_NAME = "PI-Desktop";
 export const APP_VERSION = "0.26.0-beta.1";
@@ -161,6 +162,8 @@ export const IPC = {
     agentAbort: "pi-desktop/agent/abort",
     agentStopSubagents: "pi-desktop/agent/stop-subagents",
     agentStop: "pi-desktop/agent/stop",
+    agentPause: "pi-desktop/agent/pause",
+    agentContinuePausedTurn: "pi-desktop/agent/continue-paused-turn",
     agentQueuePush: "pi-desktop/agent/queue/push",
     agentQueueList: "pi-desktop/agent/queue/list",
     agentQueueRemove: "pi-desktop/agent/queue/remove",
@@ -181,6 +184,8 @@ export const IPC = {
     sessionCollaboration: "pi-desktop/session/collaboration",
     sessionCollaborationList: "pi-desktop/session/collaboration/list",
     sessionUsageCost: "pi-desktop/session/usageCost",
+    sessionGetCompactionFocus: "pi-desktop/session/compactionFocus/get",
+    sessionSetCompactionFocus: "pi-desktop/session/compactionFocus/set",
     /** Validate and select a durable session from a reviewed host operation. */
     sessionOpen: "pi-desktop/session/open",
     sessionDelete: "pi-desktop/session/delete",

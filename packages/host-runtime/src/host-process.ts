@@ -1,6 +1,7 @@
 import { constants as bufferConstants } from "node:buffer";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { FileDispatch } from "./file-dispatch.js";
 import {
   ErrorCodes,
   MAX_HOST_STDIN_LINE_BYTES,
@@ -81,6 +82,7 @@ export class HostProcess {
   private pending = new Map<
     string,
     {
+      method: string;
       resolve: (v: any) => void;
       reject: (e: Error) => void;
       timer?: ReturnType<typeof setTimeout>;
@@ -91,6 +93,7 @@ export class HostProcess {
   private disposed = false;
   private available = true;
   private closed = false;
+  private readonly files = new FileDispatch();
   private exitNotified = false;
   private exitObserved = false;
   private exitPromise: Promise<void>;
@@ -160,6 +163,7 @@ export class HostProcess {
     if (this.closed) return;
     this.available = false;
     this.closed = true;
+    this.files.close(error);
     for (const [, p] of this.pending) {
       if (p.timer) clearTimeout(p.timer);
       p.reject(error);
@@ -245,10 +249,10 @@ export class HostProcess {
       pending.reject(Object.assign(new Error(message), {
         code: kind === "limit" ? 1002 : 1000,
         errorCode,
-        data: { errorCode, scope: "host-response", observedCodeUnits, limitCodeUnits },
+        data: { errorCode, scope: "host-response", method: pending.method, observedCodeUnits, limitCodeUnits },
       }));
     }
-    console.warn(`[RPC] ${message} (${observedCodeUnits} UTF-16 code units observed, limit ${limitCodeUnits})`);
+    console.warn(`[RPC] ${pending?.method ?? "unknown"}: ${message} (${observedCodeUnits} UTF-16 code units observed, limit ${limitCodeUnits})`);
   }
 
   private onLine(line: string) {
@@ -303,6 +307,13 @@ export class HostProcess {
     params: unknown = {},
     timeoutOverrideMs?: number,
   ): Promise<T> {
+    if (method.startsWith("tools.")) {
+      return this.files.call(method, params, timeoutOverrideMs, timeout => this.send<T>(method, params, timeout));
+    }
+    return this.send<T>(method, params, timeoutOverrideMs);
+  }
+
+  private async send<T>(method: string, params: unknown, timeoutOverrideMs?: number): Promise<T> {
     for (const delayMs of [0, ...HOST_OVERLOAD_RETRY_DELAYS_MS]) {
       if (delayMs > 0) {
         await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
@@ -355,6 +366,7 @@ export class HostProcess {
         finish();
       };
       this.pending.set(id, {
+        method,
         resolve: (value) => settle(() => resolve(value)),
         reject: (error) => settle(() => reject(error)),
       });

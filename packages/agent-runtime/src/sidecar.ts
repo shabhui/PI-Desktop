@@ -1,3 +1,4 @@
+import { supportsNativeAudio, supportsNativeVideo } from "./provider-binding.js";
 import { parseMcpServerIds, parseMcpToolNames } from "./mcp-tool-selection.js";
 /**
  * Node pi agent sidecar.
@@ -9,6 +10,7 @@ import { cleanupSessionResources, type ModelAuth } from "@earendil-works/pi-ai";
 import { ParentHostProxy } from "./parent-host-proxy.js";
 import { visionFromModelConfig } from "./model-capabilities.js";
 import { restoreSessionHistory } from "./session-history-restore.js";
+import { resolveStoredPromptImages } from "./attachment-history.js";
 import { IDLE_RUNTIME_SWEEP_MS, IdleRuntimes } from "./idle-runtimes.js";
 import { classifyAgentError, classifiedRuntimeError } from "./agent-errors.js";
 import { ReportAdmission } from "./sidecar-report-admission.js";
@@ -43,9 +45,13 @@ import {
   acceptsCodemodePreference,
   isCommandShellOption,
   normalizeNetworkProxy,
+  normalizeSubagentConcurrencyLimit,
+  normalizeModelRequestSettings,
+  type ModelRequestSettings,
   OAUTH_AUTH_KIND,
   readNdjsonLines,
 } from "@pi-desktop/shared";
+import { configureProviderRequestLimit } from "./provider-request-concurrency.js";
 import type {
   AgentEventEnvelope,
   AskToolResolution,
@@ -76,6 +82,8 @@ function nativeProjectPaths(params: { projectPaths?: unknown } | undefined): str
 }
 
 const runtimes: RuntimeMap = new Map();
+let subagentConcurrencyUpdate: { limit: number } | undefined;
+let modelRequestUpdate: ModelRequestSettings | undefined;
 const subagentScheduler = new SubagentScheduler<DelegationRecord>({
   onLifecycle: event => notify("subagent.lifecycle", event),
   onStatusChanged: (sessionId, subagents) => notify("subagent.statusChanged", { sessionId, subagents }),
@@ -132,7 +140,7 @@ function testRuntimeIdentity(sessionId: string) {
   };
 }
 
-type RuntimeParams = {
+type RuntimeParams = ModelRequestSettings & {
   sessionId: string;
   /** Any valid mode id; validated by `parseModeLaunchParams`. */
   mode?: unknown;
@@ -144,6 +152,7 @@ type RuntimeParams = {
   thinkingLevel?: SessionThinkingLevel;
   providerRetryRules?: ProviderRetryRule[];
   infiniteProviderRetry?: boolean;
+  maxSubagentConcurrency?: number;
   backgroundJobContinuationEnabled?: boolean;
   backgroundCompletion?: UiMessage;
   /** Session `/fast` switch AND the model's opt-in, resolved by main (ADR 0334). */
@@ -166,6 +175,7 @@ type RuntimeParams = {
   subagentProviders?: Record<string, RuntimeProviderConfig>;
   /** Opted-in override keys, separate from definition-only pinned bindings. */
   subagentModelKeys?: string[];
+  requireSubagentModelAuthorization?: boolean;
   scratchDir?: string;
   /** Per-session visualization directory; omitted for remote sessions. */
   visualizationsDir?: string;
@@ -228,6 +238,13 @@ async function runtimeFor(
   modeTurn?: ModeTurnContext,
   admission?: ReportAdmission,
 ): Promise<DesktopAgentRuntime> {
+  const initialConcurrencyUpdate = subagentConcurrencyUpdate;
+  const initialRequestUpdate = modelRequestUpdate;
+  const requestSettings = () => modelRequestUpdate !== initialRequestUpdate && modelRequestUpdate
+    ? modelRequestUpdate : normalizeModelRequestSettings(params);
+  // A live setting received during retirement/history awaits wins over this launch snapshot.
+  const concurrencyLimit = () => subagentConcurrencyUpdate !== initialConcurrencyUpdate
+    ? subagentConcurrencyUpdate?.limit : params.maxSubagentConcurrency;
   const sessionId = String(params.sessionId);
   const { mode, modeDefinition } = parseModeLaunchParams(params);
   if (!isCommandShellOption(params.commandShell) || !params.commandShell.available) {
@@ -290,6 +307,7 @@ async function runtimeFor(
     subagents,
     subagentProviders,
     subagentModelKeys,
+    requireSubagentModelAuthorization: params.requireSubagentModelAuthorization === true,
     jevApiKey: params.jevApiKey,
     computerUseEnabled: params.computerUseEnabled === true,
     codemodeEnabled: mode === "ptc" ? !modeDefinition?.legacyPtc : acceptsCodemodePreference(mode) && params.codemodeEnabled === true,
@@ -314,13 +332,18 @@ async function runtimeFor(
     admission?.check();
   }
   if (reusable) {
+    reusable.setSubagentModels(subagentProviders, subagentModelKeys);
     reusable.setPluginSkills(pluginSkills);
     reusable.setCompactionSettings(params.compactionSettings);
     reusable.setInfiniteProviderRetry(params.infiniteProviderRetry === true);
+    reusable.updateModelRequestSettings(requestSettings());
+    reusable.updateMaxSubagentConcurrency(concurrencyLimit());
     reusable.setProviderRetryRules(params.providerRetryRules);
     reusable.setBackgroundJobContinuationEnabled(params.backgroundJobContinuationEnabled === true);
     reusable.setFastMode(params.fastMode === true);
     reusable.setMode(mode, modeDefinition);
+    runtimes.delete(sessionId);
+    runtimes.set(sessionId, reusable);
     return reusable;
   }
 
@@ -334,11 +357,17 @@ async function runtimeFor(
       projectPath: params.remoteWorkspace ? undefined : params.projectPath,
       attachmentsDir: params.attachmentsDir,
       supportsVision: visionFromModelConfig(params.provider.modelConfig),
+      supportsVideo: supportsNativeVideo(provider),
+      supportsAudio: supportsNativeAudio(provider),
     },
   });
   admission?.check();
   const runtime = new DesktopAgentRuntime({
     host: hostProxy,
+    readCompactionFocus: async () => {
+      const { focus } = await hostProxy.call<{ focus: string }>("session.getCompactionFocus", { sessionId }, 5_000);
+      return focus;
+    },
     subagentScheduler,
     ...(params.pluginModelContextEnabled === true ? {
       readPluginModelContext: (input, signal) => signal?.aborted
@@ -355,6 +384,8 @@ async function runtimeFor(
     commandShell: params.commandShell,
     thinkingLevel,
     infiniteProviderRetry: params.infiniteProviderRetry === true,
+    ...requestSettings(),
+    maxSubagentConcurrency: concurrencyLimit(),
     providerRetryRules: params.providerRetryRules,
     backgroundJobContinuationEnabled: params.backgroundJobContinuationEnabled === true,
     fastMode: params.fastMode === true,
@@ -374,6 +405,7 @@ async function runtimeFor(
     subagents,
     subagentProviders,
     subagentModelKeys,
+    requireSubagentModelAuthorization: params.requireSubagentModelAuthorization === true,
     projectPath: params.projectPath,
     remoteWorkspace: params.remoteWorkspace,
     workspaceRoot: params.workspaceRoot,
@@ -394,25 +426,23 @@ async function runtimeFor(
     },
     onDiagnostic: (diagnostic) => notify("agent.diagnostic", diagnostic),
   });
+  runtimes.delete(sessionId);
   runtimes.set(sessionId, runtime);
   if (trustedExtensions.length > 0 || provider.extensionAgentKey) extensionRuntimes.add(runtime);
   runtime.setCacheWarmingForeground(sessionId === cacheWarmingSessionId);
   runtime.setCacheWarmingEnabled(cacheWarmingEnabled);
   runtime.setCacheWarmingWaitAllowed(cacheWarmingWaitAllowed);
-  // Load failures are diagnostics, never a failed prompt (spec 16 §4.4).
-  await runtime.loadTrustedExtensions().catch(() => undefined);
-  if (provider.extensionAgentKey) {
-    const activated = await runtime.activateTrustedExtensionAgent(
-      provider.extensionAgentKey,
-      provider.modelId,
-    );
-    if (!activated) {
-      throw Object.assign(new Error("plugin agent is not available"), {
-        rpcCode: -32000,
-        errorCode: "MODEL_NOT_CONFIGURED",
-      });
+  // Loading optional extensions is diagnostic, not fatal to ordinary prompts.
+    await runtime.loadTrustedExtensions().catch(() => undefined);
+    if (provider.extensionAgentKey) {
+      const activated = await runtime.activateTrustedExtensionAgent(provider.extensionAgentKey, provider.modelId);
+      if (!activated) {
+        throw Object.assign(new Error("plugin agent is not available"), {
+          rpcCode: -32000,
+          errorCode: "MODEL_NOT_CONFIGURED",
+        });
+      }
     }
-  }
   return runtime;
 }
 
@@ -435,7 +465,33 @@ async function handle(method: string, params: any, admission?: ReportAdmission):
             : undefined,
         );
       }
+      if (params && typeof params === "object" && "maxSubagentConcurrency" in params) {
+        const limit = normalizeSubagentConcurrencyLimit(params.maxSubagentConcurrency);
+        subagentConcurrencyUpdate = { limit };
+        for (const runtime of runtimes.values()) runtime.updateMaxSubagentConcurrency(limit);
+      }
+      if (params && typeof params === "object" && ("compactionThinkingLevel" in params || "streamIdleTimeoutSeconds" in params)) {
+        modelRequestUpdate = normalizeModelRequestSettings(params);
+        for (const runtime of runtimes.values()) runtime.updateModelRequestSettings(modelRequestUpdate);
+      }
       return { ok: true, mode: "host-proxy" };
+    }
+    case "provider.concurrencyLimit": {
+      const providerId = params?.providerId;
+      const limit = params?.maxConcurrentRequests;
+      const updatedAt = params?.updatedAt;
+      if (
+        typeof providerId !== "string" || !providerId ||
+        (limit !== null && (!Number.isInteger(limit) || limit < 1 || limit > 256)) ||
+        typeof updatedAt !== "string" || !updatedAt
+      ) {
+        throw Object.assign(new Error("invalid provider concurrency limit"), {
+          rpcCode: -32602,
+          errorCode: "INVALID_ARGUMENT",
+        });
+      }
+      configureProviderRequestLimit(providerId, limit === null ? undefined : limit, updatedAt);
+      return { ok: true };
     }
     case "sidecar.health":
       // Retained runtimes may be idle. Never open a service or scan session
@@ -514,6 +570,13 @@ async function handle(method: string, params: any, admission?: ReportAdmission):
       }
       return { ok: true };
     }
+    case "agent.refreshSubagentModelCatalog": {
+      const keys = Array.isArray(params?.keys)
+        ? params.keys.filter((key: unknown): key is string => typeof key === "string" && key.includes("/"))
+        : [];
+      for (const runtime of runtimes.values()) runtime.refreshSubagentModelCatalog(keys);
+      return { ok: true };
+    }
     case "agent.configureModel": {
       const runtime = runtimes.get(String(params?.sessionId ?? ""));
       if (!runtime || !params?.provider || typeof params.turnId !== "string") {
@@ -537,9 +600,9 @@ async function handle(method: string, params: any, admission?: ReportAdmission):
         typeof params.turnId === "string" && params.turnId.trim()
           ? params.turnId
           : randomUUID();
-      const attachments = Array.isArray(params.attachments)
-        ? (params.attachments as RuntimePromptAttachment[])
-        : undefined;
+      const attachments = await resolveStoredPromptImages(
+        Array.isArray(params.attachments) ? params.attachments : undefined, params.attachmentsDir, () => admission?.check(),
+      );
       // Trusted run context from Electron main; a malformed one rejects the
       // prompt before any runtime is touched (ADR mode-definitions).
       const modeTurn = parseModePromptTurn(params.modeTurn, parseModeLaunchParams(params));
@@ -587,7 +650,10 @@ async function handle(method: string, params: any, admission?: ReportAdmission):
       if (method === "agent.steeringContext") return runtime.steeringContext(expectedTurnId);
       const prompt: RuntimePrompt = {
         text: String(params.content ?? ""),
-        attachments: Array.isArray(params.attachments) ? params.attachments : undefined,
+        attachments: await resolveStoredPromptImages(
+          Array.isArray(params.attachments) ? params.attachments : undefined, params.attachmentsDir,
+          () => runtime.steeringContext(expectedTurnId),
+        ),
         mcpServerIds: parseMcpServerIds(params.mcpServerIds),
         mcpToolNames: parseMcpToolNames(params.mcpToolNames),
       };
@@ -673,6 +739,14 @@ async function handle(method: string, params: any, admission?: ReportAdmission):
         return { requested: false };
       }
       return runtime?.requestGracefulStop() ?? { requested: false };
+    }
+    case "agent.pause":
+    case "agent.continuePausedTurn": {
+      const runtime = runtimes.get(String(params.sessionId));
+      const turnId = typeof params.turnId === "string" ? params.turnId : "";
+      return method === "agent.pause"
+        ? runtime?.requestPause(turnId) ?? { requested: false }
+        : runtime?.continuePausedTurn(turnId) ?? { continued: false };
     }
     case "asktool.resolve": {
       const sessionId = String(params.sessionId ?? "");

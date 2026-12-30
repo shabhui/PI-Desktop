@@ -95,6 +95,27 @@ export function selectDelegationTools(options: {
   return { tools, withheld };
 }
 
+/** Requirements validate the effective tool set; they never grant access. */
+export function delegationToolRequirementError(
+  value: unknown,
+  available: readonly string[],
+  withheld: readonly string[],
+): string | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length === 0 || value.length > 32 ||
+      !value.every((name): name is string => typeof name === "string" &&
+        name.trim().length > 0 && name.length <= 128 && !/\p{Cc}/u.test(name))) {
+    return "`requiredTools` must contain 1–32 non-empty tool names. No delegation was started.";
+  }
+  const missing = [...new Set(value.map((name) => name.trim()))].filter((name) => !available.includes(name));
+  if (!missing.length) return undefined;
+  const scoped = missing.filter((name) => withheld.includes(name));
+  const reason = scoped.length
+    ? ` The write scope withholds ${scoped.join(", ")}; preserve that boundary and run the required commands in an authorized executor.`
+    : " Choose a role and mode that already allow these tools, or keep the execution in the parent.";
+  return `Required tools unavailable: ${missing.join(", ")}.${reason} No delegation was started.`;
+}
+
 export function thinkingForDelegationModel(input: {
   role: SubagentDefinition;
   provider: RuntimeProviderConfig;

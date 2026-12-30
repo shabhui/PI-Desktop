@@ -59,6 +59,7 @@ test("launch resolves definition-only pins without granting Task.model selection
   assert.ok(initial.subagentProviders["fixture/backup"]);
   assert.deepEqual(initial.subagents.find((d) => d.name === "private-reviewer").fallbackModels, [{ providerId: "fixture", modelId: "backup" }]);
   assert.deepEqual(initial.subagentModelKeys, ["fixture/allowed"]);
+  assert.equal(initial.requireSubagentModelAuthorization, true, "catalog bindings never grant explicit overrides");
   assert.equal(initial.subagents.find((d) => d.name === "private-reviewer").model.modelId, "private");
 
   // A pin already in the resolved map still needs an independent opt-in.
@@ -78,6 +79,6 @@ test("launch resolves definition-only pins without granting Task.model selection
   ] });
   const collision = (await launch()).sidecarParams;
   assert.equal(collision.subagentProviders["fixture/private"].id, provider.id);
-  assert.equal(collision.subagentProviders["other-account/private"].id, "other-account");
-  assert.deepEqual(collision.subagentModelKeys, ["other-account/private"]);
+  assert.equal(collision.subagentProviders["Other/private"].id, "other-account");
+  assert.deepEqual(collision.subagentModelKeys, ["Other/private"]);
 });

@@ -125,12 +125,19 @@ it("hands a file for the Host over once, under its own name, and leaves nothing 
 });
 
 it("accepts no other path as an upload", async () => {
-  const outside = join(dataDir, "secret.md");
+  const external = join(dataDir, "external");
+  await mkdir(external);
+  const outside = join(external, "secret.md");
   await writeFile(outside, "secret");
   await expect(requireHostUpload(dataDir, outside)).rejects.toMatchObject({ code: "NOT_FOUND" });
-  await mkdir(join(dataDir, "uploads"));
-  await symlink(outside, join(dataDir, "uploads", "link.md"), "file");
-  for (const path of [outside, join(dataDir, "uploads", "link.md"), join(dataDir, "uploads", "..", "secret.md"), join(dataDir, "uploads")]) {
+  const uploads = join(dataDir, "uploads");
+  await mkdir(uploads);
+  const link = join(uploads, "link");
+  const redirectFolder = process.platform === "win32";
+  await symlink(redirectFolder ? external : outside, link, redirectFolder ? "junction" : "file");
+  const redirected = redirectFolder ? join(link, "secret.md") : link;
+  expect(await realpath(redirected)).toBe(outside);
+  for (const path of [outside, redirected, join(uploads, "..", "external", "secret.md"), uploads]) {
     await expect(requireHostUpload(dataDir, path)).rejects.toMatchObject({ code: "NOT_FOUND" });
   }
 });

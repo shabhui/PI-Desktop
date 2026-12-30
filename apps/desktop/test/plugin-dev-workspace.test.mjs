@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { createRequire } from "node:module";
+import { createRequire, register } from "node:module";
 import test from "node:test";
 import ts from "typescript";
 import * as devkit from "@pi-desktop/plugin-devkit";
@@ -21,9 +21,8 @@ function loadModule(url, dependencies = {}) {
   return module.exports;
 }
 
-const { resolveWithinRoot } = loadModule(
-  new URL("../../../packages/host-runtime/src/workspace-files.ts", import.meta.url),
-);
+register(new URL("./helpers/ts-import-hooks.mjs", import.meta.url));
+const { resolveWithinRoot } = await import("../../../packages/host-runtime/src/workspace-files.ts");
 const { registerPluginDevTools } = loadModule(
   new URL("../electron/main/plugin-dev-tools.ts", import.meta.url),
   { "@pi-desktop/plugin-devkit": devkit, "@pi-desktop/host-runtime": { resolveWithinRoot } },
@@ -68,7 +67,7 @@ function hostFor(sessions, scratchRoot) {
     calls,
     async call(method, input) {
       calls.push({ method, input });
-      if (method === "session.get") return { session: sessions[input.id] ?? null };
+      if (method === "session.getMetadata") return { session: sessions[input.id] ?? null };
       if (method === "session.getScratchPath") return { path: join(scratchRoot, input.sessionId) };
       if (method === "worktree.location") return { path: sessions[input.sessionId].worktreePath };
       if (method === "plugins.loadDev") return { plugin: { permissions: [] } };
@@ -164,7 +163,7 @@ test("an unresolved isolated worktree does not fall back to a project or scratch
   assert.ok(!host.calls.some(({ method }) => method === "session.getScratchPath"));
 });
 
-for (const method of ["session.get", "session.getScratchPath", "worktree.location"]) {
+for (const method of ["session.getMetadata", "session.getScratchPath", "worktree.location"]) {
   test(`${method} errors remain observable instead of becoming no-workspace errors`, async () => {
     const host = hostFor({ temporary: method === "worktree.location" ? { worktree: {} } : {} }, tmpdir());
     const call = host.call.bind(host);

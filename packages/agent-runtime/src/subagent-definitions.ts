@@ -67,7 +67,7 @@ You are Explorer — a fast codebase navigation specialist.
 
 - Prefer Grep for text/regex patterns (strings, symbols, comments), Glob for
   file discovery by name or extension, Read for specific files.
-- Fire several searches in parallel when the answer needs more than one place.
+- Use a small number of targeted searches in parallel only when independent; prefer focused results and bounded Read windows over opening many full files.
 - Follow definitions and call sites; do not stop at the first hit if the
   question implies more than one place.
 - Quote the few lines that answer the question and cite \`path:line\` for each.
@@ -418,6 +418,26 @@ export function findSubagentProviderSource<T extends SubagentProviderSource>(
   return nameMatches.length === 1 ? nameMatches[0] : undefined;
 }
 
+/** Choose a readable key only when Main resolves it back to this account. */
+export function subagentProviderPart<T extends SubagentProviderSource>(
+  provider: T,
+  providers: readonly T[],
+): string {
+  const enabled = providers.filter((row) => row.enabled !== false);
+  const candidates = [
+    provider.vendorKey?.trim() && providerAlias(provider.vendorKey) !== "custom"
+      ? provider.vendorKey.trim()
+      : "",
+    provider.name.trim(),
+  ];
+  for (const candidate of candidates) {
+    if (candidate && findSubagentProviderSource(candidate, enabled)?.id === provider.id) {
+      return candidate;
+    }
+  }
+  return provider.id;
+}
+
 /** Why `findSubagentProviderSource` returned nothing: missing vs ambiguous. */
 export function subagentProviderLookupError(
   providerId: string,
@@ -434,6 +454,18 @@ export function subagentProviderLookupError(
     return `provider alias "${providerId}" matches multiple accounts; use the exact provider id`;
   }
   return `no provider matches "${providerId}"`;
+}
+
+export function createLaunchSecretLookup(read: (id: string) => Promise<string | undefined>) {
+  const pending = new Map<string, Promise<string | undefined>>();
+  return (id: string) => {
+    let value = pending.get(id);
+    if (!value) {
+      value = read(id);
+      pending.set(id, value);
+    }
+    return value;
+  };
 }
 
 /**
@@ -489,7 +521,7 @@ export async function resolveSubagentProviders(input: {
       continue;
     }
     const isVendorAccount = provider.authKind === OAUTH_AUTH_KIND;
-    if (!isVendorAccount && !secrets.has(provider.id)) {
+    if (!isVendorAccount && provider.authKind !== "none" && !secrets.has(provider.id)) {
       try {
         secrets.set(provider.id, await input.getSecret(provider.id));
       } catch {
@@ -528,7 +560,7 @@ export async function resolveSubagentProviders(input: {
     const capabilities = binding ??
       resolvedModel?.capabilities ??
       capabilitiesFromModelConfig(modelConfig);
-    const apiStyle = binding?.apiStyle ?? provider.apiStyle;
+    const apiStyle = binding?.apiStyle ?? modelConfig.magpieTransport?.apiStyle ?? provider.apiStyle;
     resolved[key] = {
       id: provider.id,
       name: provider.name,

@@ -31,50 +31,46 @@ export function useComposerImagePreview({
   const currentSessionId = useAppStore((s) => s.activeSessionId ?? "");
   const workspaceRoot = useAppStore((s) => s.workspace?.path ?? null);
   const attachmentsAllowed = useAppStore((s) => sessionAllows(s.sessions.find((item) => item.id === sessionId) ?? (sessionId.startsWith("remote:") ? { id: sessionId } : undefined), "canAttach"));
-  const images = useMemo(() => references.filter((reference) =>
-    attachmentsAllowed &&
-    reference.sessionId === sessionId &&
-    isImageReference(reference),
-  ), [references, sessionId, attachmentsAllowed]);
+  const visibleImages = useMemo(() => references.filter((reference) =>
+    attachmentsAllowed && reference.sessionId === sessionId && isImageReference(reference) &&
+    (!reference.token || value.includes(reference.token)),
+  ), [references, sessionId, attachmentsAllowed, value]);
   const [request, setRequest] = useState<PreviewRequest | null>(null);
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [generation, setGeneration] = useState(0);
   const [loaded, setLoaded] = useState<{
-    images: typeof images;
+    image: ComposerFileReference;
     workspaceRoot: string | null;
-    sources: Map<string, ComposerImageSource>;
+    generation: number;
+    source: ComposerImageSource;
   } | null>(null);
-
-  useEffect(() => {
-    let current = true;
-    const sources = new Map<string, ComposerImageSource>();
-    const publish = () => {
-      if (current) setLoaded({ images, workspaceRoot, sources: new Map(sources) });
-    };
-    publish();
-    for (const reference of images) {
-      void api.fsReadImageDataUrl(reference.path, reference.mimeType, sessionId ?? undefined).then(
-        (result) => {
-          sources.set(reference.id, result.kind === "image" && result.dataUrl
-            ? { status: "ready", src: result.dataUrl }
-            : { status: "error" });
-          publish();
-        },
-        () => {
-          sources.set(reference.id, { status: "error" });
-          publish();
-        },
-      );
-    }
-    return () => { current = false; };
-  }, [images, workspaceRoot, generation]);
-
-  const sources = loaded?.images === images && loaded.workspaceRoot === workspaceRoot
-    ? loaded.sources : undefined;
-  const visibleImages = images.filter((image) => !image.token || value.includes(image.token));
   const valid = request != null && request.sessionId === currentSessionId &&
     request.sessionId === sessionId && request.workspaceRoot === workspaceRoot &&
     visibleImages.some((image) => image.id === request.id);
   useEffect(() => { if (!valid) setRequest(null); }, [valid]);
+  const selectedId = valid ? request.id : hoveredId;
+  const selected = selectedId && sessionId === currentSessionId
+    ? visibleImages.find((image) => image.id === selectedId) : undefined;
+
+  useEffect(() => {
+    if (!selected) {
+      setLoaded(null);
+      return;
+    }
+    let current = true;
+    const publish = (source: ComposerImageSource) => {
+      if (current) setLoaded({ image: selected, workspaceRoot, generation, source });
+    };
+    void api.fsReadImageDataUrl(selected.path, selected.mimeType, sessionId).then(
+      (result) => publish(result.kind === "image" && result.dataUrl
+        ? { status: "ready", src: result.dataUrl } : { status: "error" }),
+      () => publish({ status: "error" }),
+    );
+    return () => { current = false; };
+  }, [selected, sessionId, workspaceRoot, generation]);
+  const source: ComposerImageSource = loaded && loaded.image === selected &&
+    loaded.workspaceRoot === workspaceRoot && loaded.generation === generation
+    ? loaded.source : { status: "loading" };
 
   const open = useCallback((reference: ComposerFileReference) => {
     const store = useAppStore.getState();
@@ -109,7 +105,8 @@ export function useComposerImagePreview({
   const retry = useCallback(() => setGeneration((current) => current + 1), []);
   return {
     images: visibleImages,
-    sources,
+    setHoveredId,
+    hover: !valid && selected && source.status === "ready" ? { id: selected.id, src: source.src } : null,
     open,
     close,
     select,
@@ -117,7 +114,7 @@ export function useComposerImagePreview({
     preview: valid && request ? {
       ...request,
       images: visibleImages,
-      source: sources?.get(request.id) ?? { status: "loading" } as ComposerImageSource,
+      source,
     } : null,
   };
 }

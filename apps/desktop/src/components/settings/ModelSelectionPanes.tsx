@@ -25,9 +25,12 @@ import {
   type ThinkingLevel,
 } from "@pi-desktop/shared";
 import { api } from "../../lib/api";
+import { MAGPIE_PAGE_SIZE } from "../../lib/magpie-catalog";
 import { Badge, Button, Field, HelpIcon, Input, TooltipButton, cx } from "../ui";
 import { IconChevronRight, IconClose, IconGripVertical, IconPlus, IconRefresh, IconSearch } from "../icons";
 import { ModelAdvancedSettings } from "./ModelAdvancedSettings";
+import { MagpieSettingsCatalog } from "./MagpieSettingsCatalog";
+import { API_STYLE_LABEL_KEYS } from "./provider-api-style";
 import { filterChosenModels, hidesAddedBinding } from "./model-chosen-filter";
 import {
   applyCustomModelLookup,
@@ -212,6 +215,8 @@ export type ModelSelectionPanesProps = {
    * tool offer the checkbox at all.
    */
   apiStyle?: string;
+  magpieManaged?: boolean;
+  magpieName?: string;
   /**
    * What this entry knows about where a hand-typed id belongs. The picker
    * passes it to the model-library lookup that seeds a custom row's published
@@ -236,6 +241,8 @@ export function ModelSelectionPanes({
   busy = false,
   onReload,
   apiStyle,
+  magpieManaged,
+  magpieName,
   imageModelIds,
   lookupContext,
   onImageModelChange,
@@ -246,6 +253,7 @@ export function ModelSelectionPanes({
   const { rows, models, publishedLevelsById, setModels } = selection;
   const [modelQuery, setModelQuery] = useState("");
   const [chosenQuery, setChosenQuery] = useState("");
+  const [chosenLimit, setChosenLimit] = useState(MAGPIE_PAGE_SIZE);
   const [customModelId, setCustomModelId] = useState("");
   const [customModelError, setCustomModelError] = useState("");
   // Keep selections scannable; advanced settings stay folded until requested.
@@ -261,13 +269,13 @@ export function ModelSelectionPanes({
       ? listedRows.filter((row) => row.info && row.info.source !== "user")
       : listedRows;
     const needle = modelQuery.trim().toLowerCase();
-    if (!needle) return availableRows;
+    if (magpieManaged || !needle) return availableRows;
     return availableRows.filter(
       (row) =>
         row.id.toLowerCase().includes(needle) ||
         row.displayName.toLowerCase().includes(needle),
     );
-  }, [modelQuery, rows, discovery.source]);
+  }, [magpieManaged, modelQuery, rows, discovery.source]);
 
   const selected = useMemo(
     () => new Set(models.map((binding) => binding.id.toLowerCase())),
@@ -296,18 +304,6 @@ export function ModelSelectionPanes({
     if (models.length === 0) setChosenQuery("");
   }, [models.length]);
 
-  // Use the same published endpoint routing as the runtime. A disabled control
-  // means this connection is not integrated, not that the vendor cannot search.
-  const nativeWebSearchWireCapable = nativeWebSearchSupportedOn(apiStyle, lookupContext?.baseUrl);
-  // Fast mode rides the Responses `service_tier` field; the hint names what
-  // the priority tier costs on this wire (ADR 0334).
-  const fastModeBilling = fastModeBillingOn(apiStyle);
-  const fastModeHint = fastModeBilling === "subscription"
-    ? "settings.fastModeAllowedSubscriptionHint"
-    : fastModeBilling === "usage"
-      ? "settings.fastModeAllowedUsageHint"
-      : "settings.fastModeAllowedUnsupported";
-
   /**
    * The chosen list narrows with the discovered list's rule plus the binding's
    * alias: a case-insensitive substring match over the id, the alias, and the
@@ -315,10 +311,12 @@ export function ModelSelectionPanes({
    * rule lives in `model-chosen-filter`, so the pane, the add paths below, and
    * the tests execute one implementation instead of three copies of it.
    */
-  const visibleChosen = useMemo(
+  const matchingChosen = useMemo(
     () => filterChosenModels(models, chosenQuery, rows),
     [chosenQuery, models, rows],
   );
+  const visibleChosen = useMemo(() => magpieManaged
+    ? matchingChosen.slice(0, chosenLimit) : matchingChosen, [chosenLimit, magpieManaged, matchingChosen]);
   const reorder = useModelReorder(visibleChosen, setModels, busy);
 
   /** Keep the wire id of the selected row, even if catalog spelling differs. */
@@ -420,6 +418,7 @@ export function ModelSelectionPanes({
     setCustomModelId("");
     setCustomModelError("");
     keepAddedModelVisible([binding]);
+    if (magpieManaged && matchingChosen.length >= chosenLimit) setChosenQuery(binding.id);
     // A discovered row already carries the published record, so only the
     // not-yet-known id needs the extra lookup.
     if (!discovered?.info) void enrichCustomModel(binding);
@@ -430,7 +429,12 @@ export function ModelSelectionPanes({
   const emptyFetchError = discovery.status === "error" && rows.length === 0;
 
   const modelListBody =
-    discovery.status === "idle" ? (
+    magpieManaged && visibleRows.length > 0 ? (
+      <MagpieSettingsCatalog name={magpieName ?? listTitle} rows={visibleRows} selected={selected}
+        busy={busy || discovery.status === "loading"} setModels={setModels}
+        bindingForRow={bindingForRow} keepAddedModelVisible={keepAddedModelVisible} />
+    ) : discovery.status === "idle" ? (
+      magpieManaged ? <div className="provider-models-placeholder">{t("settings.fetchModelList")}</div> :
       <div className="provider-models-placeholder">{t("settings.modelsEmptyHint")}</div>
     ) : emptyFetchError ? (
       <div className="provider-models-placeholder is-error">
@@ -502,7 +506,7 @@ export function ModelSelectionPanes({
       <div className="provider-models">
         <div className="provider-models-head">
           <div className="provider-models-heading">
-            {visibleRows.length > 0 ? (
+            {!magpieManaged && visibleRows.length > 0 ? (
               <input
                 type="checkbox"
                 className="provider-models-check provider-models-select-all"
@@ -552,7 +556,7 @@ export function ModelSelectionPanes({
               </button>
             ) : null}
           </div>
-          <div className="provider-models-search-wrap">
+          {!magpieManaged && <div className="provider-models-search-wrap">
             <IconSearch size={13} aria-hidden />
             <input
               className="provider-models-search"
@@ -565,7 +569,7 @@ export function ModelSelectionPanes({
               autoComplete="off"
               onChange={(event) => setModelQuery(event.target.value)}
             />
-          </div>
+          </div>}
         </div>
 
         {modelListBody}
@@ -587,7 +591,10 @@ export function ModelSelectionPanes({
               autoCorrect="off"
               autoCapitalize="off"
               autoComplete="off"
-              onChange={(event) => setChosenQuery(event.target.value)}
+              onChange={(event) => {
+                setChosenQuery(event.target.value);
+                setChosenLimit(MAGPIE_PAGE_SIZE);
+              }}
             />
           </div>
         </div>
@@ -604,6 +611,16 @@ export function ModelSelectionPanes({
               const publishedLevels =
                 publishedLevelsById.get(binding.id.toLowerCase()) ?? [];
               const info = infoById.get(binding.id.toLowerCase());
+              const advertisedStyle = magpieManaged && info?.modelId === binding.id && info.discoveryState !== "unlisted"
+                ? info.magpieApiStyle : undefined;
+              const modelStyle = magpieManaged ? advertisedStyle : apiStyle;
+              const nativeWebSearchWireCapable = nativeWebSearchSupportedOn(modelStyle, lookupContext?.baseUrl);
+              const fastModeBilling = fastModeBillingOn(modelStyle);
+              const fastModeHint = fastModeBilling === "subscription"
+                ? "settings.fastModeAllowedSubscriptionHint"
+                : fastModeBilling === "usage"
+                  ? "settings.fastModeAllowedUsageHint"
+                  : "settings.fastModeAllowedUnsupported";
               // The row's published window, so the hint below the field can say
               // the number still follows it.
               const publishedContextWindow = publishedModelLimit(info, "contextWindow");
@@ -656,8 +673,11 @@ export function ModelSelectionPanes({
                     ) : null}
                     {imageModelSelected ? <Badge>{t("settings.imageModelSelected")}</Badge> : null}
                     <span className="provider-chosen-row-limits">
-                      {formatTokenCount(displayedContextWindow)} ·{" "}
-                      {formatTokenCount(displayedMaxTokens)}
+                      {advertisedStyle ? t(API_STYLE_LABEL_KEYS[advertisedStyle]) : magpieManaged ? (
+                        `Magpie · ${t("extensions.subagents.maxTokensDefault")}`
+                      ) : (
+                        <>{formatTokenCount(displayedContextWindow)} · {formatTokenCount(displayedMaxTokens)}</>
+                      )}
                     </span>
                     <TooltipButton
                       type="button"
@@ -691,12 +711,13 @@ export function ModelSelectionPanes({
                   </div>
                   <ModelAdvancedSettings
                     id={advancedId}
+                    magpieManaged={magpieManaged}
                     hidden={!expanded}
                     binding={binding}
                     info={info}
                     publishedLevels={publishedLevels}
                     followsCatalog={followsCatalog}
-                    apiStyle={apiStyle}
+                    apiStyle={modelStyle}
                     busy={busy}
                     imageModelSelected={imageModelSelected}
                     onImageModelChange={onImageModelChange}
@@ -708,6 +729,11 @@ export function ModelSelectionPanes({
                 </li>
               );
             })}
+            {visibleChosen.length < matchingChosen.length && <li>
+              <Button type="button" variant="ghost" size="sm" onClick={() => setChosenLimit(limit => limit + MAGPIE_PAGE_SIZE)}>
+                {t("nav.loadMoreCount", { count: Math.min(MAGPIE_PAGE_SIZE, matchingChosen.length - visibleChosen.length) })}
+              </Button>
+            </li>}
           </ul>
         )}
 

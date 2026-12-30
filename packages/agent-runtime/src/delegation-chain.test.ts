@@ -455,7 +455,18 @@ it("archive hydration preserves a running chain and its accumulated read budget"
   const active = start(registry, { delegateSessionId: "live", delegationId: "live-run" });
   registry.noteReads("live", ["current.ts"], 45000);
   registry.hydrateMissing([chain({ delegateSessionId: "live", delegationIds: ["old-run"], latestStatus: "completed", readLineCount: 0 }), chain({ delegateSessionId: "archived" })]);
-  expect(registry.lookup("live-run")).toMatchObject({ ...active, readLineCount: 45000, readFiles: ["current.ts"], latestStatus: "running" });
-  expect(registry.lookup("old-run")).toBeUndefined();
+  const current = registry.lookup("live-run");
+  expect(current).toMatchObject({
+    delegateSessionId: active.delegateSessionId,
+    latestDelegationId: "live-run",
+    latestStatus: "running",
+    delegationIds: ["old-run", "live-run"],
+    readLineCount: 45000,
+    readFiles: ["current.ts"],
+  });
+  expect(registry.lookup("old-run")).toBe(current);
+  expect(registry.lookup("call-1")).toBeUndefined(); // Also belongs to the other restored chain.
+  expect(registry.lookup("call-live-run")).toBe(current);
+  expect(registry.lookup("live")).toBe(current);
   expect(registry.lookup("del-3")?.delegateSessionId).toBe("archived");
 });

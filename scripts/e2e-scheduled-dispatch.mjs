@@ -4,7 +4,7 @@ import { mkdtemp, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Host, resolveHostBinary } from "./e2e/host.mjs";
-import { createScheduledRunner, executeScheduledTask } from "../apps/desktop/electron/main/runtime/scheduled-runner.ts";
+import { createScheduledRunner, createSessionStopDispatcher, executeScheduledTask, releaseScheduledRun } from "../apps/desktop/electron/main/runtime/scheduled-runner.ts";
 
 const root = await mkdtemp(join(tmpdir(), "pi-scheduled-dispatch-"));
 const project = join(root, "project");
@@ -67,6 +67,47 @@ try {
     assert.equal((await host.call("scheduled.listRuns", { taskId: task.id })).runs[0].status, "completed");
   }
   console.log("PASS independent admission, overlap prevention, stop, durable completed runs after restart");
+  await host.call("workspace.set", { path: project });
+  const { session } = await host.call("session.create", { title: "Existing chat", mode: "agent", projectPath: project });
+  const sessionId = session.id;
+  const { task } = await host.call("scheduled.create", {
+    title: "Stop follow-up", prompt: "Check the result", cadence: "daily",
+    schedule: { hour: 9, minute: 0, weekday: 0 }, workspacePath: project,
+    sessionMode: "reuse", targetSessionId: sessionId, runOnSessionStop: true,
+  });
+  assert.equal(task.runOnSessionStop, true);
+  const user = await host.call("session.beginTurn", { sessionId });
+  assert.deepEqual((await host.call("scheduled.sessionStopped", { sessionId })).ids, []);
+  await host.call("session.endTurn", { turnId: user.turnId, status: "aborted", createNotification: false });
+  const runs = new Map();
+  const triggered = [];
+  const stopped = createSessionStopDispatcher({
+    getHost: () => host, isQuitting: () => false, isSessionBusy: () => false,
+    runs, waitForTurnSettlement: assert.fail, report: error => errors.push(error),
+    prompt: async (target, content, permission, runId) => {
+      assert.equal(target, sessionId);
+      assert.equal(content, task.prompt);
+      assert.equal(permission, "ask");
+      const { turnId } = await host.call("session.beginTurn", { sessionId: target });
+      triggered.push({ turnId, runId });
+      return { turnId };
+    },
+  });
+  await Promise.all([stopped(sessionId, user.turnId), stopped(sessionId, user.turnId)]);
+  assert.deepEqual(errors, []);
+  assert.equal(triggered.length, 1);
+  const [{ runId, turnId }] = triggered;
+  assert.equal(runs.get(sessionId).get(turnId), runId);
+  const armed = (await host.call("scheduled.list")).tasks.find(candidate => candidate.id === task.id);
+  assert.equal(armed.nextRunAt, task.nextRunAt);
+  await host.call("session.endTurn", { turnId, status: "completed", createNotification: false });
+  await host.call("scheduled.finishRun", { runId, status: "completed" });
+  releaseScheduledRun(runs, sessionId, turnId, runId);
+  await host.call("scheduled.update", { id: task.id, enabled: false });
+  await stopped(sessionId, "disabled");
+  assert.equal(triggered.length, 1);
+  assert.equal((await host.call("scheduled.listRuns", { taskId: task.id })).runs[0].sessionId, sessionId);
+  console.log("PASS stop trigger reuses the idle chat once, respects disabled tasks and leaves the clock intact");
 } finally {
   clearTimeout(deadline);
   runner?.stop();

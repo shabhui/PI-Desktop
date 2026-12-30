@@ -79,6 +79,12 @@ describe("session links", () => {
     expect(parseSessionLinkToken("@src/index.ts")).toBeNull();
   });
 
+  it("round-trips a full-history link with its complete span", () => {
+    const link = formatSessionLink("abc", true);
+    expect(parseSessionLinkToken(link)).toBe("abc");
+    expect(sessionLinkSpans(link)).toEqual([{ id: "abc", start: 0, end: link.length, fullHistory: true }]);
+  });
+
   it("reports every link span in text order", () => {
     const text = `first ${formatSessionLink("aaa")} then ${formatSessionLink("bbb")}`;
     const spans = sessionLinkSpans(text);

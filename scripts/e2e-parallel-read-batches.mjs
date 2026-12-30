@@ -8,8 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DesktopAgentRuntime } from "../packages/agent-runtime/dist/runtime.js";
 import { SubagentRun } from "../packages/agent-runtime/dist/subagent.js";
-import { PROTOCOL_VERSION } from "../packages/shared/dist/protocol.js";
-import { Host, resolveHostBinary } from "./e2e/host.mjs";
+import { HostProcess } from "../packages/host-runtime/dist/host-process.js";
+import { resolveHostBinary } from "./e2e/host.mjs";
 import { createSession, configureSession, beginTurn, endTurn } from "./e2e/session.mjs";
 
 const scratch = await mkdtemp(join(tmpdir(), "pi-parallel-read-"));
@@ -57,10 +57,15 @@ const server = createServer(async (req, res) => {
   }
 });
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-const host = new Host(resolveHostBinary(), join(scratch, "data"));
+const host = new HostProcess({ binaryPath: resolveHostBinary(), dataDir: join(scratch, "data"), onStderr: () => {} });
+const permissions = [];
+host.onNotification((method, params) => {
+  if (method === "permissions.request") permissions.push(params);
+});
 let runtime, turnId;
 const events = [];
 const returnedReads = [];
+let holdReadResponses = true;
 let releaseReads;
 let barrier = new Promise(resolve => { releaseReads = resolve; });
 let barrierTimeout = setTimeout(releaseReads, 10_000);
@@ -74,12 +79,16 @@ let gated = new Set();
 let gatedEntered = new Set();
 let releaseGate = () => {};
 let gate = Promise.resolve();
+let gateTimeout;
 function holdUntilAllEnter(ids) {
   gated = new Set(ids);
   gatedEntered = new Set();
   gate = new Promise(resolve => { releaseGate = resolve; });
-  const timer = setTimeout(releaseGate, 10_000);
-  return () => clearTimeout(timer);
+  gateTimeout = setTimeout(releaseGate, 10_000);
+  return () => {
+    clearTimeout(gateTimeout);
+    gateTimeout = undefined;
+  };
 }
 const toolMessages = request => request.messages.filter(message => message.role === "tool");
 async function runTurn(session, prompt) {
@@ -91,7 +100,7 @@ async function runTurn(session, prompt) {
   return requests.slice(before);
 }
 try {
-  await host.start(PROTOCOL_VERSION);
+  await host.handshake();
   const session = await createSession(host, workspace, "Parallel reads");
   await configureSession(host, session, "agent", "auto");
   turnId = await beginTurn(host, session.id);
@@ -99,18 +108,21 @@ try {
   host.call = async (method, args, timeout) => {
     if (method === "tools.fileBatchRegister") registered.add(args.toolCallId);
     if (method !== "tools.execute") return call(method, args, timeout);
-    dispatch.push(`${args.toolCallId}:start`);
+    const toolCallId = args.toolCallId;
+    const toolName = args.toolName;
+    const path = args.args?.path;
+    dispatch.push(`${toolCallId}:start`);
     const result = await call(method, args, timeout);
-    dispatch.push(`${args.toolCallId}:end`);
-    hostResults.set(args.toolCallId, result);
-    if (["read-a", "read-b"].includes(args.toolCallId)) {
-      returnedReads.push(args.toolCallId);
+    dispatch.push(`${toolCallId}:end`);
+    hostResults.set(toolCallId, result);
+    if (holdReadResponses && toolName === "Read" && ["a.txt", "b.txt"].includes(path)) {
+      returnedReads.push(path);
       if (returnedReads.length === 2) releaseReads();
       await barrier;
       assert.equal(returnedReads.length, 2, "second Read never dispatched before the first response was released");
     }
-    if (gated.has(args.toolCallId)) {
-      gatedEntered.add(args.toolCallId);
+    if (gated.has(toolCallId)) {
+      gatedEntered.add(toolCallId);
       if (gatedEntered.size === gated.size) releaseGate();
       await gate;
       assert.equal(gatedEntered.size, gated.size, `${[...gated].join(", ")} did not all dispatch before the first response was released`);
@@ -129,7 +141,7 @@ try {
   });
   await runtime.prompt("Read and search the fixture files.", "fixture-user", turnId);
   assert.equal(requests.length, 2);
-  assert.deepEqual(returnedReads.slice().sort(), ["read-a", "read-b"]);
+  assert.deepEqual(returnedReads.slice().sort(), ["a.txt", "b.txt"]);
   const results = toolMessages(requests[1]);
   assert.deepEqual(results.map(message => message.tool_call_id), readCalls.map(call => call.id));
   assert.match(JSON.stringify(results[0].content), /alpha-marker/);
@@ -156,7 +168,7 @@ try {
     tools: runtime.scopeDelegateTools(tools, definition, "fixture-delegate", apply),
     beforeToolCall: async context => {
       await runtime.preparePathToolCall(context, apply, names);
-      await runtime.registerBatchCall(context, names);
+      await runtime.registerBatchCall(context, names, undefined, "fixture-delegate");
       return undefined;
     },
     onTurnEnd: message => runtime.batchPlanner.settleBatch(message),
@@ -164,7 +176,7 @@ try {
   });
   const report = await child.run();
   assert.equal(report.status, "completed");
-  assert.deepEqual(returnedReads.slice().sort(), ["read-a", "read-b"]);
+  assert.deepEqual(returnedReads.slice().sort(), ["a.txt", "b.txt"]);
   assert.equal(requests.length, 4);
   assert.deepEqual(toolMessages(requests[3]).map(message => message.tool_call_id), readCalls.map(call => call.id));
   assert.equal(runtime.agent.state.systemPrompt, parentPrompt);
@@ -172,6 +184,37 @@ try {
   turnId = undefined;
   releaseReads();
   clearTimeout(barrierTimeout);
+  // Later scenarios reuse these paths but own their response gates.
+  holdReadResponses = false;
+
+  await mkdir(join(workspace, "lookup"));
+  await writeFile(join(workspace, "lookup", "a[1].txt"), "marker[1]. first\nother\nmarker[1]. second\n");
+  await writeFile(join(workspace, "lookup", "a1.txt"), "marker1Z\n");
+  const precise = [
+    { id: "lookup-exact", name: "Glob", arguments: { mode: "exact", path: "lookup", pattern: "a[1].txt" } },
+    { id: "lookup-list", name: "Glob", arguments: { mode: "list", path: "lookup", pattern: "*", limit: 1 } },
+    { id: "lookup-text", name: "Grep", arguments: { literal: true, path: "lookup", pattern: "marker[1].", scanLimit: 5, headLimit: 1 } },
+  ];
+  respond = body => toolMessages(body).some(m => m.tool_call_id === "lookup-exact") ? undefined : precise;
+  const lookupRequests = await runTurn(session, "Find the exact filename and literal text, and list one item.");
+  const lookupMessages = toolMessages(lookupRequests.at(-1)).slice(-3);
+  assert.deepEqual(lookupMessages.map(message => message.tool_call_id), precise.map(call => call.id));
+  assert.match(JSON.stringify(lookupMessages[0].content), /a\[1\]\.txt/);
+  assert.match(JSON.stringify(lookupMessages[1].content), /nextOffset/);
+  assert.match(JSON.stringify(lookupMessages[2].content), /marker\[1\]\./);
+  assert.doesNotMatch(JSON.stringify(lookupMessages[2].content), /marker1Z/);
+  assert.match(JSON.stringify(lookupMessages[2].content), /nextScanLine/);
+  const cursor = hostResults.get("lookup-text").content;
+  assert.equal(cursor.nextScanLine, 3);
+  const resume = { ...precise[2].arguments, scanOffset: cursor.nextScanOffset, scanLine: cursor.nextScanLine };
+  respond = body => toolMessages(body).some(m => m.tool_call_id === "lookup-resume")
+    ? undefined : [{ id: "lookup-resume", name: "Grep", arguments: resume }];
+  const resumed = await runTurn(session, "Continue the literal search from its cursor.");
+  const lastHit = toolMessages(resumed.at(-1)).at(-1);
+  assert.equal(lastHit.tool_call_id, "lookup-resume");
+  assert.match(JSON.stringify(lastHit.content), /marker\[1\]\. second/);
+  assert.doesNotMatch(JSON.stringify(lastHit.content), /marker\[1\]\. first/);
+  assert.equal(hostResults.get("lookup-resume").content.truncated, false);
 
   // [Read a, Write b, Read c]: no claim conflicts, so all three reach Host
   // before any response is released, and results keep source order.
@@ -263,7 +306,7 @@ try {
       tools:runtime.scopeDelegateTools(writerTools,writer,"alias-child",childInstructions),
       beforeToolCall:async context=>{
         await runtime.preparePathToolCall(context,childInstructions,writerNames);
-        await runtime.registerBatchCall(context,writerNames);
+        await runtime.registerBatchCall(context,writerNames,undefined,"alias-child");
       },
       onTurnEnd:message=>runtime.batchPlanner.settleBatch(message),onEvent:envelope=>events.push(envelope.event),
     });
@@ -274,24 +317,54 @@ try {
     assert.equal(await readFile(join(workspace,alias),"utf8"),childAfter);
   }
 
-  // Two same-batch Writes to different files each leave a review snapshot;
-  // rolling both back restores both files.
+  // Four same-batch Writes target independent existing files and each retain a
+  // separate review snapshot. This exercises Runtime -> real Host and rollback;
+  // the Rust spawn_blocking gate, not this response barrier, proves body overlap.
+  const originals = new Map([
+    ["c.txt", "gamma-marker\n"],
+    ["d.txt", "delta-marker\n"],
+    ["e.txt", "original-e\n"],
+    ["f.txt", "original-f\n"],
+  ]);
+  for (const [path, content] of originals) await writeFile(join(workspace, path), content);
   const writes = [
-    { id: "rollback-write-c", name: "Write", arguments: { path: "c.txt", content: "overwritten-c\n" } },
-    { id: "rollback-write-d", name: "Write", arguments: { path: "d.txt", content: "overwritten-d\n" } },
+    { id: "four-write-c", name: "Write", arguments: { path: "c.txt", content: "overwritten-c\n" } },
+    { id: "four-write-d", name: "Write", arguments: { path: "d.txt", content: "overwritten-d\n" } },
+    { id: "four-write-e", name: "Write", arguments: { path: "e.txt", content: "overwritten-e\n" } },
+    { id: "four-write-f", name: "Write", arguments: { path: "f.txt", content: "overwritten-f\n" } },
   ];
-  respond = body => toolMessages(body).some(m => m.tool_call_id === "rollback-write-c") ? undefined : writes;
-  await runTurn(session, "Overwrite c and d.");
-  assert.equal(await readFile(join(workspace, "c.txt"), "utf8"), "overwritten-c\n");
-  assert.equal(await readFile(join(workspace, "d.txt"), "utf8"), "overwritten-d\n");
+  respond = body => toolMessages(body).some(message => message.tool_call_id === writes[0].id) ? undefined : writes;
+  const releaseWriteResponses = holdUntilAllEnter(writes.map(({ id }) => id));
+  let writeRequests;
+  try {
+    writeRequests = await runTurn(session, "Overwrite four independent fixture files.");
+  } finally {
+    releaseWriteResponses();
+    releaseGate();
+  }
+  assert.deepEqual([...gatedEntered].sort(), writes.map(({ id }) => id).sort());
+  const writeResults = toolMessages(writeRequests.at(-1)).filter(message =>
+    writes.some(({ id }) => id === message.tool_call_id));
+  assert.deepEqual(writeResults.map(message => message.tool_call_id), writes.map(({ id }) => id));
+  const snapshots = [];
   for (const { id } of writes) {
+    assert.equal(hostResults.get(id)?.ok, true, `${id}: ${JSON.stringify(hostResults.get(id))}`);
     const snapshotId = hostResults.get(id)?.content?.review?.snapshotId;
     assert.ok(snapshotId, `${id} left no review snapshot`);
+    snapshots.push(snapshotId);
+  }
+  assert.equal(new Set(snapshots).size, writes.length, "writes did not retain distinct snapshots");
+  for (const snapshotId of snapshots) {
     const outcome = await host.call("review.rollback", { sessionId: session.id, snapshotId });
     assert.equal(outcome.status ?? outcome.outcome?.status, "rolledBack", JSON.stringify(outcome));
   }
-  assert.equal(await readFile(join(workspace, "c.txt"), "utf8"), "gamma-marker\n");
-  assert.equal(await readFile(join(workspace, "d.txt"), "utf8"), "delta-marker\n");
+  for (const [path, content] of originals) {
+    assert.equal(await readFile(join(workspace, path), "utf8"), content);
+  }
+  const drainedWrites = (await host.call("app.health")).toolBudget;
+  assert.equal(drainedWrites.active, 0, "write batch left active Host capacity");
+  assert.equal(drainedWrites.queued, 0, "write batch left queued Host calls");
+  gated = new Set();
 
   // #2870: OpenAI Responses-style composite ids (`call_<id>|<item_id>`) exceed
   // the Host's 256-byte internal id budget. An all-file-tool message is still
@@ -328,13 +401,13 @@ try {
   ];
   respond = body => toolMessages(body).some(m => m.tool_call_id === "ask-write-e") ? undefined : asks;
   const asked = runTurn(session, "Write e and f.");
-  const permissionFor = id => host.notifications.find(n => n.method === "permissions.request" && n.params?.toolCallId === id);
+  const permissionFor = id => permissions.find(request => request.toolCallId === id);
   for (let attempt = 0; attempt < 200 && !asks.every(({ id }) => permissionFor(id)); attempt += 1) {
     await new Promise(resolve => setTimeout(resolve, 25));
   }
   assert.ok(asks.every(({ id }) => permissionFor(id)), "both Writes should await approval together");
-  await host.call("permissions.resolve", { requestId: permissionFor("ask-write-e").params.requestId, decision: "deny" });
-  await host.call("permissions.resolve", { requestId: permissionFor("ask-write-f").params.requestId, decision: "allow-once" });
+  await host.call("permissions.resolve", { requestId: permissionFor("ask-write-e").requestId, decision: "deny" });
+  await host.call("permissions.resolve", { requestId: permissionFor("ask-write-f").requestId, decision: "allow-once" });
   const askRequests = await asked;
   assert.equal(await readFile(join(workspace, "e.txt"), "utf8"), "original-e\n");
   assert.equal(await readFile(join(workspace, "f.txt"), "utf8"), "approved\n");
@@ -343,14 +416,16 @@ try {
   assert.equal(hostResults.get("ask-write-e")?.ok, false);
   assert.equal(hostResults.get("ask-write-f")?.ok, true);
   assert.equal(events.some(event => event.type === "error"), false);
-  console.log("PASS parallel-file E2E: parent/delegate Runtime/pi with real Host, concurrent dispatch, source-order results, alias Read/Write both orders, real-tag Edit, two-Write rollback, 458-byte provider tool-call ids, concurrent ask-mode approvals");
+  console.log("PASS parallel-file E2E: parent/delegate Runtime/pi with real Host, concurrent dispatch, source-order results, alias Read/Write both orders, real-tag Edit, four-Write rollback, 458-byte provider tool-call ids, concurrent ask-mode approvals");
 } finally {
   releaseReads();
+  if (gateTimeout) clearTimeout(gateTimeout);
+  gateTimeout = undefined;
   releaseGate();
   clearTimeout(barrierTimeout);
   await runtime?.dispose();
   if (turnId) await endTurn(host, turnId, "error");
-  await host.stop();
+  await host.dispose();
   server.closeAllConnections();
   await new Promise(resolve => server.close(resolve));
   await rm(scratch, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });

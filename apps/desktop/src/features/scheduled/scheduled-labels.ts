@@ -1,6 +1,6 @@
 import type { TFunction } from "i18next";
 import type { ScheduledTask, ScheduledTaskCadence, ScheduledTaskRun } from "@pi-desktop/shared";
-import { intervalAmount } from "./scheduled-format";
+import { formatScheduleClock, intervalAmount } from "./scheduled-format";
 
 /** One vocabulary for run status and cadence labels, shared by the rail, the
  * history rows, the detail facts, and the run-content header. */
@@ -38,4 +38,13 @@ export function cadenceLabel(t: TFunction, task: ScheduledTask): string {
       ? t("scheduled.intervalHours", { count: amount.value })
       : t("scheduled.intervalMinutes", { count: amount.value });
   return t("scheduled.intervalEvery", { value });
+}
+
+export function taskScheduleLabel(t: TFunction, task: ScheduledTask): string {
+  const clock = cadenceHasClock(task.cadence) ? formatScheduleClock(task.schedule) : null;
+  const cadence = cadenceLabel(t, task);
+  const timed = clock ? `${cadence} · ${clock}` : cadence;
+  if (!task.runOnSessionStop || task.sessionMode !== "reuse" || !task.targetSessionId) return timed;
+  const trigger = t("scheduled.atSessionStop");
+  return task.cadence === "manual" ? trigger : `${timed} · ${trigger}`;
 }

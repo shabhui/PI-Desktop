@@ -157,6 +157,7 @@ export type ScheduledTask = {
    * opening a scheduler-owned conversation.
    */
   targetSessionId?: string;
+  runOnSessionStop?: boolean;
   providerId?: string;
   modelId?: string;
 };

@@ -9,6 +9,7 @@ pub(crate) fn provider_from_row(
     let legacy_model_id: Option<String> = row.get(9)?;
     let config_raw: String = row.get(11).unwrap_or_else(|_| "{}".to_string());
     let models = config_model_bindings(&config_raw, legacy_model_id.clone(), &id);
+    let legacy_model_id = legacy_model_id.filter(|_| id != magpie::ID);
     let has_api_key = secret_ref.as_ref().map(|r| secrets.has(r)).unwrap_or(false);
     let has_oauth = secrets.has(&secret_ref_for_provider_oauth(&id));
     Ok(ProviderPublic {
@@ -56,6 +57,10 @@ pub(crate) fn provider_from_row(
             .get::<_, String>(11)
             .ok()
             .and_then(|raw| config_limit_f64(&raw, "temperature")),
+        max_concurrent_requests: row
+            .get::<_, String>(11)
+            .ok()
+            .and_then(|raw| config_limit_concurrent_requests(&raw)),
         owner_plugin_id: row.get(14)?,
         created_at: ms_to_ts(row.get(12)?),
         updated_at: ms_to_ts(row.get(13)?),
@@ -67,6 +72,7 @@ pub fn list_providers(
     secrets: &SecretStore,
     include_disabled: bool,
 ) -> Result<Vec<ProviderPublic>> {
+    magpie::protect_legacy(db);
     let sql = if include_disabled {
         format!("{PROVIDER_SELECT} ORDER BY created_at ASC")
     } else {
@@ -111,6 +117,7 @@ fn hydrate_dynamic_plugin_models(db: &Database, provider: &mut ProviderPublic) -
                     .any(|value| value == "vision")
                     .then_some(true),
                 supports_documents: None,
+                supports_video: None,
                 available_for_subagents: None,
                 native_web_search: None,
                 fast_mode_allowed: None,
@@ -141,6 +148,7 @@ pub fn create_provider(
     if let Some(models) = input.models.as_deref() {
         validate_model_aliases(models)?;
     }
+    validate_provider_concurrency_limit(input.max_concurrent_requests)?;
     let secret_ref = secret_ref_for_provider(&id);
     let mut backend = None;
     if let Some(secret) = input.secret_value.as_ref().filter(|s| !s.is_empty()) {
@@ -165,6 +173,7 @@ pub fn create_provider(
             context_window: input.context_window,
             max_output_tokens: input.max_output_tokens,
             temperature: input.temperature,
+            max_concurrent_requests: input.max_concurrent_requests,
         },
     )?;
     let config_json = match input.oauth_account_label.as_deref() {
@@ -210,6 +219,26 @@ pub fn create_provider(
     get_provider(db, secrets, &id)?.ok_or_else(|| anyhow::anyhow!("provider missing after create"))
 }
 
+/// A managed Magpie row needs a PI-owned copy in the same write as the
+/// compatibility list. Only explicit model changes replace the selection.
+fn prepare_model_write(
+    id: &str,
+    config: Option<&mut String>,
+    models: Option<&[ModelBinding]>,
+    default_id: Option<String>,
+) -> Result<Option<String>> {
+    let Some(models) = models else {
+        return Ok(default_id);
+    };
+    if id == magpie::ID {
+        let raw = config.ok_or_else(|| anyhow!("missing provider model configuration"))?;
+        let normalized = normalize_model_bindings(models);
+        *raw = magpie::save_selection(raw, &normalized)?;
+        return Ok(normalized.first().map(|model| model.id.clone()));
+    }
+    Ok(default_id.or_else(|| models.first().map(|model| model.id.clone())))
+}
+
 /// Import a user-owned provider while preserving its stable id. Ordinary
 /// settings flows continue to use `create_provider` and receive a fresh UUID;
 /// configuration sync is the only caller allowed to restore an existing id so
@@ -236,6 +265,7 @@ pub(crate) fn create_provider_with_id(
     if let Some(models) = input.models.as_deref() {
         validate_model_aliases(models)?;
     }
+    validate_provider_concurrency_limit(input.max_concurrent_requests)?;
     let now = now_ms();
     let secret_ref = secret_ref_for_provider(id);
     let mut backend = None;
@@ -260,16 +290,23 @@ pub(crate) fn create_provider_with_id(
             context_window: input.context_window,
             max_output_tokens: input.max_output_tokens,
             temperature: input.temperature,
+            max_concurrent_requests: input.max_concurrent_requests,
         },
     )?;
     let config_json = match input.oauth_account_label.as_deref() {
         Some(label) => config_with_oauth_account_label(&config_json, label)?,
         None => config_json,
     };
-    let config_json = match input.headers.as_ref() {
+    let mut config_json = match input.headers.as_ref() {
         Some(headers) => config_with_headers(&config_json, headers)?,
         None => config_json,
     };
+    let default_id = prepare_model_write(
+        id,
+        Some(&mut config_json),
+        input.models.as_deref(),
+        input.default_model_id,
+    )?;
     db.conn()
         .prepare_cached(
             "INSERT INTO providers (
@@ -291,12 +328,7 @@ pub(crate) fn create_provider_with_id(
                 None
             },
             input.api_style,
-            input.default_model_id.or_else(|| {
-                input
-                    .models
-                    .as_ref()
-                    .and_then(|models| models.first().map(|model| model.id.clone()))
-            }),
+            default_id,
             config_json,
             now,
         ])?;
@@ -308,7 +340,9 @@ pub fn update_provider(
     secrets: &SecretStore,
     input: ProviderUpdateInput,
 ) -> Result<Option<ProviderPublic>> {
-    let Some(current) = get_provider(db, secrets, &input.id)? else {
+    // Read without migrating: validation must not mutate a rejected provider,
+    // and a model replacement already records the new selection in one write.
+    let Some(current) = read_provider(db, secrets, &input.id)? else {
         return Ok(None);
     };
     // A plugin-declared row is refreshed from its manifest on every load, so a
@@ -324,6 +358,7 @@ pub fn update_provider(
     if let Some(models) = input.models.as_deref() {
         validate_model_aliases(models)?;
     }
+    validate_provider_concurrency_limit(input.max_concurrent_requests)?;
     let raw_config: String = db.conn().query_row(
         "SELECT config_json FROM providers WHERE id = ?1",
         params![input.id],
@@ -332,6 +367,9 @@ pub fn update_provider(
     // Do not let a partial read silently replace unreadable stored bindings.
     if input.models.is_some() {
         ensure_model_bindings_update_safe(&raw_config)?;
+        if input.id == magpie::ID {
+            magpie::selection(&raw_config, magpie::SelectionMode::RequireComplete)?;
+        }
     }
     // The discovered answer belongs to the endpoint that produced it, and the
     // cached rows carry no endpoint of their own: an edit that moves the address
@@ -380,6 +418,7 @@ pub fn update_provider(
             context_window: input.context_window,
             max_output_tokens: input.max_output_tokens,
             temperature: input.temperature,
+            max_concurrent_requests: input.max_concurrent_requests,
         },
     )?;
     // An empty label clears the badge, which is what logout sends.
@@ -391,13 +430,19 @@ pub fn update_provider(
         None => config_json,
     };
     // An empty map clears stored headers so adapter defaults return.
-    let config_json = match input.headers.as_ref() {
+    let mut config_json = match input.headers.as_ref() {
         Some(headers) => Some(config_with_headers(
             config_json.as_deref().unwrap_or(&raw_config),
             headers,
         )?),
         None => config_json,
     };
+    let default_id = prepare_model_write(
+        &input.id,
+        config_json.as_mut(),
+        input.models.as_deref(),
+        input.default_model_id,
+    )?;
 
     if clear_api_key {
         secrets.delete(&api_key_ref)?;
@@ -415,12 +460,12 @@ pub fn update_provider(
                 protocol = COALESCE(?4, protocol),
                 base_url = COALESCE(?5, base_url),
                 auth_kind = COALESCE(?6, auth_kind),
-                default_model_id = COALESCE(?7, default_model_id),
+                default_model_id = CASE WHEN ?15 THEN ?7 ELSE COALESCE(?7, default_model_id) END,
                 api_style = COALESCE(?8, api_style),
                 enabled = COALESCE(?9, enabled),
                 secret_ref = CASE WHEN ?14 THEN NULL ELSE COALESCE(?10, secret_ref) END,
                 config_json = COALESCE(?11, config_json),
-                updated_at = ?12
+                updated_at = MAX(updated_at + 1, ?12)
              WHERE id = ?13",
         )?
         .execute(params![
@@ -430,19 +475,15 @@ pub fn update_provider(
             input.protocol,
             input.base_url,
             input.auth_kind,
-            input.default_model_id.or_else(|| {
-                input
-                    .models
-                    .as_ref()
-                    .and_then(|models| models.first().map(|model| model.id.clone()))
-            }),
+            default_id,
             input.api_style,
             input.enabled.map(|b| if b { 1 } else { 0 }),
             secret_ref,
             config_json,
             now_ms(),
             input.id,
-            clear_api_key
+            clear_api_key,
+            input.id == magpie::ID && input.models.is_some(),
         ])?;
     // A save that drops bindings also forgets their cached rows. The cache is
     // the service's answer, and a model the user removed is no longer part of
@@ -559,7 +600,7 @@ pub fn set_provider_secret(
             upsert_secret_meta(db, &api_key_ref, id, &backend)?;
             db.conn()
                 .prepare_cached(
-                    "UPDATE providers SET secret_ref = ?2, updated_at = ?3 WHERE id = ?1",
+                    "UPDATE providers SET secret_ref = ?2, updated_at = MAX(updated_at + 1, ?3) WHERE id = ?1",
                 )?
                 .execute(params![id, api_key_ref, now_ms()])?;
         }
@@ -570,7 +611,7 @@ pub fn set_provider_secret(
                 .execute(params![api_key_ref])?;
             db.conn()
                 .prepare_cached(
-                    "UPDATE providers SET secret_ref = NULL, updated_at = ?2 WHERE id = ?1",
+                    "UPDATE providers SET secret_ref = NULL, updated_at = MAX(updated_at + 1, ?2) WHERE id = ?1",
                 )?
                 .execute(params![id, now_ms()])?;
         }
@@ -582,6 +623,13 @@ pub fn get_provider(
     secrets: &SecretStore,
     id: &str,
 ) -> Result<Option<ProviderPublic>> {
+    if id == magpie::ID {
+        magpie::protect_legacy(db);
+    }
+    read_provider(db, secrets, id)
+}
+
+fn read_provider(db: &Database, secrets: &SecretStore, id: &str) -> Result<Option<ProviderPublic>> {
     let sql = format!("{PROVIDER_SELECT} WHERE id = ?1");
     let mut provider = db
         .conn()

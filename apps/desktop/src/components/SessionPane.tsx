@@ -35,6 +35,10 @@ export const SessionPane = memo(function SessionPane({
   }, [sessionId, visible]);
   const transcript = useTranscriptView(sessionId);
   const loadTranscriptPage = useAppStore((state) => state.loadTranscriptPage);
+  const loadOlder = useCallback(
+    () => loadTranscriptPage(sessionId, "before"),
+    [loadTranscriptPage, sessionId],
+  );
   const find = useChatFind(pane, visible, sessionId, transcript, loadTranscriptPage);
   const returnToLatest = useAppStore((state) => state.returnToLatestTranscript);
   const prepareReturnToLatest = useAppStore((state) => state.prepareReturnToLatestTranscript);
@@ -87,7 +91,7 @@ export const SessionPane = memo(function SessionPane({
           sessionId={sessionId}
           messages={transcript.messages}
           hasMoreBefore={transcript.hasMoreBefore}
-          onLoadOlder={() => loadTranscriptPage(sessionId, "before")}
+          onLoadOlder={loadOlder}
           searchTarget={find ? find.target : searchTarget}
           readingWindow={transcript.historical}
           liveTail={transcript.liveTail}

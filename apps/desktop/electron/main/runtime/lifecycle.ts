@@ -29,6 +29,7 @@ export type RuntimeLifecycleDependencies = {
   sendToRenderer: (channel: string, payload: unknown) => void;
   startHost: () => Promise<void>;
   startSidecar: () => Promise<void>;
+  reconcileAgentTurns: () => Promise<void>;
   drainApprovedPlanExecutions: () => Promise<void>;
   applyNetworkProxyFromAppSettings: (settings: unknown) => Promise<unknown>;
   plugins: PluginRuntime;
@@ -53,6 +54,7 @@ export function createRuntimeLifecycle({
   sendToRenderer,
   startHost,
   startSidecar,
+  reconcileAgentTurns,
   drainApprovedPlanExecutions,
   applyNetworkProxyFromAppSettings,
   plugins,
@@ -119,7 +121,10 @@ export function createRuntimeLifecycle({
       },
       sidecar: startSidecar,
     },
-    afterRestart: () => drainApprovedPlanExecutions(),
+    afterRestart: async () => {
+      await reconcileAgentTurns();
+      await drainApprovedPlanExecutions();
+    },
     isUnrecoverable: (error) => Boolean(schemaTooNewOf(error)) || isGlibcUnsupportedError(error),
     isShuttingDown: isQuitting,
     onEvent: (event) => {

@@ -188,14 +188,13 @@ test("a configured model keeps its published record when discovery omits it", ()
 test("the published record is not shaped by the stored override", () => {
   // ModelInfo.modalities is the baseline the panel compares against. Applying
   // the binding to it would make an override its own justification.
-  assert.match(
-    mainSource,
-    /modalities: operationMetadata\?\.modalities \?\? catalogModelConfig\.modalities \?\? \{ input: \["text"\], output: \["text"\] \}/,
-  );
   const decorate = mainSource.slice(
     mainSource.indexOf("const decorate ="),
     mainSource.indexOf("const withConfiguredBindings"),
   );
+  assert.match(decorate, /const published = operationMetadata\?\.modalities \?\? catalogModelConfig\.modalities \?\? \{ input: \["text"\] as const, output: \["text"\] as const \}/);
+  assert.match(decorate, /const modalities = gateway && model\.magpieMedia\s+\? \{ \.\.\.published, input: magpieInputModalities\(published\.input, model\.magpieMedia\) \}\s+: published;/);
+  assert.match(decorate, /^\s+modalities,$/m);
   assert.doesNotMatch(decorate, /reasoning: capabilities\.supportsReasoning/);
   assert.doesNotMatch(
     decorate,
@@ -225,12 +224,10 @@ test("a model the catalog does not describe still reports its binding overrides"
     providerCatalogSource.indexOf("const normalizeThinkingLevel ="),
   );
   const sessionBlock = providerCatalogSource.slice(
-    providerCatalogSource.indexOf("const enrichSession ="),
-    providerCatalogSource.indexOf(
-      "\n  return {\n    bindingForModel",
-      providerCatalogSource.indexOf("const enrichSession ="),
-    ),
+    providerCatalogSource.indexOf("const sessionCapabilities ="),
+    providerCatalogSource.indexOf("const enrichSessions ="),
   );
+  assert.match(sessionBlock, /const enrichSession =[\s\S]*?\.\.\.sessionCapabilities\(session, providers, defaults\)/);
   for (const block of [providerBlock, sessionBlock]) {
     assert.match(block, /modelConfigWithBinding\(/);
     assert.match(block, /catalogModelConfigFor\(modelsDevCatalog/);
@@ -297,7 +294,8 @@ test("the offered default and the saved default use one order", () => {
 
 test("model settings let the user allow Fast mode per model on Responses wires", () => {
   // ADR 0334: the opt-in lives on the binding; `/fast` is the per-session switch.
-  assert.match(pickerSource, /const fastModeBilling = fastModeBillingOn\(apiStyle\);/);
+  assert.match(pickerSource, /const modelStyle = magpieManaged \? advertisedStyle : apiStyle;/);
+  assert.match(pickerSource, /const fastModeBilling = fastModeBillingOn\(modelStyle\);/);
   assert.match(pickerSource, /checked=\{binding\.fastModeAllowed === true\}/);
   assert.match(pickerSource, /disabled=\{!fastModeBilling\}/);
   assert.match(pickerSource, /fastModeAllowed: event\.target\.checked \|\| undefined/);

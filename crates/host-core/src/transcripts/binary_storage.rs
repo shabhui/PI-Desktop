@@ -569,7 +569,55 @@ fn restore_texts(envelope: &Envelope) -> Result<Vec<RestoredMirror>> {
         .collect())
 }
 
-pub(crate) fn decode(mut value: Value) -> Result<Value> {
+pub(crate) fn decode(value: Value) -> Result<Value> {
+    decode_with_data_policy(value, false)
+}
+
+/// Expand binary content only as far as a renderer's display budget needs.
+/// The original data table is validated before truncation, so a display preview
+/// cannot hide malformed or duplicate stored image data.
+pub(super) fn decode_for_display(mut value: Value, limit: usize) -> Result<Value> {
+    {
+        let Some(object) = value.as_object_mut() else {
+            return Ok(value);
+        };
+        let Some(storage) = object.get_mut("binaryStorage") else {
+            return Ok(value);
+        };
+        if limit == 0 {
+            return Err(anyhow!("display content limit must be positive"));
+        }
+        if let Some(data) = storage.get_mut("data").and_then(Value::as_array_mut) {
+            if data.is_empty() {
+                return Err(invalid("invalid data table"));
+            }
+            let mut unique = HashSet::with_capacity(data.len());
+            for entry in data.iter() {
+                let Some(encoded) = entry.as_str() else {
+                    return Err(invalid("invalid data table"));
+                };
+                if !base64(encoded) || !unique.insert(encoded) {
+                    return Err(invalid("invalid data table"));
+                }
+            }
+            drop(unique);
+            for entry in data.iter_mut() {
+                let Value::String(encoded) = entry else {
+                    return Err(invalid("invalid data table"));
+                };
+                if encoded.len() > limit {
+                    // Stored image data is base64 ASCII, so this byte boundary
+                    // cannot split a UTF-8 character.
+                    encoded.truncate(limit);
+                    encoded.shrink_to_fit();
+                }
+            }
+        }
+    }
+    decode_with_data_policy(value, true)
+}
+
+fn decode_with_data_policy(mut value: Value, allow_duplicate_data: bool) -> Result<Value> {
     let Some(object) = value.as_object_mut() else {
         return Ok(value);
     };
@@ -585,7 +633,7 @@ pub(crate) fn decode(mut value: Value) -> Result<Value> {
         || envelope
             .data
             .iter()
-            .any(|s| !base64(s) || !unique.insert(s))
+            .any(|s| !base64(s) || (!allow_duplicate_data && !unique.insert(s)))
     {
         return Err(invalid("invalid data table"));
     }
@@ -680,6 +728,22 @@ pub(super) fn read<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
     let value = parse_line(text)?;
     let encoded = value.get("binaryStorage").is_some();
     let decoded = decode(value)?;
+    serde_json::from_value(decoded).map_err(|e| {
+        if encoded {
+            invalid(e.to_string())
+        } else {
+            anyhow!(e)
+        }
+    })
+}
+
+pub(super) fn read_for_display<T: serde::de::DeserializeOwned>(
+    text: &str,
+    content_limit: usize,
+) -> Result<T> {
+    let value = parse_line(text)?;
+    let encoded = value.get("binaryStorage").is_some();
+    let decoded = decode_for_display(value, content_limit)?;
     serde_json::from_value(decoded).map_err(|e| {
         if encoded {
             invalid(e.to_string())

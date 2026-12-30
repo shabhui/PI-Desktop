@@ -1,8 +1,8 @@
 import type { ModelInfo, ProviderPublic } from "@pi-desktop/shared";
 import type { TFunction } from "i18next";
 import type { CSSProperties, RefObject } from "react";
-import { IconCheck, IconEye, IconSearch, IconSettings, IconSparkles, IconX } from "../../../components/icons";
-import { TooltipButton } from "../../../components/ui";
+import { IconCheck, IconChevronRight, IconEye, IconSearch, IconSettings, IconSparkles, IconX } from "../../../components/icons";
+import { Button, TooltipButton } from "../../../components/ui";
 import {
   composerModelBadges,
   composerModelBinding,
@@ -17,6 +17,7 @@ import type { ComposerModelSection } from "./hooks/useComposerModelMenu";
 export type ComposerModelGroup = {
   provider: ProviderPublic;
   providerDisplayName: string;
+  catalogSection?: string;
   models: ModelInfo[];
 };
 
@@ -148,7 +149,8 @@ export function ComposerModelList({
 }) {
   const isActive = (provider: ProviderPublic, model: ModelInfo) =>
     selectedProviderId === provider.id && sameComposerModelId(selectedModelId ?? "", model.modelId);
-  const flatCount = recentEntries.length + modelGroups.reduce((sum, group) => sum + group.models.length, 0);
+  const flatCount = recentEntries.length + modelGroups.reduce((sum, group) =>
+    sum + group.models.length + (group.catalogSection ? 1 : 0), 0);
   const railIndex = sections.findIndex((section) => section.id === activeSection);
   const recentLabelCounts = new Map<string, number>();
   for (const { provider, model } of recentEntries) {
@@ -267,6 +269,10 @@ export function ComposerModelList({
               {searching ? (
                 <div className="composer-model-group-label">{group.providerDisplayName}</div>
               ) : null}
+              {group.catalogSection && <Button type="button" role="menuitem" aria-haspopup="dialog" variant="ghost"
+                className="magpie-browse" onClick={() => group.catalogSection && selectSection(group.catalogSection)}>
+                {t("settings.magpieBrowse")}<IconChevronRight size={14} aria-hidden />
+              </Button>}
               {group.models.map((model) => {
                 const index = flatIndex++;
                 return (

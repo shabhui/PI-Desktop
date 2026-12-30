@@ -112,10 +112,7 @@ export function createSessionCatalog(
     sessionId: string,
   ): Promise<SessionSummary> {
     const result = await host
-      .call<{ session?: HostSessionRecord | null }>("session.get", {
-        id: sessionId,
-        messageLimit: 1,
-      })
+      .call<{ session?: HostSessionRecord | null }>("session.getMetadata", { id: sessionId })
       .catch(hostError);
     if (!result.session)
       throw new RacpError("NOT_FOUND", `session ${sessionId} is unknown`);
@@ -185,6 +182,7 @@ export function createSessionCatalog(
       const result = await host
         .call<{ session?: HostSessionRecord | null }>("session.fork", {
           sessionId,
+          displayWindow: true,
           ...(input.title ? { title: input.title } : {}),
           ...(input.throughMessageId
             ? { throughMessageId: input.throughMessageId }
@@ -193,7 +191,7 @@ export function createSessionCatalog(
         .catch(hostError);
       if (!result.session)
         throw new RacpError("INTERNAL", "session.fork returned no session");
-      return get(host, result.session.id);
+      return (await withProjectIds(host, [result.session]))[0]!;
     },
     async rename(sessionId, title) {
       await requireHost(getHost)
@@ -261,7 +259,7 @@ export function createProjectCatalog(
 export function createWorkspaceAccess(deps: HostOperationsDeps): RacpWorkspaceAccess {
   return sessionWorkspaceAccess(async (sessionId) => {
     const { session } = await requireHost(deps.getHost)
-      .call<{ session?: HostSessionRecord | null }>("session.get", { id: sessionId, messageLimit: 1 })
+      .call<{ session?: HostSessionRecord | null }>("session.getMetadata", { id: sessionId })
       .catch(hostError);
     if (!session) throw new RacpError("NOT_FOUND", `session ${sessionId} is unknown`);
     return session;

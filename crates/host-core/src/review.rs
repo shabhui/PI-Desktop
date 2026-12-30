@@ -734,20 +734,7 @@ pub fn remove_session(data_dir: &Path, session_id: &str) {
 }
 
 pub fn sweep(data_dir: &Path, live_session_ids: &std::collections::HashSet<String>) {
-    let base = data_dir.join(REVIEW_DIR);
-    let Ok(entries) = fs::read_dir(base) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let id = entry.file_name().to_string_lossy().to_string();
-        if !live_session_ids.contains(&id) {
-            let _ = fs::remove_dir_all(path);
-        }
-    }
+    crate::session_cleanup::sweep(&data_dir.join(REVIEW_DIR), live_session_ids, None);
 }
 
 #[cfg(test)]

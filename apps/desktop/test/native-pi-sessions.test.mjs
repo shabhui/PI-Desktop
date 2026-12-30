@@ -260,11 +260,14 @@ function forkHarness({ host, sidecar, activeTurns = new Map() }) {
     plugins: { broadcastEvent() {} },
     sessionCapabilityContext: async () => ({ providers: [], defaults: {} }),
     enrichSession: (session) => session,
+    enrichSessions: (sessions) => sessions,
     acquireSessionOperation: async () => () => {},
     stripWinLongPrefix: (value) => value,
   });
   return {
     handle: handlers.get(IPC.invoke.sessionFork),
+    open: handlers.get(IPC.invoke.sessionOpen),
+    read: handlers.get(IPC.invoke.sessionGet),
     list: handlers.get(IPC.invoke.sessionList),
     search: handlers.get(IPC.invoke.sessionSearch),
     hostCalls,
@@ -508,7 +511,51 @@ test("native fork rejects an oversized anchor before calling the sidecar", async
   assert.deepEqual(sidecarCalls, []);
 });
 
-test("desktop session fork keeps the existing host contract", async () => {
+test("local action reads cross the renderer and Main as pinned windows, unlike normal display reads", async context => {
+  const { api } = await import("../src/lib/api.ts");
+  const { read, hostCalls } = forkHarness({
+    host: calls => ({ call: async (method, input) => {
+      calls.push({ method, input });
+      const start = input.messageBefore === 1 ? 0 : 1;
+      return { session: { id: input.id, mode: "agent", messages: [{ id: String(start), role: "user", content: "User" }],
+        messageRevision: "same", messageStart: start, messageEnd: start + 1, hasMoreBefore: start > 0 } };
+    } }),
+    sidecar: () => null,
+  });
+  const original = globalThis.window;
+  context.after(() => { if (original) globalThis.window = original; else delete globalThis.window; });
+  globalThis.window = { piDesktop: { invoke: async (channel, input) => {
+    assert.equal(channel, IPC.invoke.sessionGet);
+    return { ok: true, data: await read(input) };
+  } } };
+  const complete = await api.getSession("large-session");
+  assert.deepEqual(complete.session.messages.map(message => message.id), ["0", "1"]);
+  assert.equal(hostCalls.length, 2);
+  assert.ok(hostCalls.every(({ input }) => input.actionHistory && input.messageLimit > 0));
+  assert.equal(hostCalls[0].input.messageRevision, null);
+  assert.equal(hostCalls[1].input.messageRevision, "same");
+  assert.equal(hostCalls[1].input.messageBefore, 1);
+  await api.getSession("large-session", { messageLimit: 1, contentLimit: 1 });
+  assert.deepEqual(hostCalls[2].input, { id: "large-session", messageLimit: 1, contentLimit: 1 });
+  globalThis.window.piDesktop.remote = true;
+  await api.getSession("owner-device");
+  assert.deepEqual(hostCalls[3].input, { id: "owner-device" });
+});
+
+test("desktop activation reads metadata without importing the most recent model checkpoint", async () => {
+  const { open, hostCalls } = forkHarness({
+    host: (calls) => ({ call: async (method, input) => {
+      calls.push({ method, input });
+      return { session: { id: input.id } };
+    } }),
+    sidecar: () => ({}),
+  });
+  const result = await open("large-session");
+  assert.equal(result.session.id, "large-session");
+  assert.deepEqual(hostCalls, [{ method: "session.getMetadata", input: { id: "large-session" } }]);
+});
+
+test("desktop session fork asks for a bounded view of the durable child", async () => {
   const { handle, hostCalls } = forkHarness({
     host: (calls) => ({
       call: async (method, input) => {
@@ -522,7 +569,7 @@ test("desktop session fork keeps the existing host contract", async () => {
   assert.equal(result.session.id, "desktop-child");
   assert.deepEqual(hostCalls, [{
     method: "session.fork",
-    input: { sessionId: "desktop-parent", title: "Child", throughMessageId: "m1" },
+    input: { sessionId: "desktop-parent", title: "Child", throughMessageId: "m1", displayWindow: true },
   }]);
 });
 

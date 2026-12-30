@@ -16,6 +16,7 @@ import {
   type RuntimeExpertConfig,
 } from "./expert-finish-gate.js";
 import { DesktopAgentRuntime, type RuntimeProviderConfig } from "./runtime.js";
+import { delegationPolicyHash } from "./delegation-policy.js";
 
 const testProvider: RuntimeProviderConfig = {
   id: "test-provider", name: "Test Provider", baseUrl: "https://catalog.invalid/v1",
@@ -32,6 +33,11 @@ const testProvider: RuntimeProviderConfig = {
 const testShell: CommandShellOption = {
   id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true,
 };
+
+// Delegated host tool calls carry the isolated `delegate-<hash>` identity.
+function delegatedHostToolCallId(delegationId: string, toolCallId: string): string {
+  return `delegate-${delegationPolicyHash([delegationId, toolCallId])}`;
+}
 
 const sampleExpert: RuntimeExpertConfig = {
   pluginId: "acme.rust",
@@ -469,13 +475,13 @@ describe("Expert Runtime Bridge — tools.execute routing, role isolation & runt
 
     await scopedAudit.execute("call-sub-1", { path: "src/lib.rs" });
     expect(hostCall).toHaveBeenCalledWith("tools.execute", expect.objectContaining({
-      toolCallId: "call-sub-1", toolName: "expert_acme_rust_rust_reviewer_deep_audit",
+      toolCallId: delegatedHostToolCallId("delegation-1", "call-sub-1"), toolName: "expert_acme_rust_rust_reviewer_deep_audit",
       declaredRisk: "medium", planSafeActions: ["inspect"], permissionScope: "ask", expertRole: "auditor",
     }));
 
     await scopedMcp.execute("call-sub-mcp-1", { filter: "unsafe" });
     expect(hostCall).toHaveBeenCalledWith("tools.execute", expect.objectContaining({
-      toolCallId: "call-sub-mcp-1", toolName: "expert_mcp_acme_rust_rust_reviewer_bench_run_bench",
+      toolCallId: delegatedHostToolCallId("delegation-1", "call-sub-mcp-1"), toolName: "expert_mcp_acme_rust_rust_reviewer_bench_run_bench",
       permissionScope: "ask", expertRole: "auditor",
     }));
 

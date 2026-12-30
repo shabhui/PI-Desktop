@@ -14,15 +14,32 @@ import {
   imageExceedsInlineDimensions,
   omittedImageNotice,
   probeBase64ImageDimensions,
+  type ImageDimensions,
 } from "@pi-desktop/shared";
+import type { ModelConfig } from "./thinking-level.js";
+
+/** pi-ai also uses an image carrier for native Gemini audio and video. Only
+ * the original, pre-widening config describes ordinary image support. */
+export function supportsPromptImages(config?: Pick<ModelConfig, "input" | "modalities">): boolean {
+  return config?.input.includes("image") === true && config.modalities?.input.includes("image") !== false;
+}
 
 type ContentBlock = Exclude<Message["content"], string>[number];
+const imageSizes = new WeakMap<object, { data: string; dimensions?: ImageDimensions }>();
+
+function dimensionsFor(block: Extract<ContentBlock, { type: "image" }>) {
+  const previous = imageSizes.get(block);
+  if (previous?.data === block.data) return previous.dimensions;
+  const dimensions = probeBase64ImageDimensions(block.data);
+  imageSizes.set(block, { data: block.data, dimensions });
+  return dimensions;
+}
 
 function admittedBlocks<T extends ContentBlock>(content: T[], maxEdge: number): T[] {
   let next: T[] | undefined;
   content.forEach((block, index) => {
-    if (block.type !== "image" || typeof block.data !== "string") return;
-    const dimensions = probeBase64ImageDimensions(block.data);
+    if (block.type !== "image" || typeof block.data !== "string" || !/^image\//i.test(block.mimeType)) return;
+    const dimensions = dimensionsFor(block);
     if (!imageExceedsInlineDimensions(dimensions, maxEdge)) return;
     next ??= content.slice();
     next[index] = { type: "text", text: omittedImageNotice(dimensions, maxEdge) } as T;

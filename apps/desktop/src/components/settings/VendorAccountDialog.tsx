@@ -19,6 +19,11 @@ import { useTranslation } from "react-i18next";
 import { pairsToRecord, recordToPairs } from "../extensions/KeyValueRows";
 import { OverlayBackdrop, Button, Field, Input, portalOverlay } from "../ui";
 import { ProviderHeadersEditor } from "./ProviderHeadersEditor";
+import { ProviderConcurrencyLimitField } from "./ProviderConcurrencyLimitField";
+import {
+  parseProviderConcurrencyLimit,
+  providerConcurrencyLimitUpdate,
+} from "./provider-concurrency-setting";
 import { useProviderModels } from "./useProviderModels";
 import { useProbeFeedback } from "./useProbeFeedback";
 import { ModelSelectionPanes, useModelSelection } from "./ModelSelectionPanes";
@@ -29,6 +34,7 @@ export type VendorAccountForm = {
   modelId: string;
   models: ModelBinding[];
   headers: Record<string, string>;
+  maxConcurrentRequests?: number;
 };
 
 export function VendorAccountDialog({
@@ -47,6 +53,9 @@ export function VendorAccountDialog({
   const { t } = useTranslation();
   const [name, setName] = useState(initialName);
   const [headerPairs, setHeaderPairs] = useState(() => recordToPairs(provider.headers));
+  const [concurrencyLimit, setConcurrencyLimit] = useState(
+    String(provider.maxConcurrentRequests ?? ""),
+  );
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [models, setModels] = useState<ModelBinding[]>(
     provider.models.length > 0
@@ -58,6 +67,11 @@ export function VendorAccountDialog({
 
   // A vendor account has no typed key: the host resolves the stored login.
   const headers = pairsToRecord(headerPairs);
+  const concurrencyLimitParse = parseProviderConcurrencyLimit(concurrencyLimit);
+  const concurrencyLimitToSave = providerConcurrencyLimitUpdate(
+    concurrencyLimit,
+    provider.maxConcurrentRequests,
+  );
   const discovery = useProviderModels(
     true,
     {
@@ -85,7 +99,7 @@ export function VendorAccountDialog({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [advancedOpen, onClose, saving]);
 
-  const canSave = !saving && !!name.trim() && models.length > 0;
+  const canSave = !saving && !!name.trim() && models.length > 0 && concurrencyLimitParse.valid;
 
   const submit = () => {
     if (!canSave) return;
@@ -99,6 +113,7 @@ export function VendorAccountDialog({
       modelId: persisted[0].id,
       models: persisted,
       headers,
+      maxConcurrentRequests: concurrencyLimitToSave,
     });
   };
 
@@ -187,6 +202,11 @@ export function VendorAccountDialog({
             </div>
             <div className="provider-advanced-body">
               <div className="provider-setup-advanced">
+                <ProviderConcurrencyLimitField
+                  value={concurrencyLimit}
+                  disabled={saving}
+                  onChange={setConcurrencyLimit}
+                />
                 <ProviderHeadersEditor pairs={headerPairs} onChange={setHeaderPairs} />
               </div>
             </div>

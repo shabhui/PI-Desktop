@@ -6,14 +6,15 @@
 //! Spawn failures and `rg` exit 2 fall back to the in-process searcher so a
 //! missing or broken install never changes the tool's public shape.
 
-use super::{clip_chars, display_tool_path, grep_output, BUDGET_SEARCH, MAX_LINE_CHARS};
+use super::{clip_chars, grep_output, tool_path_formatter, BUDGET_SEARCH, MAX_LINE_CHARS};
 use crate::workspace::ToolRoot;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::process::{Child, Command};
 
 /// Cap on `rg --json` stdout so a pathological tree cannot fill host memory
 /// before we apply the Grep result budget.
@@ -36,20 +37,37 @@ pub struct SystemGrep<'a> {
 
 #[cfg(test)]
 thread_local! {
-    static TEST_RG: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static TEST_RG: std::cell::RefCell<Option<TestRg>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub struct TestRg {
+    pub path: PathBuf,
+    pub args: Vec<String>,
+    pub stdout_eof: Option<tokio::sync::mpsc::UnboundedSender<()>>,
 }
 
 #[cfg(test)]
 pub struct TestRgGuard;
 
 #[cfg(test)]
-pub fn current_test_rg() -> Option<PathBuf> {
+pub fn current_test_rg() -> Option<TestRg> {
     TEST_RG.with(|rg| rg.borrow().clone())
 }
 
 #[cfg(test)]
 pub fn install_test_rg(path: PathBuf) -> TestRgGuard {
-    TEST_RG.with(|rg| *rg.borrow_mut() = Some(path));
+    install_test_rg_command(TestRg {
+        path,
+        args: vec![],
+        stdout_eof: None,
+    })
+}
+
+#[cfg(test)]
+pub fn install_test_rg_command(command: TestRg) -> TestRgGuard {
+    TEST_RG.with(|rg| *rg.borrow_mut() = Some(command));
     TestRgGuard
 }
 
@@ -60,15 +78,30 @@ impl Drop for TestRgGuard {
     }
 }
 
-pub fn try_system_rg(req: SystemGrep<'_>) -> Option<Value> {
-    let rg = resolve_rg()?;
-    grep_with_rg(&rg, req)
+pub fn try_system_rg(
+    req: SystemGrep<'_>,
+    budget: &mut super::SearchBudget,
+) -> Result<Option<Value>, (String, String)> {
+    let aborted = || ("TOOL_ABORTED".into(), "Tool execution aborted".into());
+    if budget.cancellation.has_changed().is_err() {
+        return Err(aborted());
+    }
+    let Some(rg) = resolve_rg() else {
+        return Ok(None);
+    };
+    // This runs on the blocking pool; the async child I/O can still observe
+    // waiter cancellation while stdout is silent or the child has not exited.
+    let result = tokio::runtime::Handle::current().block_on(grep_with_rg(&rg, req, budget));
+    if budget.cancellation.has_changed().is_err() {
+        return Err(aborted()); // A stop must never launch the fallback search.
+    }
+    Ok(result)
 }
 
 fn resolve_rg() -> Option<PathBuf> {
     #[cfg(test)]
     {
-        TEST_RG.with(|rg| rg.borrow().clone())
+        TEST_RG.with(|rg| rg.borrow().as_ref().map(|command| command.path.clone()))
     }
     #[cfg(not(test))]
     {
@@ -83,8 +116,13 @@ fn resolve_rg() -> Option<PathBuf> {
     }
 }
 
-fn grep_with_rg(rg: &Path, req: SystemGrep<'_>) -> Option<Value> {
+async fn grep_with_rg(
+    rg: &Path,
+    req: SystemGrep<'_>,
+    budget: &mut super::SearchBudget,
+) -> Option<Value> {
     let mut args: Vec<String> = vec!["--json".into(), "--no-config".into(), "--hidden".into()];
+    args.push("--threads=2".into());
     // Per-file cap: content never needs more than headLimit hits from one file.
     // count mode needs the real per-file total, so it is left unbounded.
     if req.mode == "filesWithMatches" {
@@ -112,7 +150,12 @@ fn grep_with_rg(rg: &Path, req: SystemGrep<'_>) -> Option<Value> {
     args.push("--".into());
     args.push(req.search_dir.to_string_lossy().into_owned());
 
-    let mut child = Command::new(rg)
+    let mut command = Command::new(rg);
+    #[cfg(test)]
+    if let Some(command_override) = current_test_rg() {
+        command.args(command_override.args);
+    }
+    let mut child = command
         .args(&args)
         // `--ignore-file` patterns are matched relative to the working
         // directory, so anchor it at the ignore root.
@@ -120,40 +163,86 @@ fn grep_with_rg(rg: &Path, req: SystemGrep<'_>) -> Option<Value> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .spawn()
         .ok()?;
-    let stdout = child.stdout.take()?;
-    let mut reader = BufReader::with_capacity(64 * 1024, stdout);
-    let mut raw = String::new();
+    let Some(stdout) = child.stdout.take() else {
+        terminate_and_reap(&mut child).await;
+        return None;
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, stdout.take(RG_STDOUT_CAP as u64 + 1));
+    let mut raw = Vec::new();
     let mut total = 0_usize;
-    let mut capped = false;
+    let deadline = tokio::time::sleep_until(budget.deadline.into());
+    tokio::pin!(deadline);
     let mut parsed: BTreeMap<PathBuf, FileHits> = BTreeMap::new();
     loop {
         raw.clear();
-        match reader.read_line(&mut raw) {
+        let line = tokio::select! {
+            biased;
+            _ = budget.cancellation.changed() => {
+                terminate_and_reap(&mut child).await;
+                return None;
+            }
+            _ = &mut deadline => {
+                budget.incomplete = true;
+                terminate_and_reap(&mut child).await;
+                return Some(build_result(req, parsed, true));
+            }
+            line = reader.read_until(b'\n', &mut raw) => line,
+        };
+        match line {
             Ok(0) => break,
             Ok(n) => {
                 total = total.saturating_add(n);
                 if total > RG_STDOUT_CAP {
-                    capped = true;
-                    let _ = child.kill();
-                    break;
+                    budget.incomplete = true;
+                    terminate_and_reap(&mut child).await;
+                    return Some(build_result(req, parsed, true));
                 }
-                consume_rg_line(&raw, req.search_dir, &mut parsed);
+                if let Ok(line) = std::str::from_utf8(&raw) {
+                    consume_rg_line(line, req.search_dir, &mut parsed);
+                }
             }
             Err(_) => {
-                let _ = child.kill();
+                terminate_and_reap(&mut child).await;
                 return None;
             }
         }
     }
-    let status = child.wait().ok()?;
+    #[cfg(test)]
+    if let Some(notify) = current_test_rg().and_then(|command| command.stdout_eof) {
+        let _ = notify.send(());
+    }
+    let status = tokio::select! {
+        biased;
+        _ = &mut deadline => {
+            budget.incomplete = true;
+            terminate_and_reap(&mut child).await;
+            return Some(build_result(req, parsed, true));
+        }
+        _ = budget.cancellation.changed() => {
+            terminate_and_reap(&mut child).await;
+            return None;
+        }
+        status = child.wait() => status.ok()?,
+    };
     // 0 = matches, 1 = no matches. Anything else is an rg failure: fall back.
     if !status.success() && status.code() != Some(1) {
         return None;
     }
 
-    Some(build_result(req, parsed, capped))
+    Some(build_result(req, parsed, false))
+}
+
+async fn terminate_and_reap(child: &mut Child) {
+    if let Err(error) = child.start_kill() {
+        tracing::warn!(%error, "failed to terminate Grep child");
+    }
+    // Do not release the file fence while an owned search process is alive.
+    if let Err(error) = child.wait().await {
+        tracing::warn!(%error, "failed to reap Grep child");
+    }
 }
 
 struct FileHits {
@@ -203,12 +292,11 @@ fn consume_rg_line(line: &str, search_dir: &Path, parsed: &mut BTreeMap<PathBuf,
         .trim_end_matches('\r')
         .to_string();
     let (text, clipped) = clip_chars(text, MAX_LINE_CHARS);
-    let mtime = std::fs::metadata(&path)
-        .ok()
-        .and_then(|meta| meta.modified().ok())
-        .unwrap_or(UNIX_EPOCH);
-    let entry = parsed.entry(path).or_insert_with(|| FileHits {
-        mtime,
+    let entry = parsed.entry(path).or_insert_with_key(|path| FileHits {
+        mtime: std::fs::metadata(path)
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .unwrap_or(UNIX_EPOCH),
         lines: Vec::new(),
     });
     entry.lines.push((line_no, text, clipped));
@@ -230,8 +318,9 @@ fn build_result(
     let mut bytes = 0_usize;
     let mut truncated = stdout_capped;
 
+    let display = tool_path_formatter(req.root_kind, req.workspace_root);
     'files: for (path, file) in files {
-        let shown = display_tool_path(req.root_kind, req.workspace_root, &path);
+        let shown = display(&path);
         let file_matches = file.lines.len();
         if file_matches == 0 {
             continue;

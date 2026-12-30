@@ -78,6 +78,7 @@ export function useProviderModels(
   active: boolean,
   form: { baseUrl: string; apiKey: string; apiStyle: string; headers?: Record<string, string> },
   editingProvider?: ProviderPublic | null,
+  { autoRefresh = true }: { autoRefresh?: boolean } = {},
 ): ProviderModelsDiscovery {
   const [state, setState] = useState<ProviderModelsState>(IDLE);
   // Only the newest request may commit: a slow reply from an older keystroke
@@ -93,7 +94,7 @@ export function useProviderModels(
   const modelsRef = useRef(state.models);
   modelsRef.current = state.models;
 
-  const run = async (requestId: number, options?: { skipCache?: boolean }) => {
+  const run = async (requestId: number, options?: { skipCache?: boolean; cacheOnly?: boolean }) => {
     const {
       active: isActive,
       baseUrl: url,
@@ -131,6 +132,12 @@ export function useProviderModels(
       }
     }
 
+    if (options?.cacheOnly) {
+      if (requestSeq.current === requestId) {
+        setState(cachedModels.length ? { status: "ready", models: cachedModels, source: "cache" } : IDLE);
+      }
+      return;
+    }
     try {
       // No `source` field: that is what selects the live branch in the host
       // handler, which asks the service first and models.dev only after.
@@ -205,9 +212,9 @@ export function useProviderModels(
     // An existing provider opens with a known-good config — fetch right away
     // unless the endpoint itself just changed.
     const immediate = !!providerId && !apiKey && !endpointChanged;
-    const timer = setTimeout(() => void run(requestId), immediate ? 0 : FETCH_DEBOUNCE_MS);
+    const timer = setTimeout(() => void run(requestId, { cacheOnly: !autoRefresh }), immediate ? 0 : FETCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [active, baseUrl, apiKey, apiStyle, headersKey, providerId]);
+  }, [active, baseUrl, apiKey, apiStyle, headersKey, providerId, autoRefresh]);
 
   const reload = () => {
     if (!paramsRef.current.active || !canDiscover(paramsRef.current.baseUrl)) return;

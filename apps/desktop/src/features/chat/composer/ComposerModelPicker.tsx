@@ -1,7 +1,9 @@
 import type { TFunction } from "i18next";
+import { modelWireIdKey } from "@pi-desktop/shared";
 import type { ReactNode } from "react";
 import { ComposerModelList } from "./ComposerModelList";
 import { AnchoredMenu } from "../../../components/settings/AnchoredMenu";
+import { MagpieModelPickerPage } from "../../../components/settings/MagpieModelPickerPage";
 import { IconBot, IconChevronDown, IconZap } from "../../../components/icons";
 import { TooltipButton } from "../../../components/ui";
 import type { useComposerModelMenu } from "./hooks/useComposerModelMenu";
@@ -51,6 +53,8 @@ export function ComposerModelPicker({
     activeSection,
     sectionStep,
     selectSection,
+    catalog,
+    closeCatalog,
     showSectionRail,
     paneRows,
     searching,
@@ -69,7 +73,7 @@ export function ComposerModelPicker({
   } = controller;
   const fastSuffix = fastMode ? ` · ${t("chat.fastModeBadge")}` : "";
 
-  return (
+  return <>
     <AnchoredMenu
       className="composer-model-thinking"
       open={open}
@@ -150,5 +154,16 @@ export function ComposerModelPicker({
         ) : null}
       </div>
     </AnchoredMenu>
-  );
+    {catalog && <MagpieModelPickerPage mode="chat" providerName={catalog.providerDisplayName}
+      models={catalog.models.map(model => ({
+        id: model.modelId, alias: catalog.aliases.get(modelWireIdKey(model.modelId)),
+        apiStyle: model.magpieApiStyle, contextWindow: model.contextWindow,
+      }))}
+      selectedId={selectedProviderId === catalog.provider.id ? selectedModelId : undefined}
+      onClose={closeCatalog} onPick={id => {
+        if (!catalog.models.some(model => model.modelId === id)) return;
+        closeCatalog();
+        void selectModel(catalog.provider, id);
+      }} />}
+  </>;
 }

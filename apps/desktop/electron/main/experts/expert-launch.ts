@@ -252,7 +252,7 @@ export async function validateSessionBaseModeSwitch(input: {
       projectPath?: string | null;
       expert?: SessionExpertBinding | null;
     } | null;
-  }>("session.get", { id: input.sessionId, messageLimit: 1 });
+  }>("session.getMetadata", { id: input.sessionId });
   const session = cur?.session;
   if (!session) return;
   const curBase = session.baseMode ?? session.mode ?? "agent";

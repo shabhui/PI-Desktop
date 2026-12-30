@@ -7,6 +7,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const packageRoot = fileURLToPath(new URL("../", import.meta.url));
 const outputDir = join(packageRoot, "dist-bundle");
+// A bundled release must use this checkout, not a linked or stale workspace dist.
+const workspaceAliases = { "@pi-desktop/shared": join(packageRoot, "../shared/src/index.ts") };
 
 const resizeWorkerBanner = [
   "import { createRequire as __piCreateRequire } from 'node:module';",
@@ -50,6 +52,7 @@ export async function bundleCodemodeAssets(directory) {
   await mkdir(chunksDirectory, { recursive: true });
   await build({
     entryPoints: [join(packageRoot, "src/codemode/worker.ts")],
+    alias: workspaceAliases,
     bundle: true,
     platform: "node",
     format: "esm",
@@ -82,6 +85,7 @@ export async function bundleAgentRuntime(outputDir = join(packageRoot, "dist-bun
   try {
     await build({
       entryPoints: [join(packageRoot, "src/sidecar.ts")],
+      alias: workspaceAliases,
       bundle: true,
       platform: "node",
       format: "esm",

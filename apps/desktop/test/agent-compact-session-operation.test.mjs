@@ -356,3 +356,31 @@ test("a duplicate compact is refused at admission and never clears the first gua
   );
   assert.match(admitted.message, /sentinel/);
 });
+
+test("Pause and Continue target the owned turn without stopping it or admitting a new prompt", async () => {
+  const calls = [];
+  const h = buildHarness({
+    hostCall: async (method) => assert.fail(`pause must not write Host state: ${method}`),
+    sidecarCall: async (method, params) => {
+      calls.push([method, params]);
+      return method === "agent.pause" ? { requested: true } : { continued: true };
+    },
+  });
+  h.activeTurns.set("s1", "turn-1");
+  const pause = h.handlers.get(IPC.invoke.agentPause);
+  const resume = h.handlers.get(IPC.invoke.agentContinuePausedTurn);
+  assert.equal(typeof pause, "function");
+  assert.equal(typeof resume, "function");
+  assert.deepEqual(await pause({ sessionId: "s1", turnId: "turn-1" }), { requested: true });
+  assert.deepEqual(await resume({ sessionId: "s1", turnId: "turn-1" }), { continued: true });
+  assert.equal(h.activeTurns.get("s1"), "turn-1");
+  assert.deepEqual(calls, [
+    ["agent.pause", { sessionId: "s1", turnId: "turn-1" }],
+    ["agent.continuePausedTurn", { sessionId: "s1", turnId: "turn-1" }],
+  ]);
+  calls.length = 0;
+  h.activeTurns.set("s1", "turn-2");
+  assert.deepEqual(await pause({ sessionId: "s1", turnId: "turn-1" }), { requested: false });
+  assert.deepEqual(await resume({ sessionId: "s1", turnId: "" }), { continued: false });
+  assert.deepEqual(calls, [], "stale or missing ownership never reaches the sidecar");
+});

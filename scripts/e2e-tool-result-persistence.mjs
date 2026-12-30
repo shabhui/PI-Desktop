@@ -10,6 +10,7 @@ import { HostProcess } from "../packages/host-runtime/dist/host-process.js";
 import { MAX_HOST_STDIN_LINE_BYTES } from "../packages/shared/dist/index.js";
 import { toolResultFromUi } from "../packages/agent-runtime/dist/runtime.js";
 import { transcriptRewriteHarness } from "../apps/desktop/test/helpers/transcript-rewrite-harness.mjs";
+import { readSessionActionHistory } from "../apps/desktop/src/lib/session-action-history.ts";
 
 // Valid, deterministic PNGs with incompressible pixels approximate the reported
 // 35 screenshots / 25 MB of distinct base64 without private screenshots or APIs.
@@ -120,6 +121,14 @@ try {
   await verifyPages(smallId, small, originals);
   console.log(JSON.stringify({ phase: "35-screenshot-history", screenshots: 35, oldRequestBytes: oldBytes, storedBytes: Buffer.byteLength(raw), retainedMessages: small.length }));
 
+  const visibleFork = (await host.call("session.fork", { sessionId: smallId, displayWindow: true })).session;
+  assert.equal(visibleFork.messageCount, small.length);
+  assert.equal(visibleFork.messageStart, small.length - 100);
+  assert.equal(visibleFork.messages.length, 100);
+  assert.equal(visibleFork.hasMoreBefore, true);
+  const firstForkPage = (await host.call("session.get", { id: visibleFork.id, messageBefore: 2, messageLimit: 2 })).session;
+  assert.deepEqual(firstForkPage.messages[1].toolResult, originals.get("call-0").toolResult);
+
   // Unique bytes alone cross 64 MiB. Build through legal individual requests,
   // so success cannot be a fortuitous 99 MB -> 49 MB boundary crossing.
   const largeId = await session("Unique images exceed 64 MiB");
@@ -132,15 +141,38 @@ try {
   }
   const largeCount = expected.length;
   console.log(JSON.stringify({ phase: "large-history-built", uniqueBytes, images: largeCount - 1 }));
+  let largestPageBytes = 0;
+  let pageCount = 0;
+  const action = await readSessionActionHistory(largeId, async request => {
+    const result = await host.call("session.get", { ...request, actionHistory: true });
+    largestPageBytes = Math.max(largestPageBytes, Buffer.byteLength(JSON.stringify(result)));
+    pageCount++;
+    return result;
+  });
+  assert.deepEqual(action.session.messages.map(message => message.id), expected.map(message => message.id));
+  assert.ok(pageCount > Math.ceil(largeCount / 64), "page size also follows the stored byte budget");
+  assert.ok(largestPageBytes < 2 * 1024 * 1024);
+  assert.equal(action.session.messages[0].content, root.content);
+  assert.ok(!JSON.stringify(action.session.messages[1]).includes(expected[1].toolResult.content[1].data));
+  console.log(JSON.stringify({ phase: "bounded-action-history", largestPageBytes, pageCount, messages: largeCount }));
   const tip = { id: "delete-tip", role: "assistant", content: "Delete only this row", createdAt };
   await append(largeId, tip);
   assert.equal((await harness.deleteMessage({ sessionId: largeId, messageId: tip.id })).deletedCount, 1);
-  const { turnId } = await host.call("session.beginTurn", { sessionId: largeId });
-  const pending = { id: "pending-user", role: "user", content: "Restore my draft", createdAt };
-  await append(largeId, pending, turnId);
-  await host.call("session.endTurn", { turnId, status: "aborted", createNotification: false });
-  assert.equal((await harness.retractPendingPrompt({ sessionId: largeId, userMessageId: pending.id, turnId })).retracted, true);
-  assert.equal((await harness.retractPendingPrompt({ sessionId: largeId, userMessageId: pending.id, turnId })).retracted, false);
+  const stopTimesMs = [];
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const { turnId } = await host.call("session.beginTurn", { sessionId: largeId });
+    const pending = { id: `pending-user-${attempt}`, role: "user", content: "Restore my draft", createdAt };
+    await append(largeId, pending, turnId);
+    await host.call("session.endTurn", { turnId, status: "aborted", createNotification: false });
+    const started = performance.now();
+    const target = { sessionId: largeId, userMessageId: pending.id, turnId };
+    assert.equal((await harness.retractPendingPrompt(target)).retracted, true);
+    assert.equal((await harness.retractPendingPrompt(target)).retracted, false);
+    stopTimesMs.push(Math.round(performance.now() - started));
+    const { session: metadata } = await host.call("session.getMetadata", { id: largeId });
+    assert.equal(metadata.messageCount, largeCount);
+  }
+  console.log(JSON.stringify({ phase: "repeated-stop", stopTimesMs }));
   // A late user turn has a small tail but a >64 MiB image prefix. Regenerate
   // it without uploading that prefix: the discarded answer is gone for good and
   // the rewrite response carries no answer-version metadata.

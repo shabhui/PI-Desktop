@@ -1,14 +1,18 @@
-import type { Message } from "@earendil-works/pi-ai";
+import type { Message, ToolResultMessage } from "@earendil-works/pi-ai";
 import { hostedSearchReplayProjection } from "@earendil-works/pi-ai/utils/hosted-search";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { orderToolArguments } from "./agent-messages.js";
+import { geminiAudioMimeType, MAX_INLINE_MEDIA_BYTES } from "@pi-desktop/shared";
+import { orderToolArguments, toJsonValue } from "./agent-messages.js";
 import { omitUnpairedHostedSearch } from "./hosted-search-pairing.js";
 import { omitOversizedImages } from "./image-admission.js";
+import { geminiVideoMimeType, isReadVideoMimeType, mediaBytes } from "./media-content.js";
+import { toolResultForEvent, toolTextWithoutMedia } from "./tool-media-projection.js";
 
 export type CompactionSummaryMessage = {
   role: "compactionSummary";
   summary: string;
   resumeActiveTurn?: true;
+  followsCompletedTurn?: true;
   tokensBefore: number;
   timestamp: number;
 };
@@ -51,6 +55,9 @@ const ACTIVE_TURN_SUMMARY_PREFIX =
   "This harness-generated checkpoint is newer than the original request above. " +
   "That request defines the goal, not the current state. Continue from the first unchecked step below; " +
   "do not restart completed work. Follow any newer user message that comes after this checkpoint.\n\n<summary>\n";
+const COMPLETED_TURN_SUMMARY_PREFIX =
+  "The preceding requests are retained as conversation history. Use this checkpoint for their current status. " +
+  "Take your next task from the user message after this checkpoint.\n\n<summary>\n";
 export const COMPACTION_SUMMARY_SUFFIX = "\n</summary>";
 export const BRANCH_SUMMARY_PREFIX =
   "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n";
@@ -64,12 +71,14 @@ export function createCompactionSummaryMessage(
   summary: string,
   tokensBefore: number,
   timestamp: string | number,
-  resumeActiveTurn = false,
+  retainedUserMode?: "active_turn" | "completed_turn" | boolean,
 ): CompactionSummaryMessage {
+  const resumeActive = retainedUserMode === true || retainedUserMode === "active_turn";
   return {
     role: "compactionSummary",
     summary,
-    ...(resumeActiveTurn ? { resumeActiveTurn: true } : {}),
+    ...(resumeActive ? { resumeActiveTurn: true } : {}),
+    ...(retainedUserMode === "completed_turn" ? { followsCompletedTurn: true } : {}),
     tokensBefore,
     timestamp: normalizeTimestamp(timestamp),
   };
@@ -102,8 +111,62 @@ function bashExecutionToText(message: BashExecutionMessage): string {
   return text;
 }
 
+type PromptMedia = { supportsAudio: boolean; supportsVideo: boolean; supportsImages?: boolean };
+
+/** Work on the fresh request array only. Newer blocks win across both roles;
+ * unsupported, malformed or oversized blocks never consume the remaining budget. */
+function admitPromptMedia(messages: Message[], media?: PromptMedia): void {
+  const omitImages = media?.supportsImages === false;
+  let remaining = MAX_INLINE_MEDIA_BYTES;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]!;
+    if (message.role !== "user" && message.role !== "toolResult") continue;
+    if (!Array.isArray(message.content)) continue;
+    let next: ToolResultMessage["content"] | undefined;
+    for (let j = message.content.length - 1; j >= 0; j--) {
+      const part = message.content[j]!;
+      let replacement: ToolResultMessage["content"][number];
+      if (part.type === "text") {
+        if (message.role !== "toolResult") continue;
+        const text = toolTextWithoutMedia(part.text, omitImages);
+        if (text === part.text) continue;
+        replacement = { ...part, text };
+      } else {
+        const mime = typeof part.mimeType === "string" ? part.mimeType.trim().toLowerCase() : "";
+        const image = mime.startsWith("image/");
+        const audio = mime.startsWith("audio/");
+        if (image && !omitImages) continue;
+        const allowed = audio && media?.supportsAudio && message.role === "user"
+          ? geminiAudioMimeType(mime)
+          : media?.supportsVideo && message.role === "user" ? geminiVideoMimeType(mime)
+          : media?.supportsVideo && message.role === "toolResult" && message.toolName === "Read" &&
+            !message.isError && isReadVideoMimeType(part.mimeType) ? part.mimeType : undefined;
+        const bytes = allowed ? mediaBytes(part.data) : 0;
+        if (allowed && bytes && bytes <= remaining) {
+          remaining -= bytes;
+          if (allowed === part.mimeType) continue;
+          replacement = { ...part, mimeType: allowed };
+        } else {
+          const kind = image ? "Image" : audio ? "Audio" : "Video";
+          replacement = { type: "text", text: `[${kind} omitted from this request.]` };
+        }
+      }
+      next ??= message.content.slice();
+      next[j] = replacement;
+    }
+    if (message.role === "toolResult" && message.details !== undefined) {
+      const details = toolResultForEvent(message.details, omitImages);
+      if (details !== message.details) {
+        messages[i] = { ...message, content: next ?? message.content, details: toJsonValue(details) };
+        continue;
+      }
+    }
+    if (next) messages[i] = { ...message, content: next };
+  }
+}
+
 /** Convert desktop-only transcript rows into provider messages. */
-export function convertToLlm(messages: AgentMessage[]): Message[] {
+export function convertToLlm(messages: AgentMessage[], media?: PromptMedia): Message[] {
   const converted: Message[] = [];
   for (const message of messages) {
     const runtimeMessage = message as RuntimeMessage;
@@ -137,7 +200,9 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
         break;
       case "compactionSummary": {
         const prefix = "resumeActiveTurn" in runtimeMessage && runtimeMessage.resumeActiveTurn
-          ? ACTIVE_TURN_SUMMARY_PREFIX : COMPACTION_SUMMARY_PREFIX;
+          ? ACTIVE_TURN_SUMMARY_PREFIX
+          : "followsCompletedTurn" in runtimeMessage && runtimeMessage.followsCompletedTurn
+            ? COMPLETED_TURN_SUMMARY_PREFIX : COMPACTION_SUMMARY_PREFIX;
         converted.push(asProviderMessage({
           role: "user",
           content: [{
@@ -158,6 +223,7 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
         break;
     }
   }
+  admitPromptMedia(converted, media);
   // Every provider request passes through here, including restored history
   // that already holds an image the provider would reject (issue #1913), and
   // a hosted search whose stream ended before its result arrived.

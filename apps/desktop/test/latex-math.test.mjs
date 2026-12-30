@@ -55,3 +55,31 @@ test("renders TeX parentheses inline and TeX brackets as KaTeX display math", ()
     else assert.doesNotMatch(html, /class="katex-display"/);
   }
 });
+
+test("ordinary streamed Markdown does not allocate a character buffer for TeX normalization", (t) => {
+  const prefix = "## Progress\n\nSome **formatted text** and `inline code`.\n\n".repeat(500);
+  const split = String.prototype.split;
+  let allocatedCharacters = 0;
+  t.mock.method(String.prototype, "split", function (separator, limit) {
+    if (separator === "" && this.startsWith(prefix)) allocatedCharacters += this.length;
+    return split.call(this, separator, limit);
+  });
+  let source = prefix;
+  for (const delta of ["More text", String.raw` in C:\work\notes.md`, " ($5)", "\n\n$$a+b$$\n"]) {
+    source += delta;
+    assert.equal(normalizeLatexMathDelimiters(source), source);
+  }
+  assert.equal(allocatedCharacters, 0, "ordinary text must not allocate one array slot per source character on each streaming frame");
+});
+
+test("streaming can introduce TeX delimiters after an ordinary Markdown prefix", () => {
+  const prefix = "Some **formatted text**.\n\n".repeat(200);
+  for (const [tail, expected] of [
+    ["\\", "\\"],
+    [String.raw`\(a+b`, String.raw`\(a+b`],
+    [String.raw`\(a+b\)`, "$$a+b$$"],
+    [String.raw`\[a+b\]`, "$$a+b$$"],
+  ]) {
+    assert.equal(normalizeLatexMathDelimiters(prefix + tail), prefix + expected);
+  }
+});

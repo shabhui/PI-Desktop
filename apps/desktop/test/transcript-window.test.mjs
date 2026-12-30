@@ -5,6 +5,8 @@ import { register } from "node:module";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { createElement, useState } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import {
   TRANSCRIPT_INITIAL_MOUNT,
   TRANSCRIPT_WINDOW_MIN,
@@ -19,6 +21,10 @@ register(pathToFileURL(join(here, "helpers/ts-import-hooks.mjs")));
 const { buildTranscriptEntries, transcriptEntryMessages } = await import(
   "../src/lib/assistant-turns.ts"
 );
+const { useTranscriptScroll } = await import("../src/features/chat/transcript/hooks/useTranscriptScroll.ts");
+const { buildConversationMinimapMarkers } = await import("../src/lib/conversation-minimap.ts");
+const { upsertLiveSessionMessage } = await import("../src/lib/session-transcript.ts");
+const { sessionReadingState, forgetTranscriptReadingState } = await import("../src/lib/transcript-reading-position.ts");
 
 const read = (path) => readFile(new URL(path, import.meta.url), "utf8");
 
@@ -207,6 +213,64 @@ test("a windowed slice reports only the rows it mounts", () => {
   assert.ok(ids.includes("a9"), "the newest row is always mounted");
 });
 
+// Replay immutable snapshots on one React hook instance without a DOM or timers.
+// An unpinned bookmark restores the steady-state window without a hydration veil.
+function minimapFrames(snapshots, readingWindow = false) {
+  const sessionId = "synthetic-minimap";
+  sessionReadingState(sessionId).position = {
+    pinned: false, offset: 0, scrollTop: 0, windowSize: TRANSCRIPT_WINDOW_MIN,
+  };
+  const frames = [];
+  function Probe() {
+    const [index, advance] = useState(0);
+    const scroll = useTranscriptScroll({
+      sessionId, messages: snapshots[index], readingWindow, paneVisible: true,
+      hasMoreBefore: false, isRunning: true, askPending: false, approvalPending: false, searchTarget: null,
+    });
+    frames.push(scroll.minimapMessages);
+    if (index + 1 < snapshots.length) advance(index + 1);
+    return null;
+  }
+  try {
+    renderToStaticMarkup(createElement(Probe));
+    return frames;
+  } finally {
+    forgetTranscriptReadingState(sessionId);
+  }
+}
+
+for (const readingWindow of [false, true]) {
+  test(`streaming keeps the ${readingWindow ? "full" : "windowed"} minimap input stable`, () => {
+    const messages = Array.from({ length: 500 }, (_, i) => [
+      user(`u${i}`, `问题 ${i}`), assistant(`a${i}`, "Answer"),
+    ]).flat();
+    const snapshots = [messages];
+    for (let i = 0; i < 20; i++) {
+      snapshots.push(upsertLiveSessionMessage(snapshots.at(-1), assistant("a499", `Answer ${i}`)));
+    }
+    const frames = minimapFrames(snapshots, readingWindow);
+    const markers = buildConversationMinimapMarkers(frames[0]);
+    assert.equal(markers.length, readingWindow ? 500 : TRANSCRIPT_WINDOW_MIN / 2);
+    assert.equal(markers[0].id, readingWindow ? "u0" : `u${500 - TRANSCRIPT_WINDOW_MIN / 2}`);
+    assert.deepEqual(markers.at(-1), { id: "u499", preview: "问题 499" });
+    assert.equal(frames.length, snapshots.length);
+    assert.equal(new Set(frames).size - 1, 0, "assistant deltas must not invalidate the memoized rail");
+  });
+}
+
+test("the minimap follows user edits, steering and a user moving from tail to history", () => {
+  const initial = [user("u", "  First  "), assistant("a", "Answer")];
+  const edited = upsertLiveSessionMessage(initial, user("u", "  修改后  "));
+  const steering = upsertLiveSessionMessage(edited, { ...user("s", "Next 继续"), steering: true });
+  const reply = upsertLiveSessionMessage(steering, assistant("b", "Working"));
+  const [before, changed, tail, history] = minimapFrames([initial, edited, steering, reply])
+    .map(buildConversationMinimapMarkers);
+  assert.deepEqual(before, [{ id: "u", preview: "First" }]);
+  assert.deepEqual(changed, [{ id: "u", preview: "修改后" }]);
+  assert.deepEqual(tail, [{ id: "u", preview: "修改后" }, { id: "s", preview: "Next 继续" }]);
+  assert.deepEqual(history, tail);
+});
+
 /* ---------- renderer wiring ---------- */
 
 test("the transcript bounds mounted history and escalates at the top", () => {
@@ -260,10 +324,6 @@ test("the minimap keeps message dashes reachable and represents withheld history
   assert.match(transcript, /messages=\{minimapMessages\}/);
   assert.match(transcript, /hasEarlier=\{hasEarlierHistory\}/);
   assert.match(transcript, /onRevealEarlier=\{revealEarlierHistory\}/);
-  assert.match(
-    transcript,
-    /transcriptWindow\.bounded\s*\?\s*transcriptEntryMessages\(/,
-  );
   assert.match(
     transcript,
     /const hasEarlierHistory = transcriptWindow\.hiddenAbove > 0 \|\| hasMoreBefore/,

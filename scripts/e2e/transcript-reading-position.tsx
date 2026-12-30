@@ -1,6 +1,8 @@
 import "./session-reading-position";
 import "./transcript-continuation";
 import "./transcript-live-tail";
+import "./transcript-forward-paging";
+import "./transcript-image-demand";
 import { useCallback } from "react";
 import { createRoot } from "react-dom/client";
 import { flushSync } from "react-dom";

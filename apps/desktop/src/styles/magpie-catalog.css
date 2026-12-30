@@ -1,0 +1,252 @@
+.magpie-overlay {
+  z-index: 72;
+}
+
+.magpie-catalog.dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: min(100%, 880px);
+  height: min(100%, 660px);
+  min-height: 0;
+  overflow: hidden;
+}
+
+.magpie-header,
+.magpie-actions,
+.magpie-result-header,
+.magpie-pager,
+.magpie-model-label,
+.magpie-model-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.magpie-header h2 {
+  font-size: var(--text-base-plus);
+  font-weight: var(--font-weight-strong);
+  color: var(--ds-text-primary);
+}
+
+.magpie-header > span,
+.magpie-actions > span,
+.magpie-model-meta,
+.magpie-pager,
+.magpie-group > span:last-child {
+  font-variant-numeric: tabular-nums;
+  color: var(--ds-text-muted);
+  font-size: var(--text-xs);
+}
+
+.magpie-header > span,
+.magpie-actions > span {
+  margin-right: auto;
+}
+
+.magpie-header > span,
+.magpie-result-header h3,
+.magpie-group > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.magpie-search {
+  position: relative;
+}
+
+.magpie-search svg {
+  position: absolute;
+  top: 50%;
+  left: 11px;
+  transform: translateY(-50%);
+  color: var(--ds-text-muted);
+  pointer-events: none;
+}
+
+.magpie-search .field-input {
+  width: 100%;
+  padding-left: 34px;
+}
+
+.magpie-browser {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(144px, 26%) minmax(0, 1fr);
+  gap: 14px;
+}
+
+.magpie-groups,
+.magpie-results {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+
+.magpie-groups {
+  border-radius: var(--radius-sm);
+  background: var(--ds-bg-inset);
+  padding: 6px;
+}
+
+.magpie-group-list,
+.magpie-model-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 2px;
+}
+
+.magpie-group-list h3,
+.magpie-result-header h3 {
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-medium);
+  color: var(--ds-text-secondary);
+}
+
+.magpie-group-list h3 {
+  padding: 12px 10px 5px;
+  color: var(--ds-text-muted);
+  font-size: var(--text-xs);
+}
+
+.magpie-group.btn,
+.magpie-model,
+.composer-model-group .magpie-browse {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
+  gap: 8px;
+  min-width: 0;
+  text-align: left;
+  padding: 7px 10px;
+  font-size: var(--text-sm);
+  font-weight: var(--font-weight-normal);
+  color: var(--ds-text-primary);
+  border-radius: var(--radius-xs);
+}
+
+.magpie-group[data-kind="routes"] {
+  font-weight: var(--font-weight-medium);
+}
+
+.magpie-model:hover {
+  background: var(--ds-bg-hover);
+}
+
+.magpie-group[aria-pressed="true"],
+.magpie-model[aria-pressed="true"],
+.magpie-model:has(input:checked) {
+  color: var(--ds-text-primary);
+  background: color-mix(in oklab, var(--ds-accent) 11%, transparent);
+}
+
+.magpie-group[aria-pressed="true"] {
+  font-weight: var(--font-weight-medium);
+  box-shadow: inset 2px 0 var(--ds-accent);
+}
+
+.magpie-result-header {
+  justify-content: space-between;
+  min-height: 30px;
+  padding: 0 10px 6px;
+  border-bottom: 1px solid var(--ds-border-subtle);
+}
+
+.magpie-model.ui-checkbox > span,
+.magpie-model-label,
+.magpie-model-name {
+  flex: 1;
+  min-width: 0;
+}
+
+.magpie-model-name {
+  display: flex;
+  flex-direction: column;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.magpie-model-name strong + span {
+  font-size: var(--text-xs);
+  color: var(--ds-text-muted);
+}
+
+.magpie-model-meta {
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  max-width: 38%;
+  text-align: right;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.magpie-model-list .magpie-model + .magpie-model {
+  margin-top: 3px;
+}
+
+.magpie-pager {
+  padding-top: 6px;
+  justify-content: center;
+  gap: 6px;
+}
+
+.magpie-settings-entry,
+.magpie-empty {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+  padding: 16px;
+  color: var(--ds-text-muted);
+  font-size: var(--text-sm);
+}
+
+.magpie-settings-entry > span {
+  max-width: 34ch;
+}
+
+@media (max-width: 620px) {
+  .magpie-overlay {
+    padding: 8px;
+  }
+
+  .magpie-catalog.dialog {
+    padding: 10px;
+    gap: 8px;
+  }
+
+  .magpie-browser {
+    grid-template-columns: minmax(104px, 34%) minmax(0, 1fr);
+    gap: 6px;
+  }
+
+  .magpie-result-header,
+  .magpie-actions {
+    flex-wrap: wrap;
+  }
+
+  .magpie-model-label {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 3px;
+  }
+
+  .magpie-model-meta {
+    flex-direction: row;
+    gap: 8px;
+    max-width: 100%;
+    text-align: left;
+  }
+}

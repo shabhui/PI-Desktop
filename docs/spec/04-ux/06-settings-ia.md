@@ -412,7 +412,7 @@ model's input, not its permissions.
   settings. Neither style adds a bar above the composer. Both preserve lifecycle
   rows and the delegate's Work panel record; clicking a single row opens that
   record, and its Stop action is available while the delegate is stoppable.
-- **Context management** has one searchable global **Compression strategy**
+- **Context management** has a searchable global **Compression strategy**
   picker. It lists pi-desktop compression (default), Codex-style compression
   and available trusted plugin strategies with their owner names. A missing
   saved choice remains visible as unavailable; it is never reset on refresh.
@@ -420,6 +420,10 @@ model's input, not its permissions.
   Manual `/compact` remains available from the command palette for an idle
   session; the transcript shows where each compaction happened and the context
   usage inspector shows whether a checkpoint is installed.
+  The separate **Compaction thinking level** menu offers localized Auto (the
+  default) and the seven canonical levels `off` through `max`. It changes only
+  `AppSettings.compactionThinkingLevel`, not chat or delegate thinking. The
+  model and summary output budget can constrain the effective level.
 - **Input & links** card: the **Enter-to-send** control, the large text paste
   threshold, and the **Link open destination**. The threshold controls when a
   text-only paste becomes a temporary session-scratch file; it defaults to 600
@@ -519,7 +523,12 @@ Card order is **Session defaults → Sessions → Execution → Retry policy →
   into PTC. Only a strict `true` shows **Disable Agent scripts** with an
   explanation. It saves only `codemodeEnabled: false` and disappears;
   there is no enable switch.
-  - Infinite retry is off by default. Stop still cancels the turn and the
+  - **Model idle timeout (seconds)** accepts whole seconds from 30 through
+    3600 (default 180) or 0 to disable. Enter or blur commits a valid value;
+    invalid input is marked and a failed save restores the previous value.
+    A successful but empty answer is not a timeout. It retries independently
+    until output or Stop, so it can incur additional usage.
+  - Infinite retry for transient failures is off by default. Stop still cancels the turn and the
     setting may continue API usage while enabled.
 - **Retry policy** card: advanced rules are initially collapsed and independent of infinite retry.
   Select a provider and enter an HTTP error status, a message keyword, or
@@ -1228,7 +1237,8 @@ system while preserving their different data ownership:
 17. Developer tools remain unavailable by default; enabling developer mode
     unlocks the localized Settings action and platform shortcuts, persists
     across restart, and disabling it closes an open console
-18. Context management changes only `AppSettings.contextStrategy`. Both native
+18. Context management saves `AppSettings.contextStrategy` independently
+    from `AppSettings.compactionThinkingLevel`. Both native
     policies work without plugins. An unavailable selection blocks the request;
     changing the global selection takes effect on the next runtime acquisition.
 19. The default operating-mode selector contains Agent, PTC, Plan, and Goal; legacy

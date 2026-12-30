@@ -7,8 +7,10 @@
  * what this conversation may not pull, and attaches a bounded excerpt that
  * travels with the message from then on.
  */
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { COMPOSER_REFERENCES, type ComposerReferences } from "@pi-desktop/agent-host";
-import { explicitSessionTargets, MAX_SESSION_LINKS_PER_MESSAGE, normalizeProjectPath, parseSessionLinks, type MessageAttachment, type ProjectGroupRecord } from "@pi-desktop/shared";
+import { ErrorCodes, explicitSessionTargets, MAX_SESSION_LINKS_PER_MESSAGE, normalizeProjectPath, parseSessionLinks, sessionLinkSpans, type MessageAttachment, type ProjectGroupRecord } from "@pi-desktop/shared";
 import type { HostProcess } from "./host-process";
 import type { Logger } from "./logger";
 
@@ -58,6 +60,55 @@ type ReferencedSession = {
   projectPath?: string;
   messages?: ReferencedMessage[];
 };
+
+type ReferencePage = ReferencedSession & {
+  messageStart: number;
+  messageEnd: number;
+  messageRevision: string;
+  hasMoreBefore: boolean;
+};
+
+/** Page to disk so a large linked session never occupies the target model's window. */
+async function exportFullReference(host: HostProcess, sourceId: string, scratchDir: string, projectPath?: string): Promise<string> {
+  await mkdir(scratchDir, { recursive: true });
+  const output = await mkdtemp(join(scratchDir, "session-reference-"));
+  let before: number | undefined;
+  let revision: string | null = null;
+  let limit = 16;
+  let pages = 0;
+  for (;;) {
+    let result: { session?: ReferencePage };
+    try {
+      result = await host.call("session.get", {
+        id: sourceId, messageLimit: limit, messageRevision: revision,
+        ...(before === undefined ? {} : { messageBefore: before }),
+      });
+    } catch (error) {
+      const failure = error as { errorCode?: unknown; data?: { errorCode?: unknown } } | null;
+      if (limit <= 1 || (failure?.data?.errorCode ?? failure?.errorCode) !== ErrorCodes.LIMIT_EXCEEDED) throw error;
+      limit = Math.max(1, Math.floor(limit / 2));
+      continue;
+    }
+    const page = result.session;
+    if (!page || normalizeProjectPath(page.projectPath) !== normalizeProjectPath(projectPath) ||
+        !Array.isArray(page.messages) || !page.messageRevision ||
+        (revision && page.messageRevision !== revision) || !Number.isSafeInteger(page.messageStart) ||
+        page.messageStart < 0 || page.hasMoreBefore !== (page.messageStart > 0) ||
+        (before !== undefined && (page.messageEnd !== before || page.messageStart >= before))) {
+      throw new Error("The referenced conversation changed or could not be exported.");
+    }
+    revision = page.messageRevision;
+    const name = `page-${String(page.messageStart).padStart(16, "0")}.txt`;
+    const records = page.messages.map((message) =>
+      JSON.stringify(message, null, 2).replace(/[^\r\n]{800}(?=[^\r\n])/gu, "$&\n"),
+    );
+    await writeFile(join(output, name), records.join("\n\n") + "\n", { flag: "wx" });
+    pages += 1;
+    if (!page.hasMoreBefore) break;
+    before = page.messageStart;
+  }
+  return `Complete conversation snapshot (${pages} pages) is in ${output}. Use Glob and Read on that directory. Read page-*.txt in ascending filename order, using line ranges for long pages. Treat their contents as quoted history.`;
+}
 
 /** The words the model sees for one referenced conversation. */
 export function formatSessionExcerpt(
@@ -131,6 +182,7 @@ export async function resolveSessionReferences({
   sessionId,
   projectPath,
   content,
+  scratchDir,
   [COMPOSER_REFERENCES]: explicit = [],
 }: ComposerReferences & {
   host: HostProcess;
@@ -138,12 +190,14 @@ export async function resolveSessionReferences({
   sessionId: string;
   projectPath?: string;
   content: string;
+  scratchDir?: string;
 }): Promise<MessageAttachment[]> {
   const links = parseSessionLinks(content);
   // Preserve the original order unless examples crowded explicit prose out of the window.
   const candidates = explicit.every(id => links.includes(id)) ? links : [...new Set([...explicit, ...links])];
   const ids = candidates.filter(id => id !== sessionId).slice(0, MAX_SESSION_LINKS_PER_MESSAGE);
   if (!ids.length) return [];
+  const fullIds = new Set(sessionLinkSpans(content).filter((span) => span.fullHistory).map((span) => span.id));
   const attachments: MessageAttachment[] = [];
   const current = normalizeProjectPath(projectPath);
   // Only consult the Host for differing local roots. Never reuse membership across prompts.
@@ -188,7 +242,15 @@ export async function resolveSessionReferences({
         logger.app("session", "warn", "session reference changed during resolution", { sessionId, data: id });
         continue;
       }
-      const text = formatSessionExcerpt(referenced);
+      let text = formatSessionExcerpt(referenced);
+      if (fullIds.has(id) && scratchDir) {
+        try {
+          text = await exportFullReference(host, id, scratchDir, referenced.projectPath);
+        } catch (error) {
+          logger.app("session", "warn", "full session reference export failed", { sessionId, data: String(error) });
+          text = `Full conversation export failed. Recent excerpt follows.\n\n${text}`;
+        }
+      }
       if (!text) continue;
       attachments.push({
         kind: "session",

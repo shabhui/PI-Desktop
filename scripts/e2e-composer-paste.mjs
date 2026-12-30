@@ -75,7 +75,7 @@ const { pasteComposerClipboardFiles } = require("./references.cjs");
 const { rememberComposerPickerSelection, consumeComposerPickerSelection } = require("./picker.cjs");
 const { preparePromptAttachments, appendPromptFallbackPaths } = require("./prompt.cjs");
 const { readOpenableFile, readOpenableImage, resolveRealOpenablePath } = require("./reader.cjs");
-const { openableMp4Path } = require("./video.cjs");
+const { openableVideoPath } = require("./video.cjs");
 app.setPath("userData", path.join(__dirname, "profile"));
 const saved = [];
 const history = [];
@@ -189,7 +189,7 @@ ipcMain.handle("pi-desktop/fs/resolveRef", async (_event, input) => {
 ipcMain.handle("pi-desktop/fs/open", async (_event, input) => {
   const target = await resolveRealOpenablePath(input.path, null, [path.join(__dirname, "scratch"), path.join(__dirname, "attachments")]);
   assert(target, "host rejected the MP4 attachment path");
-  const openPath = await openableMp4Path(__dirname, target, input.mimeType);
+  const openPath = await openableVideoPath(__dirname, target, input.mimeType);
   opened.push(openPath);
   if (opened.length === 3) completeOpens();
   return { ok: true, data: { ok: true } };
@@ -358,12 +358,20 @@ app.whenReady().then(async () => {
     await opensDone;
     assert.deepEqual(revealedFolders, [{ path: path.join(__dirname, "copied folder"), sessionId: "paste-a", directory: true }]);
     assert.deepEqual(opened.map(path.extname), [".mp4", ".mp4", ".mp4"]);
-    assert.equal(await fs.realpath(opened[0]), await fs.realpath(path.join(__dirname, "attachments", "a".repeat(64))));
-    assert.equal(await fs.realpath(opened[1]), await fs.realpath(path.join(__dirname, "attachments", "b".repeat(64))));
+    for (const [index, letter] of ["a", "b"].entries()) {
+      const original = await fs.stat(path.join(__dirname, "attachments", letter.repeat(64)), { bigint: true });
+      const alias = await fs.stat(opened[index], { bigint: true });
+      assert.equal(alias.dev, original.dev);
+      assert.equal(alias.ino, original.ino);
+    }
     assert.equal(opened[2], saved.find(entry => entry.mimeTypes.includes("video/mp4"))?.files[0].path);
-    const mimeSets = saved.map((entry) => entry.mimeTypes.join("+"));
+    const gallery = saved.filter(entry => entry.files[0]?.name.startsWith("gallery-"));
+    assert.deepEqual(gallery.map(entry => entry.files.length), [4, 4, 4, 4, 4]);
+    assert.deepEqual(gallery.flatMap(entry => entry.files.map(file => file.name)),
+      Array.from({ length: 20 }, (_, index) => "gallery-" + index + ".png"));
+    const mimeSets = saved.filter(entry => !gallery.includes(entry)).map(entry => entry.mimeTypes.join("+"));
     assert.equal(
-      saved.length,
+      mimeSets.length,
       6,
       "unexpected scratch writes (large text, MP4, image-only, native image, empty image-only, native files): " + JSON.stringify(mimeSets),
     );

@@ -168,12 +168,17 @@ export function createSessionCoordination({
     session: SessionDetail,
     options: { activate: boolean; clearError?: boolean },
   ): void {
-    const { messages: _forkedMessages, ...summary } = session;
+    const {
+      messages: _forkedMessages, compaction: _compaction, compactions: _compactions,
+      planHistory: _plans, navigationParent: _parent, hasMoreAfter: _hasMoreAfter,
+      messageStart, messageEnd, hasMoreBefore, ...summary
+    } = session;
     const messages = forkedSessionMessages(session);
-    const historyWindow = Number.isSafeInteger(session.messageStart)
+    const historyWindow = Number.isSafeInteger(messageStart)
       ? {
-          messageStart: session.messageStart!,
-          hasMoreBefore: session.hasMoreBefore === true,
+          messageStart: messageStart!,
+          ...(messageEnd === undefined ? {} : { messageEnd }),
+          hasMoreBefore: hasMoreBefore === true,
           contentLimited: true,
         }
       : { ...FORKED_SESSION_WINDOW };

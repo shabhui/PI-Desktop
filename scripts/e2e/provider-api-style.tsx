@@ -286,6 +286,11 @@ globalThis.providerApiStyleProbe = async (reasoningOnly = false) => {
           `${locale}: new custom form offers the account format ${style}`);
       }
       await closeApiStyleMenu();
+      await chooseApiStyle("hajimi_gemini");
+      assert(apiStyleTrigger()?.textContent?.trim() === apiStyleLabel("hajimi_gemini"),
+        `${locale}: synchronous compatibility selection was lost`);
+      await chooseApiStyle("chat_completions");
+      results.push(`${locale}:hajimi-sync-explicit-choice-and-switch-back`);
       assert(!document.querySelector('[role="switch"]'),
         `${locale}: custom endpoint still exposes a no-key switch`);
       const identityInputs = [...document.querySelectorAll<HTMLInputElement>(
@@ -516,5 +521,7 @@ globalThis.providerApiStyleProbe = async (reasoningOnly = false) => {
     }
     return { ok: true, scenarios: results, creates: creates.length, updates: updates.length,
       apiBoundary: "stubbed", hostPersistence: "not exercised", liveModel: "not exercised" };
+  } catch (error) {
+    throw new Error(`Completed scenarios: ${JSON.stringify(results)}\n${error instanceof Error ? error.stack : String(error)}`);
   } finally { flushSync(() => root.unmount()); host.remove(); }
 };

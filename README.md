@@ -1,3 +1,7 @@
+> **Unofficial personal edition · Windows x64** — [Installer and checksum](https://github.com/shabhui/PI-Desktop/releases/tag/personal-v0.26.0-beta.1-20261213) · [Changes and upgrade notes](PERSONAL-EDITION.md) · [Build from source](personal-edition/README.md)
+>
+> This fork is not maintained by the upstream team. The project description and badges below refer to upstream PI-Desktop.
+
 <div align="center">
 
 <img src="docs/public/readme/logo.png" alt="PI-Desktop" width="108" />

@@ -51,6 +51,8 @@ pub(crate) const PORTABLE_APPLICATION_FIELDS: &[&str] = &[
     "defaultMode",
     "providerRetryRules",
     "infiniteProviderRetry",
+    "compactionThinkingLevel",
+    "streamIdleTimeoutSeconds",
     "keybindings",
     "linkOpenTarget",
     "contextUsageDisplay",

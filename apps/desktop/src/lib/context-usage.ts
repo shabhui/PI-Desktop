@@ -100,7 +100,8 @@ export function modelContextCapacity(
     ? liveContextWindowForProvider(live, provider.id, modelId, provider) : undefined;
   const configured = effectiveContextWindow(modelContextWindow(metadata), binding?.contextWindow, binding?.contextWindowSource);
   const fallback = !modelId || !provider?.models?.length ? providerContextWindow(provider) : undefined;
-  const ceiling = reported ?? configured ?? fallback;
+  const gatewayWindow = metadata?.modelId === modelId ? metadata?.magpieContextWindow : undefined;
+  const ceiling = gatewayWindow ?? reported ?? configured ?? fallback;
   if (!ceiling) return undefined;
   const cap = applyContextWindowPercent(ceiling, binding?.contextWindowPercent);
   const inputLimit = resolveEffectiveInputLimit({ limit: metadata?.limit }, cap.effectiveWindow);

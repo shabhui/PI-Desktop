@@ -234,7 +234,7 @@ try {
   )?.dataset.messageId`);
   assert.ok(workerAId, "the card shows worker A's delegation description");
   const workerA = JSON.stringify(`.subagent-row-card[data-message-id=${JSON.stringify(workerAId)}] .subagent-row-card-main`);
-  const detailStop = JSON.stringify('.subagent-composer-toolbar .stop-btn');
+  const detailStop = JSON.stringify('.subagent-transcript-composer-controls .stop-btn');
   await until(() => page.evaluate(`document.querySelector(${workerA})?.disabled === false`), "worker A card is interactive");
   await page.evaluate(`document.querySelector(${workerA}).click()`);
   await until(() => page.evaluate(`document.querySelector(${workerA})?.getAttribute('aria-expanded') === 'true'`), "worker A panel opened");
@@ -265,7 +265,7 @@ try {
   assert.equal(parents.size, 1, "coordinator stays running");
   assert.equal(requests.length, before, "stop sends no model request");
   await until(() => page.evaluate(`document.body.innerText.includes('Partial output from worker A')`), "partial delegate output survives");
-  await page.evaluate(`document.querySelector('.subagent-activity-header > .subagent-stop-button').click()`);
+  await page.evaluate(`document.querySelector('.subagent-transcript-composer-controls .subagent-stop-button').click()`);
   await until(() => workers.size === 0, "stop-all cancels remaining delegates");
   assert.equal(parents.size, 1, "stop-all preserves coordinator");
   await until(async () => (await buttons()).length === 0, "all terminal controls disappear");

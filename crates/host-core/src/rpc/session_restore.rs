@@ -178,6 +178,14 @@ pub(super) fn get_session(db: &Database, params: &Value) -> Result<Value, JsonRp
         .map(str::to_owned);
     let message_limit = params.get("messageLimit").and_then(|v| v.as_i64());
     let snapshot = params.get("messageRevision");
+    let action_history = params.get("actionHistory").and_then(Value::as_bool) == Some(true);
+    if action_history && snapshot.is_none() {
+        return Err(rpc_err(
+            1002,
+            "actionHistory requires a revision window",
+            "INVALID_PARAMS",
+        ));
+    }
     let revision = match snapshot {
         None | Some(Value::Null) => None,
         Some(Value::String(revision)) if !revision.is_empty() => Some(revision.as_str()),
@@ -230,6 +238,7 @@ pub(super) fn get_session(db: &Database, params: &Value) -> Result<Value, JsonRp
         },
         snapshot.is_some(),
         revision,
+        action_history,
     )
     .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?;
     let mut session = remote_tools::decorate_session(db, session_display::serialize(db, session)?)?;

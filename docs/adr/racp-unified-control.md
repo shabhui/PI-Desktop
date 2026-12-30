@@ -53,6 +53,9 @@ Desktop listener, and an authorization model for full control.
 9. **Every IPC channel is classified.** `packages/shared` registers each channel
    as bound, client-local, desktop-shell only or retired. A new unclassified
    channel fails CI, so it is decided when it is added.
+   The personal edition keeps pause and resume (`agentPause` and
+   `agentContinuePausedTurn`) local to the Desktop client. Neither action
+   is a remote binding.
 
 ### Channels outside the protocol
 

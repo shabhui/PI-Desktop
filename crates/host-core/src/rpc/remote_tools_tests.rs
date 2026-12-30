@@ -128,6 +128,76 @@ async fn unregistered_remote_identity_is_rejected_before_session_or_workspace_mu
     }
     assert!(state.lock().await.db.list_projects().unwrap().is_empty());
 }
+#[test]
+fn remote_posix_path_permissions_do_not_depend_on_the_desktop_platform() {
+    for root in ["/srv/work", "/srv/work/"] {
+        for tool in ["Read", "Glob", "Grep", "Write", "Edit"] {
+            for (path, external) in [
+                ("README.md", false),
+                (".", false),
+                ("nested/../README.md", false),
+                ("/srv/work", false),
+                ("/srv/work/README.md", false),
+                (r"nested\..\README.md", false),
+                ("../outside.txt", true),
+                ("nested/../../outside.txt", true),
+                ("/srv/workspace/README.md", true),
+                ("/srv/other/README.md", true),
+                ("/srv/work/../other/README.md", true),
+                (r"/srv/work\../README.md", true),
+            ] {
+                assert_eq!(
+                    requires_external_permission(Some(root), tool, &json!({"path": path})),
+                    external,
+                    "{tool}: {path} under {root}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn external_remote_read_is_denied_before_any_relay() {
+    let (_dir, state, tx, mut rx) = fixture();
+    let (_path, id) = create(&state, &tx).await;
+    let pending_state = state.clone();
+    let pending_tx = tx.clone();
+    let pending = tokio::spawn(async move {
+        handle_request(
+            pending_state,
+            "tools.execute",
+            json!({"sessionId": id, "toolCallId": "external-read", "toolName": "Read", "args": {"path": "../outside.txt"}, "mode": "agent"}),
+            pending_tx,
+        )
+        .await
+    });
+    let approval: Value = serde_json::from_str(
+        &tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(approval["method"], "permissions.request");
+    assert_eq!(
+        approval["params"]["reason"],
+        "Accesses a path outside the session workspace"
+    );
+    assert!(state.lock().await.remote_execs.is_empty());
+    assert!(!pending.is_finished());
+    handle_request(
+        state.clone(),
+        "permissions.resolve",
+        json!({"requestId": approval["params"]["requestId"], "decision": "deny"}),
+        tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pending.await.unwrap().unwrap()["errorCode"], "TOOL_DENIED");
+    assert!(state.lock().await.remote_execs.is_empty());
+    assert!(rx.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn remote_read_dispatch_is_local_approval_then_relay_never_local_runner() {
     let (_dir, state, tx, mut rx) = fixture();

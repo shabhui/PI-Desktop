@@ -1018,6 +1018,10 @@ of their own targets.
    visibly estimated output count so the conversation still shows throughput
 6. Composer re-activates (unblocked)
 7. Abort is idempotent — pressing abort when already aborting does nothing
+8. Coalesce repeated Stop requests for the same local prompt and scope. Keep
+   the current history window; do not hydrate unrelated pages to restore a
+   draft. A late response must not overwrite a newer submission, unlock its
+   composer, or change the running indicator in a different conversation.
 
 ### 3.3 Abort UX
 
@@ -1137,6 +1141,13 @@ of their own targets.
   attached to the failed turn.
 - Compaction never removes visible transcript messages. The checkpoint affects
   only future model context and survives session switching/restart.
+- **Compaction focus** in the conversation menu or the context inspector
+  opens the same editor for that conversation. The menu works before the
+  first usage report. Show the target title, a plain multiline preference,
+  character count and Save/Cancel. Empty clears the setting. A failed save
+  keeps the draft editable; switching chats cannot apply a late read to a
+  different chat. It guides subsequent built-in AI summaries, not existing
+  checkpoints. It is unavailable for native imports and remote sessions.
 - Each compaction adds one divider row to the transcript, immediately after the
   last message it covers, reading how many times the session has compacted and
   the summary's estimated token cost (or its no-summary/fallback status). When
@@ -1775,6 +1786,13 @@ Project drag/drop follows these patterns:
   earlier fragments prepend. Existing message, page, mounted-window, snapshot,
   and retained session-pane data caches remain unchanged, with no idle TTL or
   session-data reclamation.
+- The ordinary/search reading range retains the pages the user has loaded.
+  Extending either edge deduplicates rows without evicting the opposite edge,
+  preserves focus and the outer paging flags, and does not change canonical/live
+  caches. History pages remain 100 messages, search pages 60 messages, and
+  content remains limited to 64 KiB per message. The mounted-DOM window is
+  independent of this retained data. The withdrawn four-page/400-message
+  reading cap and range-scoped automatic-page suppression do not apply.
 - Assistant prose may release its Markdown renderer outside a five-screen
   retention buffer and restore it inside a three-screen entry buffer, keeping
   measured-height message/prose shells. Buffers apply to the prose itself,
@@ -1864,11 +1882,11 @@ Project drag/drop follows these patterns:
   restores the title's viewport offset for every frame of the height change. A
   nested scroller (the delegate run dock, D302) holds its own position and passes
   the hold outward because growing it also grows the outer content.
-  Search reveal opens the required ancestors at message precision and uses the
-  Search reveal opens the required ancestors and uses the precise target as the
-  final anchor. Leaving follow for any disclosure is not a re-pin: the transcript
-  stays where the reader put it, with jump-to-latest visible, until real scroll
-  input, that control, a new turn or navigation releases the hold (D430).
+  Search reveal opens the required ancestors and uses the precise message as
+  its final anchor. During resize, manual disclosure holds precede retained
+  history anchors; pinned follow may move to latest only when neither reader
+  hold owns the viewport. Leaving follow shows jump-to-latest. Real input or
+  explicit navigation can transfer ownership; layout clamps do not (D430).
 - Checkpoint summaries are an exception to leaving follow mode: toggling a
   summary keeps a pinned view at the bottom and does not pull a detached reader
   to the latest message. Long text scrolls inside the summary panel.
@@ -1903,12 +1921,13 @@ Project drag/drop follows these patterns:
   A tab shows the delegation as a message list: every `Task` call of the
   resume chain renders its prompt as a user row, and the rows the delegate
   produced under that call render with the main transcript's message-list
-  language, so a follow-up prompt reads as the next user turn. The tab is
-  display-only: a disabled two-row composer sits at the foot with an in-field
-  hint that subagents are driven by the main agent and cannot take input; no
-  send path exists. At the minimum panel width, long commands, paths, and
-  tool summaries wrap inside the committed width instead of expanding the
-  panel past the client area.
+  language, so a follow-up prompt reads as the next user turn. Its localized
+  composer is read-only while the parent runs, newer history is unloaded, or the
+  selected chain is running/non-resumable. With the latest run loaded and
+  completed, failed, or timed out, it submits a follow-up through the idle local
+  parent, which resumes the chain with `Task`. The tab never addresses a child
+  directly, and a rejected parent prompt leaves the draft intact. Long commands,
+  paths, and tool summaries wrap without expanding the minimum-width panel.
   A tab is never opened automatically when a delegate starts; only a node
   click opens one. Tabs persist after the delegate settles until the user
   closes them, and they are scoped to their session like every other tab.

@@ -9,13 +9,14 @@ import { fileURLToPath } from "node:url";
 import { resolveElectronBinary } from "./e2e/boot.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const forwardOnly = process.argv.includes("--forward");
 const require = createRequire(join(root, "packages/agent-runtime/package.json"));
 const { build } = require("esbuild");
 const { electronBinary } = resolveElectronBinary(root);
 const temp = await mkdtemp(join(process.env.PI_SCRATCH_DIR ?? root, "reading-position-"));
 try {
   await build({
-    entryPoints: [join(root, "scripts/e2e/transcript-reading-position.tsx")],
+    entryPoints: [join(root, forwardOnly ? "scripts/e2e/transcript-forward-paging.tsx" : "scripts/e2e/transcript-reading-position.tsx")],
     outfile: join(temp, "renderer.js"), bundle: true, platform: "browser", format: "iife",
     jsx: "automatic", define: { "process.env.NODE_ENV": '"production"', "import.meta.env": JSON.stringify({ DEV: false, MODE: "production" }) },
     loader: { ".css": "empty" },
@@ -42,17 +43,31 @@ try {
 const { app, BrowserWindow } = require("electron");
 const path = require("node:path");
 app.setPath("userData", path.join(__dirname, "profile"));
+app.commandLine.appendSwitch("disable-renderer-backgrounding");
+app.commandLine.appendSwitch("disable-background-timer-throttling");
 app.whenReady().then(async () => {
   const window = new BrowserWindow({ show: false, width: 1000, height: 600,
-    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false } });
+    webPreferences: { offscreen: true, sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false } });
   window.webContents.on("console-message", (event) => console.error(event.message));
   try {
     await window.loadFile(path.join(__dirname, "index.html"));
+    // A hidden offscreen view has no native focus. Exercise real focus events
+    // without showing a window or stealing focus from the user's Desktop.
+    window.webContents.debugger.attach("1.3");
+    await window.webContents.debugger.sendCommand("Emulation.setFocusEmulationEnabled", { enabled: true });
+    if (${forwardOnly}) {
+      const forward = await window.webContents.executeJavaScript("globalThis.transcriptForwardPagingProbe()");
+      console.log("READING_POSITION_PROBE " + JSON.stringify({ ok: forward.ok, forward }));
+      app.exit(forward.ok ? 0 : 1);
+      return;
+    }
     const scrolling = await window.webContents.executeJavaScript("globalThis.transcriptReadingPositionProbe()");
     const session = scrolling.ok ? await window.webContents.executeJavaScript("globalThis.sessionReadingPositionProbe()") : null;
     const continuation = session?.ok ? await window.webContents.executeJavaScript("globalThis.transcriptContinuationProbe()") : null;
     const liveTail = continuation?.ok ? await window.webContents.executeJavaScript("globalThis.transcriptLiveTailProbe()") : null;
-    const result = { ok: scrolling.ok && session?.ok && continuation?.ok && liveTail?.ok, scrolling, session, continuation, liveTail };
+    const forward = liveTail?.ok ? await window.webContents.executeJavaScript("globalThis.transcriptForwardPagingProbe()") : null;
+    const imageDemand = forward?.ok ? await window.webContents.executeJavaScript("globalThis.transcriptImageDemandProbe()") : null;
+    const result = { ok: scrolling.ok && session?.ok && continuation?.ok && liveTail?.ok && forward?.ok && imageDemand?.ok, scrolling, session, continuation, liveTail, forward, imageDemand };
     console.log("READING_POSITION_PROBE " + JSON.stringify(result));
     app.exit(result.ok ? 0 : 1);
   } catch (error) { console.error(error); app.exit(1); }
@@ -62,9 +77,8 @@ app.whenReady().then(async () => {
   const child = spawn(electronBinary, [join(temp, "main.cjs")], { env, stdio: ["ignore", "pipe", "pipe"] });
   let output = "";
   for (const stream of [child.stdout, child.stderr]) stream.on("data", (data) => { output += data; });
-  // Four renderer probes share this process; slower hidden Windows frames can
-  // exceed the old single-probe budget even when every assertion passes.
-  const timer = setTimeout(() => child.kill("SIGKILL"), 90_000);
+  // Include real SessionPane paging and cold image history under the same CSS.
+  const timer = setTimeout(() => child.kill("SIGKILL"), 120_000);
   let code;
   try { code = await new Promise((resolve, reject) => {
     child.once("error", reject); child.once("close", resolve);
@@ -73,7 +87,7 @@ app.whenReady().then(async () => {
   assert(line, `No probe result (exit=${code}): ${output.slice(-4000)}`);
   const result = JSON.parse(line.slice("READING_POSITION_PROBE ".length));
   console.log(JSON.stringify(result));
-  assert.equal(code, 0, result.scrolling?.error ?? result.session?.error ?? result.continuation?.error ?? result.liveTail?.error ?? output.slice(-4000));
+  assert.equal(code, 0, result.scrolling?.error ?? result.session?.error ?? result.continuation?.error ?? result.liveTail?.error ?? result.forward?.error ?? result.imageDemand?.error ?? output.slice(-4000));
   assert.equal(result.ok, true);
 } finally {
   await rm(temp, { recursive: true, force: true });

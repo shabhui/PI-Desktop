@@ -1,4 +1,5 @@
 import type { SessionModelConfiguration, SessionSummary } from "@pi-desktop/shared";
+import { resolvedWindowPatch } from "./magpie-window";
 import { applyOptimisticSessionConfiguration } from "../../lib/session-thinking";
 import { api } from "../../lib/api";
 import { mergeModelSwitchStatus } from "../../lib/model-switch-status";
@@ -76,6 +77,8 @@ export async function configureSessionModel(
           };
           return superseded ? restoreModelFields(saved, session) : saved;
         }),
+        ...(!superseded && result.magpieWindow?.providerId === config.providerId && result.magpieWindow.modelId === config.modelId
+          ? resolvedWindowPatch(state, result.magpieWindow) : {}),
         ...(ownsTurn ? { agentStatuses: { ...state.agentStatuses,
           [sessionId]: { ...status, modelSwitch: mergeModelSwitchStatus(status.modelSwitch, selection) },
         } } : {}),

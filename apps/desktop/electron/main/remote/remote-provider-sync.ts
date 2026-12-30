@@ -27,6 +27,9 @@ function createInputOf(provider: ProviderPublic): ProviderCreateInput {
     ...(provider.contextWindow !== undefined ? { contextWindow: provider.contextWindow } : {}),
     ...(provider.maxOutputTokens !== undefined ? { maxOutputTokens: provider.maxOutputTokens } : {}),
     ...(provider.temperature !== undefined ? { temperature: provider.temperature } : {}),
+    ...(provider.maxConcurrentRequests !== undefined
+      ? { maxConcurrentRequests: provider.maxConcurrentRequests }
+      : {}),
   };
 }
 export type BuildImportPayloadInput = {

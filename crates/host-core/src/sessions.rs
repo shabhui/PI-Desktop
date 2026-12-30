@@ -9,9 +9,18 @@ use crate::notifications::{self, Notification};
 
 use crate::transcripts::{self, CompactionRecord, MessageRecord};
 
+pub(crate) mod fork;
+#[cfg(test)]
+use fork::clone_records_for_fork;
 mod fork_files;
+pub(crate) mod fork_search;
+mod index_row;
+pub(crate) use index_row::insert_index_row;
 mod history_mutations;
-pub use history_mutations::{delete_message, retract_pending_prompt, running_turn};
+#[cfg(test)]
+mod parity_tests;
+pub(crate) use history_mutations::retract_after_stop;
+pub use history_mutations::{delete_message, running_turn};
 mod model_configuration;
 mod model_system;
 pub(crate) mod rounds;
@@ -839,6 +848,7 @@ fn cap_record_blocks_for_display(record: &mut MessageRecord, limit: usize) {
     };
     let mut text_budget = limit.max(1);
     let mut thinking_budget = limit.max(1);
+    let mut attachment_budget = limit.max(1);
     for block in blocks {
         let Some(object) = block.as_object_mut() else {
             continue;
@@ -852,6 +862,11 @@ fn cap_record_blocks_for_display(record: &mut MessageRecord, limit: usize) {
             Some("thinking") => {
                 if let Some(text) = object.get_mut("text") {
                     cap_record_block_value(text, &mut thinking_budget);
+                }
+            }
+            Some("attachment") => {
+                if let Some(text) = object.get_mut("text") {
+                    cap_record_block_value(text, &mut attachment_budget);
                 }
             }
             Some("tool_call") => {
@@ -875,6 +890,7 @@ fn cap_record_blocks_for_display(record: &mut MessageRecord, limit: usize) {
 }
 
 fn record_to_ui_for_display(mut record: MessageRecord, limit: usize) -> UiMessage {
+    display_preview::bound_metadata(&mut record);
     // Bound the canonical block values before record_to_ui concatenates text
     // blocks or clones tool payloads. This keeps a 50 MB selected line from
     // producing another 50 MB temporary UI string on the host.
@@ -932,102 +948,6 @@ pub(crate) fn record_index_text(record: &MessageRecord) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-fn collect_tool_call_ids(records: &[MessageRecord]) -> std::collections::HashMap<String, String> {
-    let mut ids = std::collections::HashMap::new();
-    for record in records {
-        let Some(blocks) = record.blocks.as_array() else {
-            continue;
-        };
-        for block in blocks {
-            let Some(object) = block.as_object() else {
-                continue;
-            };
-            for key in ["callId", "toolCallId"] {
-                if let Some(id) = object.get(key).and_then(Value::as_str) {
-                    ids.entry(id.to_string())
-                        .or_insert_with(|| Uuid::new_v4().to_string());
-                }
-            }
-        }
-    }
-    ids
-}
-
-fn clone_records_for_fork(
-    records: Vec<MessageRecord>,
-) -> (
-    Vec<MessageRecord>,
-    std::collections::HashMap<String, String>,
-    std::collections::HashMap<String, String>,
-) {
-    let records = dedupe_records(records);
-    let tool_call_ids = collect_tool_call_ids(&records);
-    let message_ids = records
-        .iter()
-        .map(|record| (record.id.clone(), Uuid::new_v4().to_string()))
-        .collect::<std::collections::HashMap<_, _>>();
-    let cloned = records
-        .into_iter()
-        .map(|mut record| {
-            record.id = message_ids
-                .get(&record.id)
-                .cloned()
-                .unwrap_or_else(|| Uuid::new_v4().to_string());
-            if let Some(meta) = record.meta.as_mut().and_then(Value::as_object_mut) {
-                if let Some(system) = meta.get_mut("modelSystem").and_then(Value::as_object_mut) {
-                    for key in ["beforeMessageId", "afterMessageId"] {
-                        if let Some(new_id) = system
-                            .get(key)
-                            .and_then(Value::as_str)
-                            .and_then(|id| message_ids.get(id))
-                        {
-                            system.insert(key.into(), json!(new_id));
-                        } else {
-                            system.remove(key);
-                        }
-                    }
-                }
-                if meta.is_empty() {
-                    record.meta = None;
-                }
-            }
-            if let Some(blocks) = record.blocks.as_array_mut() {
-                for block in blocks {
-                    let Some(object) = block.as_object_mut() else {
-                        continue;
-                    };
-                    for key in ["callId", "toolCallId"] {
-                        let Some(old_id) = object.get(key).and_then(Value::as_str) else {
-                            continue;
-                        };
-                        if let Some(new_id) = tool_call_ids.get(old_id) {
-                            object.insert(key.to_string(), json!(new_id));
-                        }
-                    }
-                    // Review snapshots are owned by the source session's
-                    // workspace. Keep the copied diff evidence visible, but
-                    // prevent a fork from offering a rollback against a
-                    // snapshot it does not own.
-                    if object.get("type").and_then(Value::as_str) == Some("tool_call") {
-                        if let Some(review) = object
-                            .get_mut("result")
-                            .and_then(Value::as_object_mut)
-                            .and_then(|result| result.get_mut("details"))
-                            .and_then(Value::as_object_mut)
-                            .and_then(|details| details.get_mut("review"))
-                            .and_then(Value::as_object_mut)
-                        {
-                            review.insert("reversible".into(), Value::Bool(false));
-                        }
-                    }
-                }
-            }
-            record
-        })
-        .collect();
-    (cloned, message_ids, tool_call_ids)
-}
-
 fn remap_value_strings(
     value: &mut Value,
     replacements: &std::collections::HashMap<String, String>,
@@ -1067,37 +987,6 @@ fn clone_compaction_for_fork(
         remap_value_strings(tail, tool_call_ids);
     }
     Some(compaction)
-}
-
-/// Insert one search/index row for a message whose content lives in the
-/// transcript file.
-pub(crate) fn insert_index_row(
-    conn: &rusqlite::Connection,
-    session_id: &str,
-    seq: i64,
-    turn_id: Option<&str>,
-    record: &MessageRecord,
-    text: Option<&str>,
-) -> Result<()> {
-    let mut stmt = conn.prepare_cached(
-        "INSERT INTO messages (
-            id, session_id, turn_id, seq, role, tool_name, is_error, text, created_at, streaming, user_round
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-    )?;
-    stmt.execute(params![
-        record.id,
-        session_id,
-        turn_id,
-        seq,
-        record.role,
-        record.tool_name,
-        record.is_error,
-        text,
-        ts_to_ms(&record.created_at),
-        i64::from(record_is_streaming(record)),
-        rounds::is_user_round(record),
-    ])?;
-    Ok(())
 }
 
 /// Whether this is a provisional streaming assistant row.
@@ -1584,7 +1473,7 @@ pub fn get_session_with_options(
     id: &str,
     options: SessionReadOptions,
 ) -> Result<Option<SessionDetail>> {
-    Ok(get_session_with_snapshot(db, id, options, false, None)?.0)
+    Ok(get_session_with_snapshot(db, id, options, false, None, false)?.0)
 }
 
 pub(crate) fn get_session_with_snapshot(
@@ -1593,6 +1482,7 @@ pub(crate) fn get_session_with_snapshot(
     options: SessionReadOptions,
     snapshot: bool,
     expected_revision: Option<&str>,
+    action_history: bool,
 ) -> Result<(Option<SessionDetail>, Option<String>)> {
     let Some(summary) = session_summary(db, id)? else {
         return Ok((None, None));
@@ -1628,14 +1518,28 @@ pub(crate) fn get_session_with_snapshot(
                         None => total,
                     }
                 };
-                let start = before.saturating_sub(limit);
-                let read = transcripts::read_transcript_snapshot_window(
+                let mut start = before.saturating_sub(limit);
+                if action_history && before > 0 {
+                    let end = layout
+                        .message_offsets
+                        .get(before)
+                        .copied()
+                        .unwrap_or_else(|| {
+                            window.as_ref().map_or(layout.file_len, |(_, end)| *end)
+                        });
+                    let cutoff = end.saturating_sub(8 * 1024 * 1024);
+                    let first =
+                        layout.message_offsets[..before].partition_point(|offset| *offset < cutoff);
+                    start = start.max(first.min(before - 1));
+                }
+                let read = transcripts::read_transcript_snapshot_window_with_display_limit(
                     db.data_dir(),
                     id,
                     layout,
                     start,
                     Some(before.saturating_sub(start)),
                     window.as_ref().map(|(_, end)| *end),
+                    options.content_limit,
                 )?;
                 Ok(Some((
                     dedupe_records(read.messages),
@@ -1653,7 +1557,7 @@ pub(crate) fn get_session_with_snapshot(
     };
     let (
         records,
-        compactions,
+        mut compactions,
         message_start,
         has_more_before,
         message_end,
@@ -1675,6 +1579,11 @@ pub(crate) fn get_session_with_snapshot(
             )
         }
     };
+    if action_history || options.content_limit.is_some() {
+        for checkpoint in &mut compactions {
+            display_preview::bound_checkpoint(checkpoint);
+        }
+    }
     // Content comes from the transcript file; SQLite only indexes it. A
     // renderer window may additionally request a display cap so a single
     // pasted or tool-produced multi-megabyte message never crosses the UI IPC
@@ -1694,6 +1603,17 @@ pub(crate) fn get_session_with_snapshot(
                     message.content = content;
                 }
                 message
+            })
+            .collect(),
+        None if action_history => records
+            .into_iter()
+            .map(|mut record| {
+                if record.role == "tool" {
+                    record_to_ui_for_display(record, 8 * 1024)
+                } else {
+                    display_preview::bound_metadata(&mut record);
+                    record_to_ui(record)
+                }
             })
             .collect(),
         None => records.into_iter().map(record_to_ui).collect(),
@@ -1767,187 +1687,34 @@ pub fn session_has_running_turn(db: &Database, id: &str) -> Result<bool> {
     Ok(running)
 }
 
-/// Create an independent session from the source transcript, optionally
-/// stopping after one message. Message-scoped forks use this to keep later
-/// turns out of the child while preserving the same cache/runtime isolation as
-/// a full session fork.
+#[cfg(test)]
 pub fn fork_session_through(
     db: &Database,
     source_id: &str,
     title: Option<&str>,
     through_message_id: Option<&str>,
 ) -> Result<ForkSessionResult> {
-    let Some(source) = get_session(db, source_id)? else {
-        return Ok(ForkSessionResult::NotFound);
-    };
-    let running = session_has_running_turn(db, source_id)?;
+    fork_session_projected(db, source_id, title, through_message_id, false)
+}
+
+#[cfg(test)]
+fn fork_session_projected(
+    db: &Database,
+    source_id: &str,
+    title: Option<&str>,
+    through_message_id: Option<&str>,
+    display_window: bool,
+) -> Result<ForkSessionResult> {
     let anchor = through_message_id
         .map(str::trim)
         .filter(|id| !id.is_empty());
-    if running && anchor.is_none() {
-        return Ok(ForkSessionResult::Busy);
+    if let Some(result) = fork::rejection(db, source_id, anchor)? {
+        return Ok(result);
     }
-    let mut source_records =
-        dedupe_records(transcripts::read_transcript(db.data_dir(), source_id)?);
-    if let Some(message_id) = anchor {
-        let Some(position) = source_records
-            .iter()
-            .position(|record| record.id == message_id)
-        else {
-            return Ok(ForkSessionResult::NotFound);
-        };
-        if running {
-            let record = &source_records[position];
-            // An assistant message can be complete while its tool loop is still
-            // running. Reject any prefix containing rows owned by a live turn,
-            // not merely a streaming anchor. The RPC holds the host state lock
-            // across this check and publication, including transcript appends.
-            let settled_prefix: bool = db.conn().query_row(
-                "SELECT EXISTS (
-                    SELECT 1 FROM messages anchor
-                    WHERE anchor.session_id = ?1 AND anchor.id = ?2
-                    AND NOT EXISTS (
-                        SELECT 1 FROM messages m JOIN turns t ON t.id = m.turn_id
-                        WHERE m.session_id = ?1 AND t.status = 'running'
-                          AND m.seq <= anchor.seq
-                    )
-                 )",
-                params![source_id, message_id],
-                |row| row.get(0),
-            )?;
-            if record.role != "assistant"
-                || record.is_error
-                || !matches!(
-                    record
-                        .meta
-                        .as_ref()
-                        .and_then(|meta| meta.get("status"))
-                        .and_then(Value::as_str),
-                    None | Some("complete")
-                )
-                || record
-                    .meta
-                    .as_ref()
-                    .and_then(|meta| meta.get("error"))
-                    .is_some_and(|error| !error.is_null())
-                || !settled_prefix
-            {
-                return Ok(ForkSessionResult::Busy);
-            }
-        }
-        source_records.truncate(position + 1);
+    match fork::prepare(db.data_dir(), source_id, anchor, display_window)? {
+        Some(prepared) => prepared.publish(db, title),
+        None => Ok(ForkSessionResult::NotFound),
     }
-    let source_compactions = transcripts::read_compactions(db.data_dir(), source_id)?;
-    let (mut records, message_ids, tool_call_ids) = clone_records_for_fork(source_records);
-    // Each checkpoint is remapped on its own: a message-scoped fork can cut the
-    // anchor of a later checkpoint while the earlier ones stay intact.
-    let mut compactions: Vec<CompactionRecord> = source_compactions
-        .into_iter()
-        .filter_map(|record| clone_compaction_for_fork(record, &message_ids, &tool_call_ids))
-        .collect();
-    let id = Uuid::new_v4().to_string();
-    let files = fork_files::preserve(
-        db.data_dir(),
-        source_id,
-        &id,
-        &mut records,
-        &mut compactions,
-    )?;
-    let visualization_files = fork_files::preserve_visualizations(
-        db.data_dir(),
-        source_id,
-        &id,
-        &mut records,
-        &mut compactions,
-    )?;
-    let texts = records.iter().map(record_index_text).collect::<Vec<_>>();
-    let now = now_ms();
-    let created_at = ms_to_ts(now);
-    let requested_title = title.map(str::trim).filter(|value| !value.is_empty());
-    let title = requested_title
-        .map(|value| value.chars().take(100).collect::<String>())
-        .unwrap_or_else(|| format!("{} (branch)", source.summary.title));
-    if let Err(error) = transcripts::write_transcript_with_compactions(
-        db.data_dir(),
-        &id,
-        &created_at,
-        &records,
-        &compactions,
-    ) {
-        transcripts::remove_session_files(db.data_dir(), &id);
-        return Err(error);
-    }
-    let indexed = (|| -> Result<()> {
-        let tx = db.conn().unchecked_transaction()?;
-        let inserted = tx
-            .prepare_cached(
-                "INSERT INTO sessions (
-                    id, title, project_id, provider_id, model_id, mode, thinking_level,
-                    permission_mode, fast_mode, mode_snapshot_hash, source, pinned, last_seq,
-                    created_at, updated_at, epoch, base_mode,
-                    expert_plugin_id, expert_id, expert_bound_version, task_kind
-                 )
-                 SELECT ?1, ?2, project_id, provider_id, model_id, base_mode, thinking_level,
-                        permission_mode, fast_mode, mode_snapshot_hash, NULL, 0, ?3, ?4, ?4,
-                        2, base_mode, expert_plugin_id, expert_id, expert_bound_version, 'none'
-                 FROM sessions WHERE id = ?5",
-            )?
-            .execute(params![id, title, records.len() as i64, now, source_id])?;
-        if inserted == 0 {
-            return Err(anyhow!("session not found: {source_id}"));
-        }
-        for (seq, record) in records.iter().enumerate() {
-            insert_index_row(&tx, &id, seq as i64, None, record, texts[seq].as_deref())?;
-        }
-        tx.commit()?;
-        Ok(())
-    })();
-    if let Err(error) = indexed {
-        transcripts::remove_session_files(db.data_dir(), &id);
-        return Err(error);
-    }
-    if let Err(error) = crate::session_experts::fork_session_state(db, source_id, &id) {
-        let _ = delete_session(db, &id);
-        return Err(error);
-    }
-    files.commit();
-    visualization_files.commit();
-    let base_mode = source.summary.base_mode.clone().unwrap_or_else(|| {
-        crate::session_experts::normalize_base_mode(Some(&source.summary.mode)).to_string()
-    });
-    let summary = SessionSummary {
-        id,
-        title,
-        message_count: records.len() as i64,
-        project_path: source.summary.project_path,
-        model_id: source.summary.model_id,
-        provider_id: source.summary.provider_id,
-        mode: base_mode.clone(),
-        thinking_level: source.summary.thinking_level,
-        permission_mode: source.summary.permission_mode,
-        fast_mode: source.summary.fast_mode,
-        updated_at: created_at.clone(),
-        created_at,
-        scheduled_run: false,
-        worktree: None,
-        epoch: Some(2),
-        base_mode: Some(base_mode),
-        expert: source.summary.expert,
-        task: Some(crate::session_experts::SessionTaskSlot::None),
-    };
-    let messages = records.into_iter().map(record_to_ui).collect();
-    Ok(ForkSessionResult::Created(Box::new(SessionDetail {
-        summary,
-        plan_history: Vec::new(),
-        navigation_parent: None,
-        message_start: None,
-        message_end: None,
-        has_more_after: None,
-        has_more_before: None,
-        messages,
-        compaction: compactions.last().cloned(),
-        compactions,
-    })))
 }
 
 /// Backwards-compatible configurator.  Omitting the thinking level preserves
@@ -3032,17 +2799,17 @@ fn update_delegation_snapshot(
     if incoming.role != "tool" || incoming.tool_name.as_deref() != Some("Task") {
         return Ok(());
     }
-    let Some(next) = incoming
-        .blocks
-        .as_array()
-        .and_then(|blocks| blocks.iter().find(|block| block["type"] == "tool_call"))
-    else {
+    let Some(next) = incoming.blocks.as_array().and_then(|blocks| {
+        blocks
+            .iter()
+            .find(|block| block["type"] == "tool_call" && block["name"] == "Task")
+    }) else {
         return Ok(());
     };
     let details = &next["result"]["details"];
     if !matches!(
         details["status"].as_str(),
-        Some("completed" | "stopped" | "aborted" | "failed" | "timed_out")
+        Some("completed" | "stopped" | "aborted" | "failed" | "timed_out" | "interrupted")
     ) {
         return Ok(());
     }
@@ -3052,17 +2819,27 @@ fn update_delegation_snapshot(
     let Some(mut existing) = indexed_message_record(db, session_id, &incoming.id)? else {
         return Ok(());
     };
-    if existing.role != "tool" || existing.tool_name.as_deref() != Some("Task") {
+    if existing.role != "tool"
+        || existing.tool_name.as_deref() != Some("Task")
+        || existing.id != incoming.id
+        || existing.created_at != incoming.created_at
+        || existing.is_error != incoming.is_error
+        || existing.meta != incoming.meta
+    {
         return Ok(());
     }
-    let Some(block) = existing
-        .blocks
-        .as_array_mut()
-        .and_then(|blocks| blocks.iter_mut().find(|block| block["type"] == "tool_call"))
-    else {
+    let Some(block) = existing.blocks.as_array_mut().and_then(|blocks| {
+        blocks
+            .iter_mut()
+            .find(|block| block["type"] == "tool_call" && block["name"] == "Task")
+    }) else {
         return Ok(());
     };
-    if block["callId"] != next["callId"]
+    let call_id = block["callId"].as_str().filter(|id| !id.is_empty());
+    if call_id.is_none()
+        || call_id != next["callId"].as_str()
+        || block.get("args").is_none()
+        || block.get("args") != next.get("args")
         || block["result"]["details"]["delegationId"].as_str() != Some(id)
         || block["result"]["details"]["status"] != "running"
     {
@@ -5718,6 +5495,12 @@ mod tests {
             Some(json!({"details": {"delegationId": "delegate-A", "status": "stopped"}}));
         stopped.tool_args = Some(json!({"agent": "changed"}));
         append_message(&db, &second.id, &stopped, None).unwrap();
+        assert_eq!(
+            get_session(&db, &second.id).unwrap().unwrap().messages[0].tool_result,
+            task.tool_result
+        );
+        stopped.tool_args = task.tool_args.clone();
+        append_message(&db, &second.id, &stopped, None).unwrap();
         // Late replay cannot reopen a settled delegation, including namespaced IDs.
         append_message(&db, &second.id, &task, None).unwrap();
         let read = |id: &str| get_session(&db, id).unwrap().unwrap().messages;
@@ -6169,6 +5952,110 @@ mod tests {
 
         let full = get_session(&db, &session.id).unwrap().unwrap();
         assert_eq!(full.messages[1].content.len(), 80_000);
+    }
+
+    #[test]
+    fn display_window_and_fork_never_echo_large_replay_or_model_checkpoint_tails() {
+        let db = test_db();
+        let source = create_session(&db, None, None, None, None, None).unwrap();
+        let payload = "retained".repeat(128 * 1024);
+        let mut reply = user_msg("anchor", "visible", "2025-05-01T00:00:00Z");
+        reply.role = "assistant".into();
+        reply.provider_replay = Some(json!({"messageJson": payload}));
+        reply.attachments = Some(
+            serde_json::from_value(json!([{
+                "name": "source.txt", "kind": "file", "ref":"source.txt", "text": payload
+            }]))
+            .unwrap(),
+        );
+        append_message(&db, &source.id, &reply, None).unwrap();
+        let checkpoint: CompactionRecord = serde_json::from_value(json!({
+            "id":"checkpoint", "summary":"summary", "throughMessageId":"anchor",
+            "tokensBefore": 1000, "createdAt":"2025-05-01T00:00:00Z",
+            "retainedTail":[{"role":"assistant", "content": payload}],
+            "details": {"long": payload}
+        }))
+        .unwrap();
+        append_compaction(&db, &source.id, &checkpoint).unwrap();
+        let view = get_session_with_options(
+            &db,
+            &source.id,
+            SessionReadOptions {
+                message_limit: Some(100),
+                content_limit: Some(65536),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let ForkSessionResult::Created(branch) =
+            fork_session_projected(&db, &source.id, None, Some("anchor"), true).unwrap()
+        else {
+            panic!("missing branch")
+        };
+        for page in [&view, &*branch] {
+            assert!(serde_json::to_vec(page).unwrap().len() < 256 * 1024);
+            assert!(page.compaction.as_ref().unwrap().retained_tail.is_none());
+            assert_eq!(page.messages[0].content, "visible");
+            let original = get_session(&db, &page.summary.id).unwrap().unwrap();
+            assert_eq!(original.messages[0].provider_replay, reply.provider_replay);
+            assert_eq!(
+                original.messages[0].attachments.as_ref().unwrap()[0]
+                    .text
+                    .as_deref(),
+                Some(payload.as_str())
+            );
+            let stored = original.compaction.unwrap();
+            assert_eq!(stored.details, checkpoint.details);
+            assert_eq!(stored.retained_tail, checkpoint.retained_tail);
+        }
+    }
+
+    #[test]
+    fn display_session_reads_bound_screenshot_tool_images_and_keep_full_history_lossless() {
+        let db = test_db();
+        let session = create_session(&db, None, None, None, None, None).unwrap();
+        let image_data = "A".repeat(4 * 1024 * 1024);
+        let image = json!({
+            "type": "image",
+            "data": image_data,
+            "mimeType": "image/png",
+        });
+        let mut screenshot = user_msg("browser-screenshot", "", "2025-05-01T00:00:00Z");
+        screenshot.role = "tool".into();
+        screenshot.tool_name = Some("Browser".into());
+        screenshot.tool_call_id = Some("screenshot-call".into());
+        screenshot.tool_result = Some(json!({ "ok": true, "images": [image] }));
+        screenshot.content =
+            serde_json::to_string(screenshot.tool_result.as_ref().unwrap()).unwrap();
+        append_message(&db, &session.id, &screenshot, None).unwrap();
+
+        let display = get_session_with_options(
+            &db,
+            &session.id,
+            SessionReadOptions {
+                message_around: None,
+                message_before: None,
+                message_limit: Some(1),
+                content_limit: Some(128),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let display_data = display.messages[0].tool_result.as_ref().unwrap()["images"][0]["data"]
+            .as_str()
+            .unwrap();
+        assert!(display_data.len() <= 128);
+        assert!(display_data.len() < 4 * 1024 * 1024);
+
+        let canonical = get_session(&db, &session.id).unwrap().unwrap();
+        assert_eq!(
+            canonical.messages[0].tool_result.as_ref().unwrap()["images"][0]["data"]
+                .as_str()
+                .unwrap()
+                .len(),
+            4 * 1024 * 1024,
+        );
     }
 
     #[test]
@@ -6997,6 +6884,46 @@ mod tests {
             grandchild.messages[0].content,
             format!("Read @\"{}\"", grandchild_file.display())
         );
+    }
+
+    #[test]
+    fn fork_maps_delegated_and_nested_calls_to_the_copied_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("pi.sqlite")).unwrap();
+        let source = create_session(&db, None, None, None, None, None).unwrap();
+        let mut task = user_msg("parent", "ok", "2025-05-01T00:00:00Z");
+        task.role = "tool".into();
+        task.tool_name = Some("Task".into());
+        task.tool_call_id = Some("task-call".into());
+        let mut delegate = task.clone();
+        delegate.id = "delegate".into();
+        delegate.tool_name = Some("CodeMode".into());
+        delegate.parent_tool_call_id = task.tool_call_id.clone();
+        delegate.tool_call_id = Some("script-call".into());
+        let mut nested = delegate.clone();
+        nested.id = "nested".into();
+        nested.tool_name = Some("Read".into());
+        nested.nested_parent_tool_call_id = delegate.tool_call_id.clone();
+        nested.tool_call_id = Some("read-call".into());
+        for message in [&task, &delegate, &nested] {
+            append_message(&db, &source.id, message, None).unwrap();
+        }
+        let ForkSessionResult::Created(fork) =
+            fork_session_projected(&db, &source.id, None, None, true).unwrap()
+        else {
+            panic!("expected branch");
+        };
+        let child = get_session(&db, &fork.summary.id).unwrap().unwrap();
+        for messages in [&fork.messages, &child.messages] {
+            assert_ne!(messages[0].tool_call_id, task.tool_call_id);
+            assert_ne!(messages[1].tool_call_id, delegate.tool_call_id);
+            assert_eq!(messages[1].parent_tool_call_id, messages[0].tool_call_id);
+            assert_eq!(messages[2].parent_tool_call_id, messages[0].tool_call_id);
+            assert_eq!(
+                messages[2].nested_parent_tool_call_id,
+                messages[1].tool_call_id
+            );
+        }
     }
 
     #[test]

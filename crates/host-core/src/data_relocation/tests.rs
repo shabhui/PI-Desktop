@@ -385,7 +385,13 @@ fn handles_legacy_schema_without_upgrading_or_creating_missing_tables() {
     let path: String = database
         .query_row("SELECT path FROM projects", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(path, destination.join("project").to_string_lossy());
+    assert_eq!(
+        path,
+        destination
+            .join("project")
+            .to_string_lossy()
+            .replace('\\', "/")
+    );
     let tables: i64 = database
         .query_row(
             "SELECT count(*) FROM sqlite_master WHERE type='table'",
@@ -630,5 +636,281 @@ fn encoded_tool_images_remain_lossless_in_all_relocated_file_kinds() {
                 .count(),
             1
         );
+    }
+}
+
+#[test]
+fn project_scoped_global_capability_overrides_survive_relocation_for_every_kind() {
+    use crate::agent_capabilities::{CapabilityLevel, CapabilityState};
+    let temporary = tempfile::tempdir().unwrap();
+    let source = temporary.path().join("old");
+    let destination = temporary.path().join("new");
+    fs::create_dir_all(&source).unwrap();
+    let project = source.join("project").to_string_lossy().into_owned();
+    let moved_project = destination.join("project").to_string_lossy().into_owned();
+    let external = temporary
+        .path()
+        .join("old-other/project")
+        .to_string_lossy()
+        .into_owned();
+    let kinds = ["mcp", "skills", "subagents", "subagent-builtins"];
+    let mut source_bytes = Vec::new();
+    for kind in kinds {
+        let mut original = CapabilityState::new(&source, kind);
+        original
+            .set_enabled(kind, CapabilityLevel::Global, "analysis", None, false)
+            .unwrap();
+        for path in [&project, &external] {
+            original
+                .set_enabled(kind, CapabilityLevel::Global, "analysis", Some(path), true)
+                .unwrap();
+        }
+        source_bytes
+            .push(fs::read(source.join(format!("agent-capabilities/{kind}.json"))).unwrap());
+    }
+    copy_directory(&source, &destination);
+    relocate(&source, &destination).unwrap();
+    for (kind, before) in kinds.into_iter().zip(source_bytes) {
+        let restored = CapabilityState::new(&destination, kind);
+        assert!(
+            restored.enabled(
+                kind,
+                CapabilityLevel::Global,
+                "analysis",
+                Some(&moved_project)
+            ),
+            "moved project override in {kind}"
+        );
+        assert!(!restored.enabled(kind, CapabilityLevel::Global, "analysis", None));
+        assert!(!restored.enabled(kind, CapabilityLevel::Global, "analysis", Some(&project)));
+        assert!(restored.enabled(kind, CapabilityLevel::Global, "analysis", Some(&external)));
+        assert_eq!(
+            fs::read(source.join(format!("agent-capabilities/{kind}.json"))).unwrap(),
+            before
+        );
+    }
+}
+
+#[test]
+fn project_memory_survives_a_real_cold_relocation() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = temporary.path().join("old");
+    let destination = temporary.path().join("new");
+    let project = source.join("projects/local-project");
+    let external = temporary.path().join("old-other/project");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&external).unwrap();
+    let database = Database::open_in_dir(&source).unwrap();
+    let memory = database
+        .set_project_memory(&project.to_string_lossy(), "Durable project memory")
+        .unwrap();
+    let project_id = database
+        .ensure_project(&project.to_string_lossy(), false)
+        .unwrap();
+    let source_key = database.project_path(project_id).unwrap().unwrap();
+    let memory_value = database.kv_get("projectMemory", &source_key).unwrap();
+    let instructions =
+        json!({"content": format!("Historical path: {}", project.display()), "path": project});
+    database
+        .kv_set("projectInstructions", &source_key, &instructions)
+        .unwrap();
+    database
+        .set_project_memory(&external.to_string_lossy(), "External memory")
+        .unwrap();
+    // Retained aliases are comparison-only, not identities this port repairs.
+    let external_alias = format!("{}/", external.to_string_lossy().replace('\\', "/"));
+    let external_value = json!({"content": "Unchanged external alias"});
+    database
+        .kv_set("projectMemory", &external_alias, &external_value)
+        .unwrap();
+    database.conn().execute("INSERT INTO projects(path,name,created_at,last_opened_at) VALUES(?1,'external alias',1,2)", params![external_alias]).unwrap();
+    let external_alias_id = database.conn().last_insert_rowid();
+    drop(database);
+    let source_bytes = fs::read(source.join("pi.sqlite")).unwrap();
+    copy_directory(&source, &destination);
+    relocate(&source, &destination).unwrap();
+
+    let moved_project = destination.join("projects/local-project");
+    let moved_key = moved_project.to_string_lossy().replace('\\', "/");
+    let restored = Database::open_in_dir(&destination).unwrap();
+    let restored_memory = restored
+        .get_project_memory(&moved_project.to_string_lossy())
+        .unwrap();
+    assert_eq!(restored_memory.content, "Durable project memory");
+    assert_eq!(restored_memory.updated_at, memory.updated_at);
+    assert_eq!(
+        restored.kv_get("projectMemory", &moved_key).unwrap(),
+        memory_value
+    );
+    assert_eq!(
+        restored.project_path(project_id).unwrap().as_deref(),
+        Some(moved_key.as_str())
+    );
+    assert_eq!(
+        restored
+            .ensure_project(&moved_project.to_string_lossy(), false)
+            .unwrap(),
+        project_id,
+        "reopen must retain the project ID"
+    );
+    assert!(restored
+        .kv_get("projectMemory", &source_key)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        restored.kv_get("projectInstructions", &moved_key).unwrap(),
+        Some(instructions)
+    );
+    assert!(restored
+        .kv_get("projectInstructions", &source_key)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        restored
+            .get_project_memory(&external.to_string_lossy())
+            .unwrap()
+            .content,
+        "External memory"
+    );
+    assert_eq!(
+        restored.kv_get("projectMemory", &external_alias).unwrap(),
+        Some(external_value)
+    );
+    assert_eq!(
+        restored.project_path(external_alias_id).unwrap(),
+        Some(external_alias)
+    );
+    assert_eq!(
+        restored
+            .conn()
+            .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        crate::db::SCHEMA_VERSION
+    );
+    drop(restored);
+    assert_eq!(fs::read(source.join("pi.sqlite")).unwrap(), source_bytes);
+    relocate(&source, &destination).unwrap();
+}
+
+fn assert_project_row_collision(legacy_alias: bool) {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = temporary.path().join("old");
+    let destination = temporary.path().join("new");
+    let project = source.join("project");
+    let moved_project = destination.join("project");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&moved_project).unwrap();
+    let database = Database::open_in_dir(&source).unwrap();
+    let source_id = database
+        .ensure_project(&project.to_string_lossy(), false)
+        .unwrap();
+    let source_key = database.project_path(source_id).unwrap().unwrap();
+    let destination_id = if legacy_alias {
+        database.conn().execute("INSERT INTO projects(path,name,created_at,last_opened_at) VALUES(?1,'legacy destination',0,0)", params![format!("{}/", moved_project.to_string_lossy())]).unwrap();
+        database.conn().last_insert_rowid()
+    } else {
+        database
+            .ensure_project(&moved_project.to_string_lossy(), false)
+            .unwrap()
+    };
+    let destination_key = database.project_path(destination_id).unwrap().unwrap();
+    drop(database);
+    let source_bytes = fs::read(source.join("pi.sqlite")).unwrap();
+    copy_directory(&source, &destination);
+    let error =
+        relocate(&source, &destination).expect_err("distinct project IDs must not converge");
+    assert_eq!(
+        error.to_string(),
+        "relocated project identity conflicts with an existing identity"
+    );
+    let restored = Database::open_in_dir(&destination).unwrap();
+    assert_eq!(restored.project_path(source_id).unwrap(), Some(source_key));
+    assert_eq!(
+        restored.project_path(destination_id).unwrap(),
+        Some(destination_key)
+    );
+    assert_eq!(restored.list_projects().unwrap().len(), 2);
+    assert_eq!(fs::read(source.join("pi.sqlite")).unwrap(), source_bytes);
+}
+
+#[test]
+fn refuses_colliding_project_rows_without_merging_ids() {
+    assert_project_row_collision(false);
+}
+
+fn assert_project_kv_collision(namespace: &str, legacy_alias: bool) {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = temporary.path().join("old");
+    let destination = temporary.path().join("new");
+    let project = source.join("project");
+    let moved_project = destination.join("project");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir_all(&moved_project).unwrap();
+    let database = Database::open_in_dir(&source).unwrap();
+    let project_id = database
+        .ensure_project(&project.to_string_lossy(), false)
+        .unwrap();
+    let source_key = database.project_path(project_id).unwrap().unwrap();
+    let destination_key = if legacy_alias {
+        format!("{}/", moved_project.to_string_lossy())
+    } else {
+        let id = database
+            .ensure_project(&moved_project.to_string_lossy(), false)
+            .unwrap();
+        let key = database.project_path(id).unwrap().unwrap();
+        database
+            .delete_project(&moved_project.to_string_lossy())
+            .unwrap();
+        key
+    };
+    let source_value = json!({"content": "Source memory", "updatedAt": "2026-11-01T00:00:00Z"});
+    let destination_value =
+        json!({"content": "Destination memory", "updatedAt": "2026-11-02T00:00:00Z"});
+    database
+        .kv_set(namespace, &source_key, &source_value)
+        .unwrap();
+    database
+        .kv_set(namespace, &destination_key, &destination_value)
+        .unwrap();
+    drop(database);
+    let source_bytes = fs::read(source.join("pi.sqlite")).unwrap();
+    copy_directory(&source, &destination);
+    let error = relocate(&source, &destination).expect_err("KV identities must not converge");
+    assert_eq!(
+        error.to_string(),
+        "relocated project identity conflicts with an existing identity"
+    );
+    let restored = Database::open_in_dir(&destination).unwrap();
+    assert_eq!(
+        restored.project_path(project_id).unwrap().as_deref(),
+        Some(source_key.as_str()),
+        "later KV collision must roll back the project-path update"
+    );
+    assert_eq!(
+        restored.kv_get(namespace, &source_key).unwrap(),
+        Some(source_value)
+    );
+    assert_eq!(
+        restored.kv_get(namespace, &destination_key).unwrap(),
+        Some(destination_value)
+    );
+    assert_eq!(fs::read(source.join("pi.sqlite")).unwrap(), source_bytes);
+}
+
+#[test]
+fn refuses_colliding_project_memory_keys_and_rolls_back_project_paths() {
+    assert_project_kv_collision("projectMemory", false);
+}
+
+#[test]
+fn refuses_colliding_project_instruction_keys_and_rolls_back_project_paths() {
+    assert_project_kv_collision("projectInstructions", false);
+}
+
+#[test]
+fn refuses_legacy_destination_project_alias_collisions() {
+    assert_project_row_collision(true);
+    for namespace in ["projectMemory", "projectInstructions"] {
+        assert_project_kv_collision(namespace, true);
     }
 }

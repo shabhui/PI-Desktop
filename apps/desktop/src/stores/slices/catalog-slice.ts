@@ -4,6 +4,7 @@ import { receiveFileManagerEntry } from "../../lib/project-file-manager-tab";
 import { rememberModelInList, saveRecentModels } from "../../lib/recent-models";
 import type { AppNotification, LiveContextWindowEntry } from "@pi-desktop/shared";
 import { canonicalEndpointUrl, isLocalEngineBaseUrl, modelWireIdsEqual } from "@pi-desktop/shared";
+import { magpieGateway } from "@pi-desktop/shared";
 import { api } from "../../lib/api";
 import { reconcileSessionList } from "../helpers/store-helpers";
 import { latestSessionOutcomes } from "../../lib/sidebar-session-status";
@@ -67,9 +68,18 @@ export function createCatalogSlice({
       ]);
       if (generation !== catalogRuntime.providerGeneration()) return;
       catalogRuntime.completeLiveContextRefresh(undefined, refreshStartedAt);
+      // Saving the service clears live discovery. Restore the local route caps
+      // just as bootstrap does, even if the model menu is never opened.
+      const providerModels: AppState["providerModels"] = {};
+      await Promise.all(providers.providers.map(async provider => {
+        if (provider.authKind === "oauth" || !magpieGateway(provider.name, provider.baseUrl, provider.id)) return;
+        const cached = await api.listProviderModels({ providerId: provider.id, source: "cache" }).catch(() => null);
+        if (cached?.models.length) providerModels[provider.id] = cached.models;
+      }));
+      if (generation !== catalogRuntime.providerGeneration()) return;
       set(state => ({
         providers: providers.providers,
-        providerModels: {},
+        providerModels,
         liveContextWindows: {},
         sessions: reconcileSessionList(sessions.sessions, state, sessionRuntime),
         settings,

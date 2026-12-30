@@ -9,10 +9,11 @@ import {
   initialThinkingLevelForBinding,
   initialThinkingLevelForUnmatchedModel,
   isImageOnlyChatModel,
+  magpieGateway,
+  modelWireIdKey,
 } from "@pi-desktop/shared";
 import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
-  composerModelBinding,
   composerModelMatchesQuery,
   composerModelsForProvider,
   sameComposerModelId,
@@ -35,6 +36,7 @@ import { createLatestCommitQueue } from "../thinking-commit-queue";
 export const RECENT_MODEL_SECTION = "recent";
 /** Recent rows get their own rail section, so a few more than one screen fits. */
 const RECENT_MODEL_LIMIT = 6;
+const MAGPIE_SEARCH_LIMIT = 8;
 
 export function providerModelSection(providerId: string): string {
   return `provider:${providerId}`;
@@ -79,6 +81,10 @@ export function useComposerModelMenu({
   const loadProviderModels = useAppStore((s) => s.loadProviderModels);
   const showToast = useAppStore((s) => s.showToast);
   const [open, setOpen] = useState(false);
+  const [catalogRequest, setCatalogRequest] = useState<{
+    providerId: string; baseUrl?: string; sessionId?: string | null;
+  } | null>(null);
+  const browsing = open || catalogRequest !== null;
   // null follows the default section; a rail click pins one until close.
   const [section, setSection] = useState<string | null>(null);
   // Direction of the last rail move, so the pane slides in from that side.
@@ -137,7 +143,7 @@ export function useComposerModelMenu({
   const availableThinkingLevels = providerThinkingLevels(thinkingProvider);
   const thinkingMenuLevels = sessionThinkingMenuLevels(availableThinkingLevels);
   const modelGroups = useMemo(
-    () =>
+    () => !browsing ? [] :
       providers
         .filter(isChatProviderReady)
         .map((candidate) => {
@@ -146,23 +152,36 @@ export function useComposerModelMenu({
             providerModels[candidate.id],
             imageGenerationCandidates,
           );
+          const aliases = new Map<string, string>();
+          for (const binding of candidate.models) {
+            const key = modelWireIdKey(binding.id);
+            if (binding.alias && !aliases.has(key)) aliases.set(key, binding.alias);
+          }
           return {
             provider: candidate,
             providerDisplayName: providerDisplayName(candidate),
             providerSearchText: providerSearchText(candidate),
+            magpie: candidate.authKind !== "oauth" && !!magpieGateway(candidate.name, candidate.baseUrl, candidate.id),
+            aliases,
             models,
           };
         })
         .filter((group) => group.models.length > 0),
-    [providers, providerModels, imageGenerationCandidates],
+    [browsing, providers, providerModels, imageGenerationCandidates],
   );
+  const catalog = !controlsBlocked && catalogRequest && catalogRequest.sessionId === activeSessionId
+    ? modelGroups.find(group => group.magpie && group.provider.id === catalogRequest.providerId &&
+      group.provider.baseUrl === catalogRequest.baseUrl) : undefined;
+  useEffect(() => {
+    if (catalogRequest && !catalog) setCatalogRequest(null);
+  }, [catalog, catalogRequest]);
   const recentEntries = useMemo(() => {
-    const entries = modelGroups.flatMap(group => group.models.map(model => ({ provider: group.provider, model })));
     return (recentModels ?? []).flatMap(recent => {
-      const entry = entries.find(entry => sameRecentModel(recent, {
-        providerId: entry.provider.id, modelId: entry.model.modelId,
+      const group = modelGroups.find(entry => entry.provider.id === recent.providerId);
+      const model = group?.models.find(entry => sameRecentModel(recent, {
+        providerId: recent.providerId, modelId: entry.modelId,
       }));
-      return entry ? [entry] : [];
+      return group && model ? [{ provider: group.provider, model }] : [];
     }).slice(0, RECENT_MODEL_LIMIT);
   }, [modelGroups, recentModels]);
   const queryNeedle = query.trim().toLowerCase();
@@ -177,7 +196,7 @@ export function useComposerModelMenu({
                   model,
                   group.providerSearchText,
                   queryNeedle,
-                  composerModelBinding(group.provider, model.modelId)?.alias,
+                  group.aliases.get(modelWireIdKey(model.modelId)),
                 ),
               ),
             }))
@@ -207,7 +226,7 @@ export function useComposerModelMenu({
   const paneRows = Math.max(
     sections.length,
     recentEntries.length,
-    ...modelGroups.map((group) => group.models.length),
+    ...modelGroups.map((group) => group.magpie ? Math.min(group.models.length + 1, MAGPIE_SEARCH_LIMIT + 1) : group.models.length),
   );
   const selectedProviderSection =
     provider && modelGroups.some((group) => group.provider.id === provider.id)
@@ -221,12 +240,22 @@ export function useComposerModelMenu({
     () => (!searching && activeSection === RECENT_MODEL_SECTION ? recentEntries : []),
     [activeSection, recentEntries, searching],
   );
-  const visibleGroups = useMemo(
+  const matchingGroups = useMemo(
     () => searching
       ? filteredModelGroups
       : modelGroups.filter((group) => providerModelSection(group.provider.id) === activeSection),
     [activeSection, filteredModelGroups, modelGroups, searching],
   );
+  const visibleGroups = useMemo(() => matchingGroups.map(group => {
+    if (!group.magpie) return group;
+    const selected = group.provider.id === provider?.id && modelId
+      ? group.models.find(model => sameComposerModelId(model.modelId, modelId)) : undefined;
+    return {
+      ...group,
+      catalogSection: providerModelSection(group.provider.id),
+      models: searching ? group.models.slice(0, MAGPIE_SEARCH_LIMIT) : selected ? [selected] : [],
+    };
+  }), [matchingGroups, searching, provider?.id, modelId]);
   const flatModels = useMemo(
     () =>
       [...visibleRecents, ...visibleGroups.flatMap((group) =>
@@ -268,13 +297,13 @@ export function useComposerModelMenu({
   }, [loadProviderModels, open, providers]);
 
   useEffect(() => {
-    if (open) return;
+    if (browsing) return;
     loadedEndpoints.current.clear();
     setSection(null);
     setSectionStep(0);
     setQuery("");
     setModelHighlight(-1);
-  }, [open]);
+  }, [browsing]);
   useEffect(() => {
     thinkingQueueRef.current?.invalidate();
   }, [activeSessionId, provider?.id, modelId]);
@@ -351,6 +380,11 @@ export function useComposerModelMenu({
 
   /** Show one rail section. Picking a source ends any search in progress. */
   const selectSection = (id: string) => {
+    const source = modelGroups.find(group => group.magpie && providerModelSection(group.provider.id) === id);
+    if (source && !controlsBlocked) {
+      setCatalogRequest({ providerId: source.provider.id, baseUrl: source.provider.baseUrl, sessionId: activeSessionId });
+      setOpen(false);
+    }
     const from = sections.findIndex((candidate) => candidate.id === activeSection);
     const to = sections.findIndex((candidate) => candidate.id === id);
     // The pane is keyed by section, so an unchanged section never replays.
@@ -359,6 +393,11 @@ export function useComposerModelMenu({
     setQuery("");
     setModelHighlight(-1);
     modelListRef.current?.scrollTo({ top: 0 });
+  };
+
+  const closeCatalog = () => {
+    setCatalogRequest(null);
+    if (catalog && !controlsBlocked) setOpen(true);
   };
 
   /**
@@ -392,6 +431,9 @@ export function useComposerModelMenu({
         if (entry) {
           event.preventDefault();
           void selectModel(entry.provider, entry.model.modelId);
+        } else if (!searching && !flatModels.length && visibleGroups[0]?.magpie && activeSection) {
+          event.preventDefault();
+          selectSection(activeSection);
         }
       }
       return;
@@ -413,6 +455,8 @@ export function useComposerModelMenu({
     activeSection: searching ? null : activeSection,
     sectionStep,
     selectSection,
+    catalog,
+    closeCatalog,
     showSectionRail: sections.length > 1,
     paneRows,
     searching,

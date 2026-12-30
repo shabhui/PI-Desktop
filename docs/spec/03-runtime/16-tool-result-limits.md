@@ -127,6 +127,12 @@ ignore files from applying — the same rule that lets `path` reach into
   boundary at all (D203/D275). Completed turns carry no user message past the
   boundary; tool output reaches the next context solely through the checkpoint
   summary.
+- Renderer session windows apply `contentLimit` while decoding the selected
+  transcript row. For binary-backed image results, Host truncates the stored
+  data before rebuilding structured values and JSON mirrors, avoiding duplicate
+  full-size base64 strings in display IPC. The renderer omits image bytes from
+  the duplicate display string while retaining the structured tool result;
+  live model context and uncapped canonical reads remain lossless.
 - the one active user message a checkpoint may truncate crosses the 20,000-token
   retention limit. It keeps a 75/25 head/tail share of its text with this marker
   in between, rather than being dropped:

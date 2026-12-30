@@ -4,6 +4,7 @@
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
@@ -382,6 +383,35 @@ fn column_exists(connection: &Connection, table: &str, column: &str) -> Result<b
     Ok(false)
 }
 
+fn relocated_project_identities(
+    roots: &Roots,
+    paths: impl IntoIterator<Item = String>,
+) -> Result<HashMap<String, String>> {
+    let mut identities = HashMap::new();
+    let mut remapped = HashMap::new();
+    for path in paths {
+        // Match the database's project consumers, not native remap spelling.
+        let next = roots
+            .remap(&path)
+            .map(|path| crate::db::canonical_project_path(&path).unwrap_or(path));
+        let identity = next
+            .clone()
+            .or_else(|| crate::db::canonical_project_path(&path))
+            .unwrap_or_else(|| path.clone());
+        if let Some(previous_remapped) = identities.insert(identity, next.is_some()) {
+            // Retained aliases participate in collision checks but remain
+            // untouched, including pre-existing aliases among external keys.
+            if previous_remapped || next.is_some() {
+                bail!("relocated project identity conflicts with an existing identity");
+            }
+        }
+        if let Some(next) = next {
+            remapped.insert(path, next);
+        }
+    }
+    Ok(remapped)
+}
+
 fn relocate_database(roots: &Roots) -> Result<()> {
     let path = roots.destination.join("pi.sqlite");
     if !regular_file(&path)? {
@@ -414,19 +444,20 @@ fn relocate_database(roots: &Roots) -> Result<()> {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows
         };
+        let project_paths = if table == "projects" {
+            relocated_project_identities(roots, rows.iter().cloned())?
+        } else {
+            HashMap::new()
+        };
         for text in rows {
             let next = if json {
                 let mut value: Value =
                     serde_json::from_str(&text).context("parse relocation database metadata")?;
                 roots.structured(&mut value).then(|| value.to_string())
+            } else if table == "projects" {
+                project_paths.get(&text).cloned()
             } else {
-                roots.remap(&text).map(|path| {
-                    if table == "projects" {
-                        crate::db::canonical_project_path(&path).unwrap_or(path)
-                    } else {
-                        path
-                    }
-                })
+                roots.remap(&text)
             };
             if let Some(next) = next {
                 transaction.execute(
@@ -450,16 +481,20 @@ fn relocate_database(roots: &Roots) -> Result<()> {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows
         };
+        let mut project_keys = HashMap::new();
+        for namespace in ["projectMemory", "projectInstructions"] {
+            let keys = rows
+                .iter()
+                .filter(|(ns, _, _)| ns == namespace)
+                .map(|(_, key, _)| key.clone());
+            project_keys.insert(namespace, relocated_project_identities(roots, keys)?);
+        }
         for (namespace, key, text) in rows {
-            let next_key = if matches!(namespace.as_str(), "projectMemory" | "projectInstructions")
-            {
-                roots
-                    .remap(&key)
-                    .map(|path| crate::db::canonical_project_path(&path).unwrap_or(path))
-                    .unwrap_or_else(|| key.clone())
-            } else {
-                key.clone()
-            };
+            let next_key = project_keys
+                .get(namespace.as_str())
+                .and_then(|keys| keys.get(&key))
+                .cloned()
+                .unwrap_or_else(|| key.clone());
             let mut value: Value =
                 serde_json::from_str(&text).context("parse relocation settings metadata")?;
             let changed = if namespace == "app" && key == "currentProjectId" {

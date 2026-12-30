@@ -41,7 +41,7 @@ import {
   type UiMessage,
 } from "@pi-desktop/shared";
 import { isRecord, timestampMs, toJsonObject, toJsonValue, usageToPi } from "./agent-messages.js";
-import { restoredToolResultContent } from "./tool-result-content.js";
+import { restoredToolResultContent, toolResultForEvent } from "./tool-result-content.js";
 import type { ContextBudgetLimits } from "./context-budget.js";
 import { composeDelegateBrief } from "./delegation-brief.js";
 import { nextFailureStreak, type FailureStreak } from "./delegation-retry.js";
@@ -241,7 +241,11 @@ export function originalTaskFromTranscript(
 function briefFromTaskArgs(args: Record<string, unknown> | undefined): string | undefined {
   const task = typeof args?.task === "string" ? args.task.trim() : "";
   if (!task) return undefined;
-  return composeDelegateBrief({ task, userRequest: typeof args?.userRequest === "string" ? args.userRequest : undefined });
+  return composeDelegateBrief({
+    task,
+    userRequest: typeof args?.userRequest === "string" ? args.userRequest : undefined,
+    acceptance: args?.acceptance,
+  });
 }
 
 export function taskObjectiveFromArgs(args: unknown): string {
@@ -486,7 +490,7 @@ function toolResultFromUi(m: UiMessage, timestamp: number): ToolResultMessage {
     });
   }
   const rawRecord = isRecord(raw) ? raw : undefined;
-  const rawDetails = toJsonValue(rawRecord?.details);
+  const rawDetails = toJsonValue(toolResultForEvent(rawRecord?.details));
   const legacyAddedToolNames =
     m.toolName === "ToolSearch" && Array.isArray(rawRecord?.addedToolNames)
       ? rawRecord.addedToolNames.filter(
@@ -638,9 +642,13 @@ export function rebuildChainsFromTranscript(
   // Group in transcript order; walking a tree of links changes that order.
   const grouped = new Map<string, RebuiltTaskCall[]>();
   const byDelegationId = new Map<string, RebuiltTaskCall[]>();
+  // Older transcripts can record the parent's tool-call id as `resume`.
+  const byToolCallId = new Map(calls.map((call) => [call.toolCallId, call]));
   for (const call of calls) {
     if (byDelegationId.has(call.delegationId)) continue;
-    const group = call.resume ? byDelegationId.get(call.resume) : [];
+    const group = call.resume
+      ? (byDelegationId.get(call.resume) ?? byDelegationId.get(byToolCallId.get(call.resume)?.delegationId ?? ""))
+      : [];
     if (!group || (group.length && group[0].agentName !== call.agentName)) continue;
     if (!call.resume) grouped.set(call.delegationId, group);
     group.push(call);

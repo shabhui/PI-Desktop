@@ -110,24 +110,27 @@ fn verified_scoped_worktree(row: &WorktreeRow) -> bool {
     if row.setup_status == Some(SetupStatus::Running) || !is_real_dir_chain(root, &row.prefix) {
         return false;
     }
-    // A registry entry can outlive the actual worktree. Check Git's link and
-    // its reverse link without running Git or trusting a caller-supplied cwd.
     let verify = || -> Option<bool> {
-        let git_link = root.join(".git");
-        let link = read_worktree_marker(&git_link)?;
-        let admin = Path::new(link.trim().strip_prefix("gitdir: ")?);
-        if !admin.is_absolute() {
-            return Some(false);
-        }
-        let admin = simple_canonicalize(admin).ok()?;
-        let worktrees = simple_canonicalize(&Path::new(&row.common_dir).join("worktrees")).ok()?;
-        if admin.parent() != Some(worktrees.as_path()) {
-            return Some(false);
-        }
+        let admin = registered_worktree_admin(row)?;
         let backlink = read_worktree_marker(&admin.join("gitdir"))?;
-        Some(Path::new(backlink.trim()) == git_link)
+        let backlink = simple_canonicalize(Path::new(backlink.trim())).ok()?;
+        Some(backlink == simple_canonicalize(&root.join(".git")).ok()?)
     };
     verify() == Some(true)
+}
+
+/// Only repair a link whose admin directory belongs to the registered repo.
+fn registered_worktree_admin(row: &WorktreeRow) -> Option<PathBuf> {
+    use crate::workspace::simple_canonicalize;
+
+    let link = read_worktree_marker(&Path::new(&row.path).join(".git"))?;
+    let admin = Path::new(link.trim().strip_prefix("gitdir: ")?);
+    if !admin.is_absolute() {
+        return None;
+    }
+    let admin = simple_canonicalize(admin).ok()?;
+    let worktrees = simple_canonicalize(&Path::new(&row.common_dir).join("worktrees")).ok()?;
+    (admin.parent() == Some(worktrees.as_path())).then_some(admin)
 }
 
 fn read_worktree_marker(path: &Path) -> Option<String> {
@@ -304,6 +307,20 @@ pub async fn create_delegate_worktree(
         let _guard = repo_lock::lock(Path::new(&row.common_dir)).await;
         if row.status != WorktreeStatus::Creating {
             if is_real_dir(Path::new(&row.path)) {
+                let root = Path::new(&row.path);
+                if !is_real_dir_chain(root, &row.prefix)
+                    || registered_worktree_admin(&row).is_none()
+                {
+                    return Err(missing_error());
+                }
+                ensure_own_branch(git, &row).await?;
+                if !verified_scoped_worktree(&row) {
+                    git.run(Path::new(&session.path), &["worktree", "repair", &row.path])
+                        .await?;
+                    if !verified_scoped_worktree(&row) {
+                        return Err(missing_error());
+                    }
+                }
                 // A re-attach that failed after `worktree add` left the
                 // folder back but the row `missing`; the folder decides.
                 if row.status == WorktreeStatus::Missing {

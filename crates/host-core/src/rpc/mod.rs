@@ -24,8 +24,10 @@ mod scheduled_rpc;
 mod scheduled_tools;
 mod session_append;
 mod session_artifacts_rpc;
+mod session_compaction_focus;
 mod session_configuration;
 mod session_display;
+mod session_fork;
 mod session_restore;
 mod session_scratch;
 mod session_turn_admission;
@@ -41,6 +43,11 @@ mod worktree_rpc;
 mod provider_retry_tests;
 #[cfg(test)]
 mod session_mode_create_tests;
+
+#[cfg(test)]
+mod session_compaction_focus_tests;
+#[cfg(test)]
+mod session_deletion_tests;
 
 #[cfg(test)]
 mod session_mode_migration_tests;
@@ -366,13 +373,13 @@ fn spawn_stdout_writer(
         })
 }
 
+mod file_resolution;
+mod ingress;
+mod tool_cancellation;
+
 pub async fn serve(state: Arc<Mutex<AppState>>) -> Result<()> {
     let (tx, rx) = mpsc::unbounded_channel::<String>();
-    // Keep request tasks bounded as well as tool executions. Tool calls have
-    // their own class/session budgets below; this cap protects the host from
-    // non-tool RPC bursts and prevents an unbounded tokio task fan-out.
-    const MAX_IN_FLIGHT_RPC: usize = 32;
-    let request_slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT_RPC));
+    let ingress = ingress::Ingress::new();
     let mut request_tasks = tokio::task::JoinSet::new();
 
     // Keep stdio off Tokio's blocking pool. Under process/thread pressure,
@@ -490,49 +497,7 @@ pub async fn serve(state: Arc<Mutex<AppState>>) -> Result<()> {
                     }
                 };
 
-                if req.id.is_none() {
-                    continue 'serve;
-                }
-
-                let id = req.id.clone().unwrap_or(Value::Null);
-                let method = req.method.clone();
-                let params = req.params.unwrap_or(json!({}));
-                let state = state.clone();
-                let tx = tx.clone();
-                let permit = match request_slots.clone().try_acquire_owned() {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        let response = JsonRpcResponse {
-                            jsonrpc: "2.0",
-                            id,
-                            result: None,
-                            error: Some(rpc_err(
-                                -32029,
-                                "host RPC capacity is exhausted",
-                                "HOST_OVERLOADED",
-                            )),
-                        };
-                        response_limits::send_response(&tx, response);
-                        continue 'serve;
-                    }
-                };
-
-                request_tasks.spawn(async move {
-                    let _permit = permit;
-                    let budget = request_budget_ms(&method, &params);
-                    // Deferred checkpoint writes are committed after the
-                    // handler releases the state lock and before the response
-                    // leaves. Transcript appends are synced inside their write
-                    // path before derived SQLite rows are committed.
-                    let (handled, committed) = transcripts::commit_writes_of(
-                        with_request_budget(
-                            budget,
-                            handle_request(state, &method, params, tx.clone()),
-                        ),
-                    )
-                    .await;
-                    response_limits::send_response(&tx, response_for(id, handled, committed));
-                });
+                ingress.dispatch(req, state.clone(), tx.clone(), &mut request_tasks);
             }
             result = &mut writer_done_rx => {
                 writer_done = true;
@@ -895,6 +860,7 @@ fn drop_session_side_data(st: &mut AppState, id: &str) {
     scratch::retire_session_dir(&st.data_dir, id);
     visualizations::remove_session_dir(&st.data_dir, id);
     review::remove_session(&st.data_dir, id);
+    st.clear_file_state(Some(id));
     crate::session_artifacts::remove_session(&st.data_dir, id);
     st.hashline.drop_session(id);
 }
@@ -937,6 +903,7 @@ fn normalize_settings_value(mut value: Value) -> Value {
     if let Some(object) = value.as_object_mut() {
         crate::retired_settings::normalize(object);
         crate::provider_retry::normalize(object);
+        crate::model_request_settings::normalize(object);
         object.remove("planApprovalPermissionMode");
         if object.get("defaultMode").and_then(Value::as_str) == Some("chat") {
             object.insert("defaultMode".into(), Value::String("plan".into()));
@@ -1100,9 +1067,8 @@ fn validate_settings_value(value: &Value) -> Result<(), JsonRpcError> {
     let Some(object) = value.as_object() else {
         return Ok(());
     };
-    if !crate::provider_retry::valid(object) {
-        let message = "providerRetryRules is invalid";
-        return Err(rpc_err(1002, message, "INVALID_PARAMS"));
+    if let Some(key) = crate::model_request_settings::invalid_field(object) {
+        return Err(rpc_err(1002, format!("{key} is invalid"), "INVALID_PARAMS"));
     }
     if let Some(key) = crate::retired_settings::invalid_field(object) {
         return Err(rpc_err(1002, format!("{key} is invalid"), "INVALID_PARAMS"));
@@ -1695,16 +1661,6 @@ fn tool_cancellation_requested(receiver: &Option<tokio::sync::watch::Receiver<bo
     receiver.as_ref().is_some_and(|receiver| *receiver.borrow())
 }
 
-async fn clear_bash_cancellation(state: &Arc<Mutex<AppState>>, p: &ToolsExecuteParams) {
-    let mut st = state.lock().await;
-    st.clear_bash_cancellation(&p.session_id, &p.tool_call_id);
-}
-
-async fn clear_tool_cancellation(state: &Arc<Mutex<AppState>>, p: &ToolsExecuteParams) {
-    let mut st = state.lock().await;
-    st.clear_tool_cancellation(&p.session_id, &p.tool_call_id, &p.tool_name);
-}
-
 async fn cancel_pending_permission(state: &Arc<Mutex<AppState>>, p: &ToolsExecuteParams) -> bool {
     let mut st = state.lock().await;
     st.cancel_pending_permission(&p.session_id, &p.tool_call_id)
@@ -2277,7 +2233,7 @@ pub(crate) async fn handle_request(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| rpc_err(1002, "path required", "INVALID_PARAMS"))?;
             let mut st = state.lock().await;
-            st.hashline.drop_all();
+            st.clear_file_state(None);
             let ws = if path.starts_with(crate::db::REMOTE_PROJECT_PREFIX) {
                 let group = st
                     .db
@@ -2300,7 +2256,7 @@ pub(crate) async fn handle_request(
         }
         "workspace.clear" => {
             let mut st = state.lock().await;
-            st.hashline.drop_all();
+            st.clear_file_state(None);
             st.workspace.clear();
             st.db
                 .kv_delete("app", "currentProjectId")
@@ -2731,33 +2687,7 @@ pub(crate) async fn handle_request(
             let session = remote_tools::session_value(&st.db, session)?;
             Ok(json!({ "session": session, "worktree": created }))
         }
-        "session.fork" => {
-            let session_id = params
-                .get("sessionId")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| rpc_err(1002, "sessionId required", "INVALID_PARAMS"))?;
-            let title = params.get("title").and_then(|v| v.as_str());
-            let through_message_id = params.get("throughMessageId").and_then(|v| v.as_str());
-            let st = state.lock().await;
-            let session =
-                match sessions::fork_session_through(&st.db, session_id, title, through_message_id)
-                    .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?
-                {
-                    sessions::ForkSessionResult::Created(session) => session,
-                    sessions::ForkSessionResult::NotFound => {
-                        return Err(rpc_err(1007, "session not found", "NOT_FOUND"))
-                    }
-                    sessions::ForkSessionResult::Busy => {
-                        return Err(rpc_err(1008, "session is running", "CONFLICT"))
-                    }
-                };
-            let session = remote_tools::decorate_session(
-                &st.db,
-                serde_json::to_value(*session)
-                    .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?,
-            )?;
-            Ok(json!({ "session": session }))
-        }
+        "session.fork" => session_fork::handle(&state, &params).await,
         "session.moveProject" => {
             let session_id = params
                 .get("sessionId")
@@ -2820,6 +2750,10 @@ pub(crate) async fn handle_request(
         "session.restoreContext" => {
             let st = state.lock().await;
             session_restore::restore_context(&st.db, &params)
+        }
+        "session.getCompactionFocus" | "session.setCompactionFocus" => {
+            let st = state.lock().await;
+            session_compaction_focus::handle(&st.db, method, &params)
         }
         "session.getMetadata" => {
             let st = state.lock().await;
@@ -2997,12 +2931,13 @@ pub(crate) async fn handle_request(
                     ))
                 }
             };
-            let st = state.lock().await;
             let result = if method == "session.deleteMessage" {
+                let st = state.lock().await;
                 sessions::delete_message(&st.db, session_id, target_id)
                     .and_then(|result| Ok(serde_json::to_value(result)?))
             } else {
-                sessions::retract_pending_prompt(&st.db, session_id, target_id, turn_id)
+                sessions::retract_after_stop(&state, session_id, target_id, turn_id)
+                    .await
                     .and_then(|result| Ok(serde_json::to_value(result)?))
             };
             result.map_err(|error| {
@@ -4023,6 +3958,12 @@ pub(crate) async fn handle_request(
                 }
             };
 
+            let mut cancellation_owner = tool_cancellation::ToolCancellation::new(
+                state.clone(),
+                &p,
+                cancellation_receiver.as_ref(),
+            );
+
             let mut admission_key = tool_control::key(&params, &p);
             let mut skipped = state
                 .lock()
@@ -4320,8 +4261,8 @@ pub(crate) async fn handle_request(
                     };
                     let name = p.tool_name.clone();
                     let args = p.args.clone();
-                    Some(
-                        tokio::task::spawn_blocking(move || {
+                    let resolved =
+                        file_resolution::resolve(cancellation_receiver.clone(), move || {
                             crate::file_resources::FileResources::resolve(
                                 root.as_deref(),
                                 &roots,
@@ -4330,9 +4271,12 @@ pub(crate) async fn handle_request(
                                 external_path_permission,
                             )
                         })
-                        .await
-                        .map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))?,
-                    )
+                        .await?;
+                    let Some(resources) = resolved else {
+                        return serde_json::to_value(tool_aborted_result(&p, call_started))
+                            .map_err(|error| rpc_err(1000, error.to_string(), "INTERNAL"));
+                    };
+                    Some(resources)
                 } else {
                     None
                 };
@@ -4732,8 +4676,7 @@ pub(crate) async fn handle_request(
                 serde_json::to_value(result).map_err(|e| rpc_err(1000, e.to_string(), "INTERNAL"))
             }
             .await;
-            clear_bash_cancellation(&state, &p).await;
-            clear_tool_cancellation(&state, &p).await;
+            cancellation_owner.finish().await;
             state.lock().await.tool_admissions.finish(admission_key);
             modes_rpc::record_gate_call(&state, &p, &outcome).await;
             outcome
@@ -6107,7 +6050,7 @@ mod tests {
         fs::create_dir(&old).unwrap();
         let mut app_state = AppState::open(data_dir.path()).unwrap();
         app_state.handshook = true;
-        app_state.workspace.set(&old);
+        let before = app_state.workspace.set(&old).path;
         let state = Arc::new(Mutex::new(app_state));
         let created = handle_request(
             state.clone(),
@@ -6143,7 +6086,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             workspace["workspace"]["path"],
-            json!(crate::db::canonical_project_path(&new.to_string_lossy()).unwrap())
+            json!(Path::new(&before).with_file_name("new"))
         );
     }
 
@@ -6155,7 +6098,7 @@ mod tests {
         fs::create_dir(&old).unwrap();
         let mut app_state = AppState::open(data_dir.path()).unwrap();
         app_state.handshook = true;
-        app_state.workspace.set(&old);
+        let before = app_state.workspace.set(&old).path;
         let state = Arc::new(Mutex::new(app_state));
         let send = |method: &'static str, params: Value| {
             let state = state.clone();
@@ -6188,7 +6131,7 @@ mod tests {
             .unwrap();
         }
         fs::rename(&old, &new).unwrap();
-        let new_path = crate::db::canonical_project_path(&new.to_string_lossy()).unwrap();
+        let after = Path::new(&before).with_file_name("new");
 
         send(
             "project.group.update",
@@ -6201,7 +6144,7 @@ mod tests {
         )
         .await;
         let workspace = send("workspace.get", json!({})).await;
-        assert_eq!(workspace["workspace"]["path"], json!(old_path));
+        assert_eq!(workspace["workspace"]["path"], json!(before));
 
         send(
             "project.group.update",
@@ -6214,7 +6157,7 @@ mod tests {
         )
         .await;
         let workspace = send("workspace.get", json!({})).await;
-        assert_eq!(workspace["workspace"]["path"], json!(new_path));
+        assert_eq!(workspace["workspace"]["path"], json!(after));
     }
 
     #[tokio::test]

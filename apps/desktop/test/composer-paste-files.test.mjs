@@ -108,7 +108,7 @@ test("paste IPC is a typed renderer-to-main bridge", () => {
   assert.match(api, /IPC\.invoke\.clipboardRecordPaste/);
   assert.match(api, /IPC\.invoke\.composerImportFiles/);
   // The session check needs metadata only; an unbounded read loads the whole transcript.
-  assert.match(main, /const attachmentOwner[\s\S]*?"session\.get", \{ id: sessionId, messageLimit: 1 \}/);
+  assert.match(main, /const attachmentOwner[\s\S]*?"session\.getMetadata", \{ id: sessionId \}/);
   assert.doesNotMatch(main, /host\.call\("session\.get", \{ id: sessionId \}\)/);
   assert.match(main, /saveComposerPasteFiles\(dataDir, sessionId, files\)/);
   assert.match(main, /recordPastedClipboardFiles\(files\)/);
@@ -262,12 +262,10 @@ test("file picker exposes files only", () => {
 });
 
 test("large image attachments avoid whole-file startup reads", () => {
-  assert.match(attachments, /async function hashFile\(path: string\)/);
-  assert.match(attachments, /createReadStream\(path\)/);
-  assert.match(attachments, /const read = supportsVision && size <= MAX_INLINE_IMAGE_BYTES/);
+  assert.match(attachments, /readSnapshot\(source\.absolute, Math\.min\(MAX_INLINE_IMAGE_BYTES, remainingImageBytes\)\)/);
   assert.match(attachments, /await copyFile\(source, target, fsConstants\.COPYFILE_EXCL\)/);
   assert.doesNotMatch(attachments, /const bytes = readFileSync\(source\.absolute\)/);
-  assert.match(history, /const size = \(await stat\(canonical\)\)\.size/);
+  assert.match(history, /size: \(await stat\(canonical\)\)\.size/);
   assert.match(history, /const canInline =[\s\S]*size <= MAX_INLINE_IMAGE_BYTES/);
   assert.match(history, /await copyFile\(source, target, fsConstants\.COPYFILE_EXCL\)/);
 });
@@ -342,7 +340,7 @@ test("a pasted session link becomes an inline chip with the link as its text", (
   assert.match(composer, /for \(const span of \[\.\.\.sessionLinkSpans\(text\)\]\.reverse\(\)\)/);
   assert.match(
     composer,
-    /createFileReference\(span\.id, sessionChipName\(span\.id\), ownerSessionId, \{\s*kind: "session",\s*token,/,
+    /createFileReference\(span\.fullHistory \? text\.slice\(span\.start, span\.end\) : span\.id, sessionChipName\(span\.id\), ownerSessionId, \{\s*kind: "session",\s*token,/,
   );
   assert.match(composer, /return `\$\{t\("chat\.sessionReference"\)\} · \$\{title \|\| id\.slice\(0, 8\)\}`;/);
   // The chip opens its conversation, and its token serializes back to the link.

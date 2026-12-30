@@ -8,7 +8,7 @@ import type {
   ScheduledTaskSchedule,
   SessionSummary,
 } from "@pi-desktop/shared";
-import { Button, Field, Input, Textarea } from "../../components/ui";
+import { Button, Checkbox, Field, HelpIcon, Input, Textarea } from "../../components/ui";
 import { SettingsMenuSelect } from "../../components/settings/SettingsMenuSelect";
 import { ScheduledWeekdaySelect } from "./ScheduledWeekdaySelect";
 import { convertInterval, intervalAmount, SCHEDULED_INTERVAL_MINUTES } from "./scheduled-format";
@@ -31,6 +31,7 @@ export type ScheduledDraft = Pick<ScheduledTask, "title" | "prompt" | "cadence" 
   thinkingLevel?: ScheduledTask["thinkingLevel"] | null;
   sessionMode?: ScheduledSessionMode;
   targetSessionId?: string | null;
+  runOnSessionStop?: boolean;
 };
 
 export function ScheduledEditor({
@@ -77,13 +78,19 @@ export function ScheduledEditor({
     task?.sessionMode ?? "perRun",
   );
   const [targetSessionId, setTargetSessionId] = useState<string>(task?.targetSessionId ?? "");
+  const [runOnSessionStop, setRunOnSessionStop] = useState(task?.runOnSessionStop === true);
+  const selectTarget = (id: string) => {
+    setTargetSessionId(id);
+    setRunOnSessionStop(false);
+  };
   const targetSessionOptions = useMemo(() => {
+    if (sessionMode !== "reuse") return [];
     const candidates = targetSessionCandidates(sessions, workspacePath, task?.mode ?? "agent");
-    const options: Array<{ id: string; label: string }> = [
+    const options: Array<{ id: string; label: string; disabled?: boolean }> = [
       { id: "", label: t("scheduled.targetSessionAuto") },
     ];
     if (targetSessionId && !candidates.some((session) => session.id === targetSessionId)) {
-      options.push({ id: targetSessionId, label: t("scheduled.targetSessionMissing") });
+      options.push({ id: targetSessionId, label: t("scheduled.targetSessionMissing"), disabled: true });
     }
     for (const session of candidates) {
       options.push({
@@ -92,7 +99,8 @@ export function ScheduledEditor({
       });
     }
     return options;
-  }, [sessions, targetSessionId, workspacePath, task?.mode, t]);
+  }, [sessions, sessionMode, targetSessionId, workspacePath, task?.mode, t]);
+  const hasTarget = !!targetSessionId && targetSessionOptions.some(option => option.id === targetSessionId && !option.disabled);
 
   // An interval is one number plus the unit it reads in. The stored value is
   // always minutes, which is what the host arms and what the rail reports.
@@ -139,6 +147,7 @@ export function ScheduledEditor({
     Number.isInteger(Number(minute)) && Number(hour) >= 0 && Number(hour) < 24 &&
     Number(minute) >= 0 && Number(minute) < 60;
   const valid = !!prompt.trim() && !!title.trim() &&
+    (!runOnSessionStop || hasTarget) &&
     ((cadence !== "daily" && cadence !== "weekly") || validTime) &&
     (cadence !== "weekly" || weekdays.length > 0) &&
     (cadence !== "interval" || validInterval);
@@ -193,6 +202,7 @@ export function ScheduledEditor({
           | "thinkingLevel"
           | "sessionMode"
           | "targetSessionId"
+          | "runOnSessionStop"
         > = {};
         if (!task || task.workspacePath || workspaceTouched) {
           if (workspacePath) executionSettings.workspacePath = workspacePath;
@@ -209,6 +219,7 @@ export function ScheduledEditor({
         }
         // The mode always has a value, so it is saved with every draft.
         executionSettings.sessionMode = sessionMode;
+        if (runOnSessionStop || task?.runOnSessionStop) executionSettings.runOnSessionStop = runOnSessionStop;
         if (sessionMode === "reuse") {
           if (targetSessionId) executionSettings.targetSessionId = targetSessionId;
           else if (task?.targetSessionId) executionSettings.targetSessionId = null;
@@ -259,7 +270,7 @@ export function ScheduledEditor({
               if (targetSessionId) {
                 const picked = sessions.find((session) => session.id === targetSessionId);
                 if (!picked || !sessionMatchesWorkspace(picked, path)) {
-                  setTargetSessionId("");
+                  selectTarget("");
                 }
               }
             }}
@@ -271,7 +282,10 @@ export function ScheduledEditor({
               setModelSelection(selection);
               setModelTouched(true);
             }}
-            onSessionModeChange={setSessionMode}
+            onSessionModeChange={(mode) => {
+              setSessionMode(mode);
+              if (mode === "perRun") selectTarget("");
+            }}
           />
         </div>
       </Field>
@@ -282,15 +296,28 @@ export function ScheduledEditor({
       )}
 
       {sessionMode === "reuse" && (
-        <Field label={t("scheduled.targetSession")}>
-          <SettingsMenuSelect
-            label={t("scheduled.targetSession")}
-            value={targetSessionId}
-            disabled={busy}
-            options={targetSessionOptions}
-            onChange={setTargetSessionId}
-          />
-        </Field>
+        <div className="scheduled-fields scheduled-target">
+          <Field label={t("scheduled.targetSession")} hint={t("scheduled.targetSessionHint")}>
+            <SettingsMenuSelect
+              label={t("scheduled.targetSession")}
+              value={targetSessionId}
+              disabled={busy}
+              options={targetSessionOptions}
+              onChange={selectTarget}
+            />
+          </Field>
+          <div className="scheduled-stop-trigger">
+            <Checkbox
+              label={t("scheduled.runOnSessionStop")}
+              aria-label={t("scheduled.runOnSessionStop")}
+              checked={runOnSessionStop}
+              disabled={busy || (!hasTarget && !runOnSessionStop)}
+              onChange={event => setRunOnSessionStop(event.target.checked)}
+            />
+            <HelpIcon label={t("scheduled.runOnSessionStopHint")} />
+          </div>
+          {runOnSessionStop && !hasTarget && <p role="alert" className="dest-row-meta">{t("scheduled.stopTargetMissing")}</p>}
+        </div>
       )}
       <div className="scheduled-fields">
         <Field label={t("scheduled.cadence")}>

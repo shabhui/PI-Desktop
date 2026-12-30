@@ -6,6 +6,7 @@ const localOnly = new Set<string>([
   IPC.invoke.sessionReplaceMessages,
   IPC.invoke.sessionDeleteMessage, IPC.invoke.sessionRetractPendingPrompt,
   IPC.invoke.sessionGetScratchPath, IPC.invoke.sessionOpenScratchPath,
+  IPC.invoke.sessionGetCompactionFocus, IPC.invoke.sessionSetCompactionFocus,
   IPC.invoke.agentSteer, IPC.invoke.agentQueuePush,
   IPC.invoke.agentStopSubagents, IPC.invoke.workspaceReviewRollback,
   IPC.invoke.workspaceReviewTurns, IPC.invoke.workspaceReviewChanges, IPC.invoke.workspaceReviewContext,

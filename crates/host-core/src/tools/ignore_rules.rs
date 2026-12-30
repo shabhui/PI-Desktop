@@ -131,7 +131,12 @@ pub fn user_global_ignore_file() -> Option<PathBuf> {
 
 /// Apply the ignore layers to an in-process walk. `scoped` walks (explicit
 /// `path` argument) keep only the security denylist.
-pub fn configure_walker(walker: &mut WalkBuilder, ignore_root: &Path, scoped: bool) {
+pub fn configure_walker(
+    walker: &mut WalkBuilder,
+    ignore_root: &Path,
+    scoped: bool,
+    prefix: Option<PathBuf>,
+) {
     if !scoped {
         if let Some(file) = workspace_ignore_file(ignore_root) {
             let _ = walker.add_ignore(file);
@@ -141,6 +146,11 @@ pub fn configure_walker(walker: &mut WalkBuilder, ignore_root: &Path, scoped: bo
         }
     }
     walker.filter_entry(move |entry| {
+        if prefix.as_ref().is_some_and(|prefix| {
+            !entry.path().starts_with(prefix) && !prefix.starts_with(entry.path())
+        }) {
+            return false;
+        }
         let Some(name) = entry.file_name().to_str() else {
             return true;
         };

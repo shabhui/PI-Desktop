@@ -27,6 +27,10 @@ import {
   markdownRemarkPlugins,
 } from "../lib/markdown-blocks";
 import {
+  reconcileMarkdownRenderChunks,
+  type MarkdownRenderChunk,
+} from "../lib/markdown-render-chunks";
+import {
   MAX_STREAMING_MARKDOWN_TAIL_CODE_UNITS,
   MAX_SYNC_MARKDOWN_CODE_UNITS,
 } from "../lib/render-content-limits";
@@ -72,7 +76,7 @@ import { useAppStore } from "../stores/app-store";
 import { useReferencedImageDataUrl } from "../lib/use-referenced-image-data-url";
 import { useTranscriptImageButton } from "../features/chat/transcript/transcript-image-gallery";
 import { copyMarkdownImage, downloadMarkdownImage } from "./markdown-image-actions";
-import { absoluteImagePath, remarkLocalImagePaths } from "../lib/markdown-image-paths";
+import { markdownImageFileTarget, remarkLocalImagePaths } from "../lib/markdown-image-paths";
 import { remarkNormalizeWrappedMarkdownLinkDestinations } from "../lib/markdown-link-destinations";
 import { useOpenChatFileRef } from "../hooks/use-preview-target";
 import { directionAttr } from "../lib/text-direction";
@@ -85,7 +89,6 @@ import {
   markdownLinkFileTarget,
   remarkChatFileLinks,
   resolvePreviewTarget,
-  safeDecodeUri,
   toWorkspaceRel,
 } from "../lib/chat-links";
 import {
@@ -727,22 +730,28 @@ function MarkdownImage({
   const urlTitle = usePreviewTitle("url");
   const source = typeof src === "string" ? src : "";
   const isRemote = /^https?:/i.test(source);
-  const decoded = safeDecodeUri(source);
-  const rel = isRemote ? null : toWorkspaceRel(decoded, root, baseDir);
-  const attachmentRef =
-    !isRemote && /^attachments\/[0-9a-f]{64}$/i.test(decoded.replace(/\\/g, "/"))
-      ? decoded.replace(/\\/g, "/")
-      : null;
-  const localRef = (isRemote ? null : absoluteImagePath(source)) ?? rel ?? attachmentRef;
+  const localRef = isRemote ? null : markdownImageFileTarget(source, root, baseDir);
+  const imageRef = useRef<HTMLElement | null>(null);
   // Always run the hook before any branch so hook order stays stable when a
   // streaming src flips between remote and local. Remote images pass null.
-  const dataUrl = useReferencedImageDataUrl(isRemote ? null : localRef);
+  const dataUrl = useReferencedImageDataUrl(isRemote ? null : localRef, undefined, {
+    targetRef: imageRef,
+  });
 
   const { t } = useTranslation();
   const viewerTrigger = useTranscriptImageButton(isRemote
     ? localToolsAllowed ? { kind: "url", url: source, alt } : null
     : dataUrl && localRef ? { kind: "file", path: localRef, baseDir, alt } : null,
   () => (isRemote ? openHttpUrl(source) : localRef && openFileRef(localRef, baseDir)));
+  const setImageRef = useCallback((element: HTMLElement | null) => {
+    imageRef.current = element;
+  }, []);
+  const setViewerImageRef = useCallback((element: HTMLImageElement | null) => {
+    imageRef.current = element;
+    const viewerRef = viewerTrigger.ref;
+    if (typeof viewerRef === "function") viewerRef(element);
+    else if (viewerRef) (viewerRef as { current: HTMLImageElement | null }).current = element;
+  }, [viewerTrigger.ref]);
 
   /*
     A file the renderer can already show is still a file whose folder the user
@@ -777,18 +786,22 @@ function MarkdownImage({
         className="chat-image-remote"
         title={urlTitle}
         {...viewerTrigger}
+        ref={setViewerImageRef}
       />
     );
   }
   if (dataUrl) {
+    const decoded = localRef ?? source;
+    const rel = toWorkspaceRel(decoded, root, baseDir);
     return (
       <img
         {...rest}
         src={dataUrl}
         alt={alt ?? ""}
         className="chat-image-local"
-        title={rel ? fileTitle : source}
+        title={rel ? fileTitle : decoded}
         {...viewerTrigger}
+        ref={setViewerImageRef}
         onContextMenu={onLocalContextMenu}
       />
     );
@@ -796,6 +809,7 @@ function MarkdownImage({
   if (localRef) {
     return (
       <button
+        ref={setImageRef}
         type="button"
         className="chat-image-chip"
         {...sourcePositionProps(rest)}
@@ -804,11 +818,11 @@ function MarkdownImage({
         onContextMenu={onLocalContextMenu}
       >
         <IconImage size={14} aria-hidden />
-        <span>{alt || localRef.split("/").pop()}</span>
+        <span>{alt || localRef.split(/[\\/]/).pop()}</span>
       </button>
     );
   }
-  return <img {...rest} src={source} alt={alt ?? ""} />;
+  return <img {...rest} ref={setViewerImageRef} src={source} alt={alt ?? ""} />;
 }
 
 function Table({
@@ -1129,30 +1143,36 @@ function MarkdownContent({
     fullSourceTooLarge ? "" : normalizedSource,
     markdownTailLimit,
   );
-  let sourceOffset = 0;
+  const committedChunks = useRef<readonly MarkdownRenderChunk[] | undefined>(undefined);
+  const chunks = useMemo(() => {
+    const next = reconcileMarkdownRenderChunks(
+      committedChunks.current,
+      fullSourceTooLarge ? [] : blocks,
+      fullSourceTooLarge ? "" : source,
+    );
+    committedChunks.current = next;
+    return next;
+  }, [blocks, fullSourceTooLarge, source]);
   return (
     <MarkdownFileMenuContext.Provider value={openMarkdownFileMenu}>
       <MarkdownBaseDirContext.Provider value={baseDir ?? ""}>
         {fullSourceTooLarge ? (
           <MarkdownPlainText source={source} reason="size" />
-        ) : blocks.map((raw, i) => {
-          const start = sourceOffset;
-          sourceOffset = start + raw.length;
-          const originalRaw = source.slice(start, start + raw.length);
-          const tailTooLarge = streaming && raw.length > markdownTailLimit;
-          if (tailTooLarge) {
-            return <MarkdownPlainText key={i} source={originalRaw} offset={start} reason="size" />;
-          }
+        ) : chunks.map((chunk) => {
+          const streamingPlainFallbackLabel =
+            streaming && chunk.blocks.some((raw) => raw.length > markdownTailLimit)
+              ? "size"
+              : undefined;
           return (
-            <Block
-              key={i}
-              raw={raw}
-              originalRaw={originalRaw}
-              sourceOffset={start}
+            <MarkdownChunkView
+              key={chunk.offset}
+              chunk={chunk}
               renderDiagrams={renderDiagrams}
               renderEmbeds={renderEmbeds}
               workspaceRoot={workspaceRoot}
               baseDir={baseDir}
+              streamingPlainFallbackLabel={streamingPlainFallbackLabel}
+              streamingTailLimit={streamingPlainFallbackLabel ? markdownTailLimit : undefined}
             />
           );
         })}
@@ -1161,3 +1181,48 @@ function MarkdownContent({
     </MarkdownFileMenuContext.Provider>
   );
 }
+
+/** Keeps completed paragraphs out of every streaming render's walk. */
+const MarkdownChunkView = memo(function MarkdownChunkView({
+  chunk,
+  renderDiagrams,
+  renderEmbeds,
+  workspaceRoot,
+  baseDir,
+  streamingPlainFallbackLabel,
+  streamingTailLimit,
+}: {
+  chunk: MarkdownRenderChunk;
+  renderDiagrams: boolean;
+  renderEmbeds: boolean;
+  workspaceRoot?: string | null;
+  baseDir?: string;
+  streamingPlainFallbackLabel?: string;
+  streamingTailLimit?: number;
+}) {
+  let offset = 0;
+  return <>{chunk.blocks.map((raw) => {
+    const start = chunk.offset + offset;
+    const originalRaw = chunk.original.slice(offset, offset + raw.length);
+    offset += raw.length;
+    if (
+      streamingPlainFallbackLabel !== undefined &&
+      streamingTailLimit !== undefined &&
+      raw.length > streamingTailLimit
+    ) {
+      return <MarkdownPlainText key={start} source={originalRaw} offset={start} reason="size" />;
+    }
+    return (
+      <Block
+        key={start}
+        raw={raw}
+        originalRaw={originalRaw}
+        sourceOffset={start}
+        renderDiagrams={renderDiagrams}
+        renderEmbeds={renderEmbeds}
+        workspaceRoot={workspaceRoot}
+        baseDir={baseDir}
+      />
+    );
+  })}</>;
+});

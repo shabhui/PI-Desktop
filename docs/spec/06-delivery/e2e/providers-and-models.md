@@ -60,6 +60,56 @@ Render the normal Composer toolbar for an active remote session that denies Stop
 > Part of the [E2E test plan](../04-e2e-test-plan.md). Provider setup, credentials, OAuth, model catalogs, wire protocols, usage, and hosted search.
 > Scenario template, gates, and traceability live in the plan.
 
+## E2E-PROVIDER-magpie-model-settings
+
+- Use an isolated user profile, synthetic Magpie configuration and a loopback
+  gateway. Add a Custom service named Magpie with `/agent/pi/v1`, refresh the
+  model list, choose two models and save. Verify automatic API format and
+  limits when creating and reopening the service and editing a legacy row.
+- Advertise distinct native operations and windows for both IDs. Send, switch
+  models and delegate to the second one. Check the gateway request paths and
+  effective budgets, including precedence over saved manual values. Switch to
+  `/agent/other/v1` with the same key and verify its different report wins.
+- Apply different context percentages to the two models. The session, hot
+  switch and opted-in or pinned delegates should cap the fresh gateway ceiling
+  once on Desktop and pi-host. Check that the underlying report stays intact.
+- Expire a cached list and resolve 32 models concurrently. A transient outage
+  must not replace the last exact route for up to 60 seconds. Change the pin
+  and verify a separate status snapshot, then issue an explicit refresh, an
+  empty successful list and a permission denial. None may reuse a removed route.
+- Hold one active request and one waiting behind a key limit of one. A failed
+  status lookup for another pin must not admit the waiter. Stagger failures
+  across `/limit` and `/accounts`: a fresh account list must outlive an older
+  key sample without extending it. See `provider-binding.test.ts`.
+- Remove optional fields, try an offline gateway after cache expiry and verify
+  the saved fallbacks are intact. Check an ordinary Custom service still
+  offers explicit protocol and token fields. Keep all requests on loopback.
+- Configure `contexts["*"]` and a group's `context` as 312,000. Report
+  1,050,000 in the gateway list and retain old bindings of the same size.
+  Check direct, `auto/`, `any/` and `group/` windows on refresh, save, reopen,
+  session launch and delegation. Repeat with a lower gateway report and after
+  changing the local cap. With automatic compaction enabled and a transcript
+  exceeding 312,000 tokens, verify bounded summary calls and a checkpoint
+  precede the next chat request, which still carries the latest user input.
+- Run `node scripts/e2e-magpie-protocols.mjs` after building shared and
+  agent-runtime. Verify a renamed `magpie` account uses one catalog for four
+  concurrent calls. Check preference ordering, the account header, full model
+  IDs, the agent prefix, request bodies and streamed text on each adapter.
+- On a Magpie model advertising `/v1beta/models`, drop a WAV between two
+  text fragments and send. Decode the Gemini `inlineData` at the gateway and
+  compare its MIME type and bytes to the file. Check text order and retry.
+  Verify a second session on Chat Completions receives no audio bytes, even
+  when switching an existing Gemini session to that model. Cover combined
+  media limits and restoration with `gemini-audio-attachments.test.mjs`,
+  `prompt-media.test.ts` and `attachment-history.test.ts`.
+- With only cached model IDs, run `/fast` on an opted-in Magpie Responses
+  model. Verify live discovery precedes the switch and a session change while
+  waiting cancels the toggle. A Messages model on the same service must not
+  display the Fast marker. See `fast-mode-command.test.mjs`.
+- `provider-binding.test.ts`, `one-shot-complete.test.ts`,
+  `provider-stepfun-plan-discovery.test.mjs`, `discovered-context-session-launch.test.mjs`
+  and `hajimi-provider-settings.test.mjs` cover routing, switching and setup.
+
 ## E2E-PROVIDER-tool-argument-replay-order
 
 - Use a loopback Chat Completions provider that returns a tool call with
@@ -232,6 +282,22 @@ Desktop model-only changes use E2E-MODEL-active-request-switch.
   (`scripts/e2e-anthropic-oauth-identity.mjs`) and
   `packages/agent-runtime/src/anthropic-oauth-identity.test.ts`.
 - **Specs:** `03-runtime/12-provider-config-schema.md`.
+
+## E2E-PROVIDER-request-preferences
+
+- In an isolated profile open Conversation → Context management, select high
+  for compaction with chat reasoning off, and reopen the page. Manually
+  compact with a reasoning-capable fixture, then repeat with a small output
+  budget and a nonreasoning fixture. Verify the summary request, the downgrade
+  or omission and unchanged chat settings. Auto restores the previous policy.
+- Under Behavior → Execution save 30, 3600 and 0 seconds using Enter or blur.
+  Check invalid input and failed writes, reload and search in both English
+  and Chinese. A change reaches a reused sidecar and one restoring history.
+  An active stream is not cancelled. The next idle timer uses the saved value;
+  zero disables it without disabling Stop or empty-response recovery.
+- Coverage: `subagent-concurrency-settings-user-path.test.mjs`,
+  `subagent-concurrency-config.test.ts`, `sidecar-subagent-concurrency.test.ts`,
+  `compaction-convergence.test.ts` and `provider-recovery-flow.test.ts`.
 
 ## E2E-PROVIDER-retry-backoff-is-not-idle
 
@@ -600,6 +666,37 @@ Desktop model-only changes use E2E-MODEL-active-request-switch.
 - **Acceptance**: B (multi-model provider configuration, save key)
 - **Milestone**: M2
 - **Status**: Manual model-picker acceptance; chooser-to-key-form selection is covered by `apps/desktop/test/plugin-provider-catalog-user-path.test.mjs`; automated protocol smoke covers provider creation and secret handling without plaintext echo.
+
+## E2E-PROVIDER-row-chat-concurrency: Provider settings cap shared chat streams
+
+- **Preconditions:** Isolated provider settings and sidecar; no user profile,
+  live credentials, paid service, or external network. Use two configured
+  provider rows and a localhost OpenAI-compatible streaming fixture.
+- **Steps:** In Settings, set provider A's limit to 1, save, close and reopen
+  the editor, then confirm the value is retained. Enter an unfinished value
+  such as `-` and confirm Save is disabled; restore `1`. Start two session
+  requests on different models bound to row A and one request on row B. Hold
+  A's first response open, cancel A's queued request, and observe outbound
+  requests. Finish the active stream, then update A to 2 and clear the limit.
+  Repeat with an OAuth account editor using the fixture row shape.
+- **Expected:** A's first request reaches the fixture while its second waits;
+  the cancelled request never reaches the fixture. Row B proceeds independently.
+  The waiting request starts only after capacity opens. Lowering never stops an
+  active stream; raising or clearing the limit admits waiting requests. The
+  editor saves and reloads values 1–256, rejects invalid/partial input, and
+  clearing sends `0` to Host while an unset value stays omitted. Same-row models
+  and sessions share capacity; same-vendor rows do not.
+- **Coverage:** `packages/agent-runtime/src/provider-binding.test.ts` covers FIFO,
+  cross-registry sharing, row isolation, queued cancellation, terminal error
+  release, limit changes, and unlimited behavior.
+  `provider_request_concurrency_limit_roundtrips_updates_and_clears` covers
+  Host persistence and validation. `pnpm test:e2e:provider-concurrency` renders
+  both production editors in Chromium, including invalid input, save/reopen, and
+  clear semantics. `node --test apps/desktop/test/sidecar-provider-concurrency.test.mjs`
+  exercises two AgentRuntime sessions in the production sidecar against a
+  localhost-only streaming provider fixture.
+- **Specs:** `03-runtime/11-provider-model-system.md`,
+  `03-runtime/12-provider-config-schema.md`, `03-runtime/04-data-storage.md`.
 
 ## E2E-PROVIDER-custom-endpoint-no-api-key: Configure a custom service without credentials
 
@@ -1434,7 +1531,8 @@ Desktop model-only changes use E2E-MODEL-active-request-switch.
      as naked historical user messages.
   7. Repeat with a provider fixture that returns Bedrock's
      `prompt is too long: N tokens > M maximum` once.
-  8. Run a turn where the model calls `new_context` well below the hard budget.
+  8. Run a turn where the model calls `new_context` with `focus` well below the
+     hard budget, naming one still-useful decision and unfinished item.
   9. Invoke `/compact` manually while idle.
   10. Use a saved non-OAuth Responses endpoint whose catalog-owned window is
       1,050,000, whose discovery record reports 500,000, and whose output cap
@@ -1472,9 +1570,13 @@ Desktop model-only changes use E2E-MODEL-active-request-switch.
     reported usage. Its tokens remain in the provider breakdown while the ring
     shows the new checkpoint estimate (#2015, #2410; unit coverage in
     `apps/desktop/test/compaction-context-usage.test.mjs`).
-  - The `new_context` call appears as a normal tool activity row, returns
-    immediately, and the checkpoint is created at the following turn boundary
-    rather than mid-turn.
+  - The `new_context` call appears as a normal tool activity row and returns
+    immediately. In step 8, its optional `focus` (at most 2,000 characters)
+    guides which older information the summary carries forward, while the full
+    host-selected range and normal active-task retention remain unchanged. The
+    summary merges duplicate facts, removes resolved/superseded items, and does
+    not repeat the prior checkpoint as a second recap. The checkpoint is still
+    installed at the following turn boundary rather than mid-turn.
   - Opening the context usage inspector after a checkpoint shows one line with
     the compaction count and the newest summary's token estimate; before any
     checkpoint that line is absent.
@@ -2081,8 +2183,9 @@ Desktop model-only changes use E2E-MODEL-active-request-switch.
   Messages and save. 5) Check saved payloads and the unchanged source row.
   6) Edit the synthetic Codex OAuth account; confirm Native web search is
   enabled but unchecked, check it, save, and inspect the model binding payload.
-- **Expected**: New custom choices are the four general protocols; Codex and Pi
-  are available through vendor accounts, not as new API-key choices. Legacy
+- **Expected**: New custom choices include the four general protocols and the
+  explicit Hajimi Gemini synchronous profile. Codex and Pi are available through
+  vendor accounts, not as new API-key choices. Legacy
   editing preserves format, name, URL and authentication unless explicitly
   changed. A copied account format is visible but cannot be newly selected;
   saving and discovery are blocked until an explicit supported choice. The
@@ -2103,6 +2206,58 @@ Desktop model-only changes use E2E-MODEL-active-request-switch.
   the stubbed API; both locales also verify the Codex OAuth search opt-in save.
   Host persistence, live OAuth/model calls and visual layout were not exercised.
   Post-integration main E2E is NOT RUN.
+
+## E2E-PROVIDER-hajimi-sync: Select and retain the synchronous Gemini profile
+
+- **Preconditions**: Isolated English/Chinese settings state, synthetic key and
+  model list, and a loopback Chat Completions endpoint. No live provider calls.
+- **Steps**: Add a Custom service; select "Hajimi Gemini (synchronous
+  compatibility)" (Chinese: "哈机密 Gemini（同步兼容）"); discover models, save,
+  reopen, edit and reload. Return a complete signed Read/Bash pair over delayed
+  JSON, execute the calls, send their results, then rebuild the runtime from
+  serialized history and send another turn. Separately return concatenated
+  arguments, unknown tools, duplicate IDs, missing required fields, wrong types,
+  and an incomplete envelope. Exercise measured cache aliases, stable schema
+  ordering, same-session raw arguments, edited history, caller replacement, and
+  adapter retention limits.
+- **Expected**: `hajimi_gemini` remains explicitly selected despite hostname,
+  discovery or catalog hints. Generation sends `stream: false`; no tool starts
+  until the complete JSON arrives and the whole batch validates. Valid calls
+  execute once with intact IDs/signatures. Unchanged signed continuation preserves
+  raw argument strings in the same adapter; rebuild/eviction uses SDK serialization
+  while retaining persisted signatures. The hashed upstream `user` is session and
+  account/model scoped. Measured cache aliases prefer positive evidence over zero;
+  missing measurements are not estimated. Existing protocols retain their
+  streaming, auth, header and error behavior; no automatic substitution occurs.
+- **Automation**: Shared catalog/import/discovery/sync tests; headless real
+  settings callbacks in `apps/desktop/test/hajimi-provider-settings.test.mjs`;
+  `packages/agent-runtime/src/hajimi-gemini.test.ts`,
+  `packages/agent-runtime/src/hajimi-gemini-reference.test.ts`, and
+  `packages/agent-runtime/src/hajimi-gemini-flow.test.ts` cover the wire boundary,
+  reference adaptations, and actual Desktop Agent loop with only HTTP/Host I/O
+  replaced.
+- **Scope**: The settings fixture uses file-backed synthetic persistence and
+  does not exercise DOM/React scheduling or real Host storage. Runtime history
+  rebuild coverage does not establish live-provider compatibility or cache hits.
+- **Specs linked**: `03-runtime/12-provider-config-schema.md`.
+- **Acceptance**: B (model configuration), C (tool loop), F (history replay).
+
+## E2E-PROVIDER-upstream-responses-repair: Original upstream patch in the personal package
+
+- **Preconditions**: Fresh personal Windows staging tree and pinned unmodified
+  `pi-desktop-patches` v2 script/test. No live provider or installed-app mutation.
+- **Steps**: Run the upstream e2e before patching; apply through the personal
+  `afterPack` hook; extract the installer and rerun the upstream e2e there.
+- **Expected**: Split name/argument calls and concatenated JSON calls are repaired;
+  normal and zero-argument calls remain intact. The original script/license and
+  parser backup are shipped. Continuation serialization pairs repaired call IDs
+  with tool outputs, including `_partN` calls. Saved provider settings do not change.
+- **Automation**: `apps/desktop/test/personal-runtime-bootstrap.test.mjs`, original
+  `personal-edition/third-party/pi-desktop-patches/e2e.mjs`, and
+  `scripts/e2e-upstream-responses-continuation.mjs <packaged-runtime-chunks>`.
+- **Scope**: Responses only; synthetic parser/serializer checks do not prove
+  live-relay acceptance of derived IDs or cache hits. The original window is unchanged.
+- **Specs linked**: `03-runtime/12-provider-config-schema.md`.
 
 ## E2E-PROVIDER-stepfun-plan-setup: Save the StepFun subscription preset
 
@@ -2693,6 +2848,21 @@ conversation content or credentials. A skipped test remains NOT RUN, not PASS.
   separate release qualification. No MCP, Codemode or virtual-router migration
   is included. See `docs/project/pi-0991-adoption.md` for candidate evidence.
 
+## Magpie model catalog
+
+- Run `node scripts/e2e-composer-model-selection.mjs` after building Desktop.
+  An isolated renderer lists hundreds of similarly named models. Select
+  Magpie in the rail, then a supplier, advance a page, search a route alias
+  and press Enter. Only the selected group and page mount. The full provider
+  and routed model ID reach the session callback. Hidden and unlisted models
+  never become keyboard targets. Copying a model ID does not select it.
+- In the same fixture, edit a service with a large catalog, select and clear
+  entries across groups, cancel, then repeat and apply. Verify the ordered
+  draft keeps overrides and offline bindings. Escape dismisses only the
+  catalog. No live gateway, provider key or real settings are needed.
+- `node scripts/e2e-magpie-protocols.mjs` checks that four concurrent
+  protocol choices still share one mock gateway and preserve route IDs.
+
 ## Composer recent chat models
 
 - Send accepted messages using four distinct configured chat models across providers. Open the combined
@@ -2701,10 +2871,11 @@ conversation content or credentials. A skipped test remains NOT RUN, not PASS.
   a message is accepted, at which point that model moves first.
 - Search immediately; results span every provider and the rail selection is
   released; choose using keyboard navigation. Choose a provider in the source
-  rail and verify each of its models appears once. Move from a recent row to the
+  rail and verify each of its models appears once (Magpie uses the separate
+  catalog described above). Move from a recent row to the
   rail, and tab out of search after arrow navigation: no stale keyboard
   highlight remains on a model row. Without history and with one provider, the
-  rail is hidden and all configured models are directly visible. With a
+  rail is hidden and all configured models of an ordinary provider are directly visible. With a
   search typed, Escape clears it and keeps the menu open; a second Escape
   closes the menu. Verify thinking
   defaults still follow the selected binding and manual same-model levels survive.

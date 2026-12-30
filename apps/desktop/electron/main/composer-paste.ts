@@ -9,6 +9,7 @@ import {
 import { constants as fsConstants } from "node:fs";
 import { basename, extname, isAbsolute, join } from "node:path";
 import {
+  geminiAudioMimeType,
   isSvgAttachment,
   SVG_MIME_TYPE,
   type ComposerPasteFile,
@@ -45,6 +46,15 @@ const MIME_EXTENSIONS: Record<string, string> = {
   "application/json": ".json",
   "application/pdf": ".pdf",
   "application/zip": ".zip",
+  "video/mp4": ".mp4",
+  "video/mov": ".mov",
+  "video/webm": ".webm",
+  "video/avi": ".avi",
+  "video/mpeg": ".mpeg",
+  "video/x-matroska": ".mkv",
+  "video/x-flv": ".flv",
+  "video/wmv": ".wmv",
+  "video/3gpp": ".3gp",
 };
 
 const MIME_BY_EXTENSION: Record<string, string> = Object.fromEntries(
@@ -58,6 +68,8 @@ Object.assign(MIME_BY_EXTENSION, {
   ".jpeg": "image/jpeg",
   ".tif": "image/tiff",
   ".tiff": "image/tiff",
+  ".m4v": "video/mp4",
+  ".mpg": "video/mpeg",
 });
 
 function isImageMimeType(mimeType: string): boolean {
@@ -88,7 +100,7 @@ function fileNameOf(name: unknown, mimeType: string, index: number): string {
 }
 
 export function mimeTypeForPath(path: string): string {
-  return MIME_BY_EXTENSION[extname(path).toLowerCase()] ?? "application/octet-stream";
+  return MIME_BY_EXTENSION[extname(path).toLowerCase()] ?? geminiAudioMimeType(undefined, path) ?? "application/octet-stream";
 }
 
 function scratchPasteRoot(dataDir: string, sessionId: string): string {
@@ -116,19 +128,19 @@ export async function saveComposerPasteFiles(
   if (!prepared.length) return [];
   const root = scratchPasteRoot(dataDir, sessionId);
   await mkdir(root, { recursive: true });
-  return Promise.all(
-    prepared.map(async ({ bytes, mimeType, name }) => {
-      const path = pastedOutputPath(root, name);
-      await writeFile(path, bytes, { flag: "wx" });
-      return {
-        path,
-        name,
-        kind: isImageFile(name, mimeType) ? "image" : "file",
-        mimeType,
-        size: bytes.byteLength,
-      };
-    }),
-  );
+  const saved: ComposerPastedFile[] = [];
+  for (const { bytes, mimeType, name } of prepared) {
+    const path = pastedOutputPath(root, name);
+    await writeFile(path, bytes, { flag: "wx" });
+    saved.push({
+      path,
+      name,
+      kind: isImageFile(name, mimeType) ? "image" : "file",
+      mimeType,
+      size: bytes.byteLength,
+    });
+  }
+  return saved;
 }
 
 export function preparePasteFiles(files: ComposerPasteFile[]) {
@@ -156,7 +168,7 @@ export function preparePasteFiles(files: ComposerPasteFile[]) {
         : "application/octet-stream";
     const mimeType = isSvgAttachment(suppliedMimeType, file.name)
       ? SVG_MIME_TYPE
-      : suppliedMimeType;
+      : geminiAudioMimeType(suppliedMimeType, file.name) ?? suppliedMimeType;
     return {
       bytes,
       mimeType,
@@ -206,19 +218,19 @@ export async function importComposerFiles(
   if (!prepared.length) return [];
   const root = scratchPasteRoot(dataDir, sessionId);
   await mkdir(root, { recursive: true });
-  return Promise.all(
-    prepared.map(async ({ source, mimeType, size, name }) => {
-      const path = pastedOutputPath(root, name);
-      await copyFile(source, path, fsConstants.COPYFILE_EXCL);
-      return {
-        path,
-        name,
-        kind: isImageFile(name, mimeType) ? "image" : "file",
-        mimeType,
-        size,
-      };
-    }),
-  );
+  const saved: ComposerPastedFile[] = [];
+  for (const { source, mimeType, size, name } of prepared) {
+    const path = pastedOutputPath(root, name);
+    await copyFile(source, path, fsConstants.COPYFILE_EXCL);
+    saved.push({
+      path,
+      name,
+      kind: isImageFile(name, mimeType) ? "image" : "file",
+      mimeType,
+      size,
+    });
+  }
+  return saved;
 }
 
 export async function prepareImports(paths: string[]) {

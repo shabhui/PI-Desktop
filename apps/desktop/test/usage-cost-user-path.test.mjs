@@ -294,6 +294,54 @@ window.usageCostProbe = async () => {
   check(loadingRows["Network request"] === loading, "loading timing row is missing the loading label");
   check(!("Other time" in loadingRows), "other time rendered while history was loading: " + JSON.stringify(loadingRows));
 
+  const priorities = new Map();
+  let savedCalls = 0;
+  api.getSessionCompactionFocus = async id => ({ focus: priorities.get(id) ?? "" });
+  api.setSessionCompactionFocus = async (id, focus) => {
+    savedCalls++;
+    if (savedCalls === 1) throw new Error("synthetic write failure");
+    priorities.set(id, focus);
+    return { focus };
+  };
+  const focusAction = () => document.querySelector(".context-focus-action");
+  const editor = () => document.querySelector(".compaction-focus-dialog textarea");
+  const save = () => document.querySelector(".compaction-focus-dialog .btn-primary");
+  const openFocus = async () => {
+    if (!focusAction()) document.querySelector(".context-inspector-trigger").click();
+    await until(focusAction, "compaction focus action missing");
+    focusAction().click();
+    await until(() => editor() && !editor().disabled, "focus text not loaded");
+  };
+  const typeFocus = async text => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(editor(), text);
+    editor().dispatchEvent(new Event("input", { bubbles: true }));
+    await until(() => !save().disabled, "dirty focus not saveable");
+  };
+  await openFocus();
+  check(editor().maxLength === 2000 && save().disabled, "wrong focus bound or initial state");
+  await typeFocus("  Keep the API decisions  ");
+  save().click();
+  await until(() => document.querySelector(".compaction-focus-dialog [role=alert]"), "save error not surfaced");
+  check(editor().value.includes("API decisions"), "failed save lost the draft");
+  save().click();
+  await until(() => !editor(), "focus dialog not closed");
+  check(priorities.get("s3") === "Keep the API decisions", "wrong saved focus");
+  await openFocus();
+  check(editor().value === priorities.get("s3"), "focus not restored");
+  await typeFocus("");
+  save().click();
+  await until(() => !editor(), "focus clear failed");
+  check(priorities.get("s3") === "", "focus not cleared");
+  let releaseLoad;
+  api.getSessionCompactionFocus = () => new Promise(resolve => { releaseLoad = resolve; });
+  document.querySelector(".context-inspector-trigger").click();
+  await until(focusAction, "focus action missing for pending switch");
+  focusAction().click();
+  await until(() => releaseLoad, "focus load not started");
+  flushSync(() => useAppStore.setState({ activeSessionId: "s2" }));
+  releaseLoad({ focus: "do not cross sessions" });
+  await settle();
+  check(!editor() && !priorities.has("s2"), "stale focus entered the new conversation");
   flushSync(() => rootNode.unmount());
   return { passed: true };
 };

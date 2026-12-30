@@ -261,6 +261,15 @@ describe("compaction convergence across generations (#3099)", () => {
     const bodyCap = SUMMARY_CAP - estimateSummaryTokens(appendix);
     expect(Number(body.max_completion_tokens ?? body.max_tokens)).toBe(Math.min(8_192, bodyCap + 4_096));
   });
+
+  it("applies the compaction preference independently of session effort on the wire", async () => {
+    const run = await fixture({ turn: toolLoop(1), reasoning: true, thinkingLevel: "off", maxTokens: 32_768 });
+    run.runtime.updateModelRequestSettings({ compactionThinkingLevel: "high" });
+    await run.prompt("Go.");
+    expect(run.checkpoints).toHaveLength(1);
+    expect(run.summaryBodies[0]?.reasoning_effort).toBe("high");
+    expect(run.turnBodies.every(body => body.reasoning_effort !== "high")).toBe(true);
+  });
 });
 
 describe("checkpoint admission through the runtime (#3099)", () => {

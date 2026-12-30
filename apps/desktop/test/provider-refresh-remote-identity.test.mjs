@@ -36,3 +36,24 @@ test("an authoritative returned remote summary replaces the retained one", async
   assert.equal(state.sessions[0].capabilities.canStop, false);
   assert.equal(state.sessions[0].projectPath, undefined);
 });
+
+test("saving a Magpie provider restores its cached window without opening the model menu", async t => {
+  let state = { sessions: [], sessionMeta: {}, providerModels: {} };
+  const slice = createCatalogSlice({
+    catalogRuntime: createCatalogRuntime(), get: () => state,
+    set: patch => { state = { ...state, ...patch(state) }; }, decorateSessions: sessions => sessions,
+  });
+  const provider = { id: "gateway", name: "Magpie", baseUrl: "http://localhost:3425/v1",
+    models: [{ id: "group/back", contextWindow: 1_050_000, contextWindowSource: "user" }] };
+  t.mock.method(api, "listProviders", async () => ({ providers: [provider] }));
+  t.mock.method(api, "listSessions", async () => ({ sessions: [] }));
+  t.mock.method(api, "getSettings", async () => ({}));
+  t.mock.method(api, "getOnboarding", async () => ({}));
+  t.mock.method(api, "listProviderModels", async input => {
+    assert.deepEqual(input, { providerId: provider.id, source: "cache" });
+    return { models: [{ modelId: "group/back", providerId: provider.id, magpieContextWindow: 312_000 }] };
+  });
+  await slice.refreshProviders();
+  const { resolveContextWindow } = await import("../src/lib/context-usage.ts");
+  assert.equal(resolveContextWindow(provider.id, "group/back", state.providerModels, state.providers), 312_000);
+});

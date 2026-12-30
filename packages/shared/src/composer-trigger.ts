@@ -1,4 +1,4 @@
-import { formatSessionLink } from "./session-link.js";
+import { formatSessionLink, parseSessionLinkToken } from "./session-link.js";
 import { fileLineLabel, type FileLineRange } from "./file-line-reference.js";
 
 /**
@@ -345,7 +345,7 @@ export function serializeInlineComposerFileReferences(
       : typeof send === "string"
       ? send
       : mention ?? (reference.kind === "session"
-        ? formatSessionLink(reference.path)
+        ? (parseSessionLinkToken(reference.path) ? reference.path : formatSessionLink(reference.path))
         : reference.kind === "directory"
           ? directoryPromptReference(reference.path)
           : formatFileInsert(reference.path, "file").trim());

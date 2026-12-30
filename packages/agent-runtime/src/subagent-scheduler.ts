@@ -35,7 +35,7 @@ export interface ScheduledDelegation {
   agentName: string;
   modelId: string;
   thinkingLevel: string;
-  status: "running" | "completed" | "failed" | "stopped" | "aborted" | "timed_out";
+  status: "running" | "completed" | "failed" | "stopped" | "aborted" | "timed_out" | "interrupted";
   startedAt: number;
   completedAt?: number;
   result?: ScheduledDelegationResult;
@@ -73,6 +73,8 @@ type SessionBucket<T extends ScheduledDelegation> = {
   inFlight: Map<string, InFlightDelivery>;
   chains: DelegationChainRegistry;
   retries: DelegationRetryGate;
+  /** Only present while a parent explicitly waits, including across runtime rebuilds. */
+  observers?: Set<() => void>;
   disposing?: boolean;
   disposeAttempts?: number;
   disposeTimer?: ReturnType<typeof setTimeout>;
@@ -208,7 +210,7 @@ export class SubagentScheduler<T extends ScheduledDelegation = ScheduledDelegati
       : undefined;
     return {
       delegationId: record.delegationId, sessionId,
-      agentName: record.agentName, status: record.status,
+      agentName: record.agentName, status: record.status === "interrupted" ? "aborted" : record.status,
       modelId: record.modelId, thinkingLevel: record.thinkingLevel,
       turns: record.turns, toolCalls: record.toolCalls, startedAt: record.startedAt,
       ...(record.lastPhase ? { phase: record.lastPhase } : {}),
@@ -237,7 +239,15 @@ export class SubagentScheduler<T extends ScheduledDelegation = ScheduledDelegati
     }
   }
 
+  observeStatus(sessionId: string, observer: () => void): () => void {
+    const entry = this.bucket(sessionId);
+    const observers = entry.observers ??= new Set();
+    observers.add(observer);
+    return () => { observers.delete(observer); };
+  }
+
   notifyStatusChanged(sessionId: string): void {
+    for (const observer of this.sessions.get(sessionId)?.observers ?? []) observer();
     this.hooks.onStatusChanged?.(sessionId, this.listSummaries(sessionId));
   }
 
@@ -273,14 +283,15 @@ export class SubagentScheduler<T extends ScheduledDelegation = ScheduledDelegati
     if (!suppressed) {
       const completedAt = record.completedAt ?? this.now();
       const result = record.result;
-      const payload = delegationReport(record.status === "stopped" ? "aborted" : record.status,
+      const deliveryStatus = record.status === "interrupted" ? "aborted" : record.status;
+      const payload = delegationReport(deliveryStatus === "stopped" ? "aborted" : deliveryStatus,
         result?.reportKind === "diagnostic" ? "" : result?.report ?? "", result?.error);
       if (result?.reportKind === "diagnostic" && result.report) payload.report = result.report;
       if (record.status === "stopped" && !result?.report) payload.report = "The subagent was stopped by the user before completion.";
       delivery = {
         delegationId: record.delegationId,
         agentName: record.agentName,
-        status: record.status,
+        status: deliveryStatus,
         ...payload,
         turns: record.turns,
         toolCalls: record.toolCalls,

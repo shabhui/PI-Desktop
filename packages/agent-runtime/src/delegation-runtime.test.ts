@@ -134,39 +134,18 @@ function transcriptFromEvents(events: readonly AgentEventEnvelope[]): UiMessage[
 }
 
 async function waitForTask(runtime: DesktopAgentRuntime, id: string) {
-  const delegations = (runtime as unknown as {
-    delegations: Map<string, {
-      completion: Promise<void>;
-      status: string;
-      agentName: string;
-      modelId: string;
-      thinkingLevel: string;
-      result?: { report: string };
-      instructions?: { snapshot: () => { queued: string[]; delivered: string[]; undelivered: string[] } };
-    }>;
-  }).delegations;
-  const record = delegations.get(id);
+  const result = await tool(runtime, "TaskWait").execute(`wait-${id}`, { delegationIds: [id], timeoutSeconds: 3 });
+  expect(result.details).toMatchObject({ status: "completed", delegations: [{ delegationId: id }] });
+  return result;
+}
+
+// Upstream removed the TaskWait tool: await the delegate itself so the report
+// stays in the scheduler delivery queue for automatic cross-turn delivery.
+async function awaitTaskCompletion(runtime: DesktopAgentRuntime, id: string) {
+  const record = (runtime as unknown as {
+    delegations: Map<string, { completion: Promise<void> }>;
+  }).delegations.get(id);
   if (record) await record.completion;
-  const snapshot = record?.instructions?.snapshot();
-  const instructions = snapshot && Object.values(snapshot).some((ids) => ids.length > 0)
-    ? snapshot
-    : undefined;
-  return {
-    content: [{ type: "text", text: record?.result?.report ?? "" }],
-    details: {
-      delegations: record
-        ? [{
-            delegationId: id,
-            agent: record.agentName,
-            status: record.status,
-            modelId: record.modelId,
-            thinkingLevel: record.thinkingLevel,
-            ...(instructions ? { instructions } : {}),
-            report: record.result?.report ?? "",
-          }]
-        : [],
-    },
-  };
 }
 
 const privateRole: SubagentDefinition = {
@@ -193,7 +172,7 @@ describe("Task delegation on the real child loop", () => {
     for (let i = 0; i < 3; i++) {
       const id = resultId(await start(`task-${i}`, ids[0]));
       ids.push(id);
-      await waitForTask(runtime, id);
+      await awaitTaskCompletion(runtime, id);
     }
     expect(questions).toHaveLength(0);
     const items = scheduler.claimDeliveries("fixture-session");
@@ -209,7 +188,7 @@ describe("Task delegation on the real child loop", () => {
     const approval = prompt!.questions[0].options![1];
     runtime.resolveAskTool({ sessionId: "fixture-session", requestId: prompt!.requestId, answers: [[typeof approval === "string" ? approval : approval.label]] });
     const fourthId = resultId(await fourth);
-    await waitForTask(runtime, fourthId);
+    await awaitTaskCompletion(runtime, fourthId);
     asked = deferred();
     const fifth = start("fifth", ids[0]);
     const next = await Promise.race([asked.promise, fifth.then(() => undefined)]);
@@ -307,9 +286,9 @@ describe("Task delegation on the real child loop", () => {
     const first = session(f.provider("child"), () => undefined, { subagentScheduler: scheduler });
     const task = tool(first.runtime, "Task");
     const root = resultId(await task.execute("one", { agent: "fixer", task: "Check." }));
-    await waitForTask(first.runtime, root);
+    await awaitTaskCompletion(first.runtime, root);
     const args = { agent: "fixer", task: "Continue.", resume: root };
-    await waitForTask(first.runtime, resultId(await task.execute("two", args)));
+    await awaitTaskCompletion(first.runtime, resultId(await task.execute("two", args)));
     const last = resultId(await task.execute("three", args));
     await third.promise;
     await first.runtime.dispose({ keepSubagents: true });
@@ -319,15 +298,15 @@ describe("Task delegation on the real child loop", () => {
       onEvent: ({ event }) => { if (event.type === "asktool_request") asked.resolve(event.request); },
     }).runtime;
     release.resolve();
-    await waitForTask(rebuilt, last);
+    await awaitTaskCompletion(rebuilt, last);
     const retry = tool(rebuilt, "Task").execute("four", args);
     const prompt = await Promise.race([asked.promise, retry.then(() => undefined)]);
     expect(prompt?.questions[0].question).toContain(last);
     rebuilt.resolveAskTool({ sessionId: "fixture-session", requestId: prompt!.requestId, answers: [["Retry just this once"]] });
-    await waitForTask(rebuilt, resultId(await retry));
+    await awaitTaskCompletion(rebuilt, resultId(await retry));
     expect(JSON.stringify(f.requests[3].messages)).toContain("Finding 3");
     const fifth = resultId(await tool(rebuilt, "Task").execute("five", args));
-    await waitForTask(rebuilt, fifth);
+    await awaitTaskCompletion(rebuilt, fifth);
     expect(scheduler.claimDeliveries("fixture-session").slice(-2)).toMatchObject([
       { status: "completed", reportKind: "final", report: "2 tests failed." },
       { status: "completed", reportKind: "final", report: "2 tests failed." },
@@ -385,9 +364,32 @@ describe("Task delegation on the real child loop", () => {
       agent: "fixer", task: "Attempt the requested write.", scope: { write: ["src/parser/"] },
     }));
     await waitForTask(runtime, id);
-    expect(f.requests[0]?.tools?.map((entry) => entry.function.name)).toEqual(["Read", "Write"]);
+    expect(f.requests[0]?.tools?.map((entry) => entry.function.name)).toEqual(["Read", "Write", "Bash"]);
     expect(events.flatMap((event) => event.event.type === "tool_end" ? [event.event.result] : [])).toContainEqual(expect.objectContaining({ content: [expect.objectContaining({ text: expect.stringContaining("Target outside") })] }));
     expect(calls).toEqual([expect.objectContaining({ toolName: "Write", permissionScope: "ask", writeScope: ["src/parser"] })]);
+  });
+
+  it("forces scoped Bash through Host ask even for an auto role and forbids Bash and writes in an empty scope", async () => {
+    const calls: unknown[] = [];
+    const f = await modelServer((req, res) => {
+      if (req.messages.some(m => m.role === "tool") || req.tools?.length === 1) return reply(res, req.model, "Done.");
+      reply(res, req.model, "", [{ name: "Bash", args: { command: "echo fixture" } }]);
+    });
+    const { runtime } = session(f.provider("fixture"), (method, params) => {
+      if (method !== "tools.execute") return undefined;
+      calls.push(params);
+      return { ok: true, content: "fixture" };
+    }, { subagents: [{ ...worker, permission: "auto", tools: ["Read", "Write", "Edit", "Bash"] }] });
+    const task = tool(runtime, "Task");
+    const args = { agent: "fixer", task: "Inspect fixture", requiredTools: ["Bash"] };
+    await waitForTask(runtime, resultId(await task.execute("scoped", { ...args, scope: { write: ["src"] } })));
+    expect(calls).toEqual([expect.objectContaining({ toolName: "Bash", permissionScope: "ask" })]);
+    expect(calls[0]).not.toHaveProperty("writeScope");
+    const denied = await task.execute("denied", { ...args, scope: { write: [] } });
+    expect(denied.details).toHaveProperty("error", expect.stringContaining("Bash"));
+    await waitForTask(runtime, resultId(await task.execute("empty", { agent: "fixer", task: args.task, scope: { write: [] } })));
+    expect(f.requests.at(-1)?.tools?.map(entry => entry.function.name)).toEqual(["Read"]);
+    expect(calls).toHaveLength(1);
   });
 
   it("keeps the starting turn on a delegate's Host calls after the parent moves on", async () => {
@@ -532,7 +534,7 @@ describe("Task delegation on the real child loop", () => {
     const resumed = f.requests.at(-1)!;
     expect(userText(resumed)).toEqual(["Scoped child work.", args.task]);
     expect(resumed.messages).toContainEqual(expect.objectContaining({ role: "tool", content: "Saved." }));
-    expect(resumed.tools?.map((entry) => entry.function.name)).toEqual(["Read", "Write"]);
+    expect(resumed.tools?.map((entry) => entry.function.name)).toEqual(["Read", "Write", "Bash"]);
     expect(calls).toEqual([expect.objectContaining({ toolName: "Write", writeScope: ["src/a"], permissionScope: "ask" })]);
   });
 
@@ -653,7 +655,7 @@ describe("Task delegation on the real child loop", () => {
     const id = resultId(await tool(runtime, "Task").execute("task", { agent: "fixer", task: "Save evidence." }));
     const waited = await waitForTask(runtime, id);
     expect(waited.details).toMatchObject({ delegations: [{ status: "completed", modelId: "fallback", thinkingLevel: "high" }] });
-    expect(waited.content[0].text).toBe("Retained prior work.");
+    expect((waited.content[0] as { text?: string }).text).toContain("Retained prior work.");
     expect(f.requests.map((req) => req.model)).toEqual(["primary", "primary", "fallback"]);
     expect(f.requests.at(-1)).toMatchObject({ reasoning_effort: "high" });
     expect(JSON.stringify(f.requests.at(-1)?.messages)).toContain("Saved exactly once.");

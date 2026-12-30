@@ -251,3 +251,190 @@ async fn file_batch_registration_does_not_grant_permission_to_write_in_plan_mode
     .await
     .unwrap();
 }
+
+// The test executable doubles as an rg-shaped child. Its TCP connection is a
+// deterministic start/cleanup gate; dropping the parent socket also unblocks it
+// on assertion failure, so a red regression cannot strand a blocking worker.
+#[test]
+#[ignore = "subprocess fixture, invoked only by the cancellation regression"]
+fn blocked_rg_child() {
+    use std::io::{Read, Write};
+    let args: Vec<_> = std::env::args().collect();
+    let pattern = args.iter().position(|arg| arg == "-e").unwrap();
+    let mut gate = std::net::TcpStream::connect(&args[pattern + 1]).unwrap();
+    if args.iter().any(|arg| arg == "fixture-close-stdout") {
+        std::io::stdout().flush().unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            assert_ne!(
+                unsafe {
+                    windows_sys::Win32::Foundation::CloseHandle(std::io::stdout().as_raw_handle())
+                },
+                0
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            assert_eq!(unsafe { libc::close(std::io::stdout().as_raw_fd()) }, 0);
+        }
+    }
+    gate.write_all(&std::process::id().to_be_bytes()).unwrap();
+    let _ = gate.read(&mut [0]);
+}
+
+#[tokio::test]
+async fn cancelled_grep_reaps_child_and_unblocks_real_file_mutations() {
+    use tokio::io::AsyncReadExt;
+    use tokio::time::{timeout, Duration};
+
+    for (typed_abort, close_stdout) in [(true, false), (false, false), (true, true), (false, true)]
+    {
+        let (dir, state, session) = setup().await;
+        let budget = state.lock().await.tool_budget.clone();
+        let before = request(
+            &state,
+            "tools.execute",
+            json!({
+                "sessionId": session, "mode": "agent", "toolCallId": "read-before",
+                "toolName": "Read", "args": { "path": "actual" }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(before["ok"], true, "{before}");
+        let tag = before["content"]["tag"].as_str().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (eof_tx, mut eof_rx) = mpsc::unbounded_channel();
+        let _rg = crate::tools::install_test_rg_command(crate::tools::TestRg {
+            path: std::env::current_exe().unwrap(),
+            args: vec![
+                "--exact".into(),
+                "rpc::file_batches::tests::blocked_rg_child".into(),
+                "--ignored".into(),
+                "--nocapture".into(),
+                "--".into(),
+                if close_stdout {
+                    "fixture-close-stdout"
+                } else {
+                    "fixture-open-stdout"
+                }
+                .into(),
+            ],
+            stdout_eof: Some(eof_tx),
+        });
+        let params = json!({"sessionId": session, "mode": "agent",
+            "toolCallId": "blocked-grep", "toolName": "Grep",
+            "args": {"path": ".", "pattern": listener.local_addr().unwrap().to_string()}});
+        let mut grep = Box::pin(request(&state, "tools.execute", params));
+        let (mut gate, _) = timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                result = &mut grep => panic!("Grep returned before the child gate: {result:?}"),
+                accepted = listener.accept() => accepted.unwrap(),
+            }
+        })
+        .await
+        .expect("rg fixture did not start");
+        let pid = timeout(Duration::from_secs(5), gate.read_u32())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(pid, std::process::id());
+        assert_eq!(budget.snapshot().active, 1);
+        #[cfg(windows)]
+        let child_handle = {
+            use std::os::windows::io::{FromRawHandle, OwnedHandle};
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            };
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            assert!(!handle.is_null());
+            unsafe { OwnedHandle::from_raw_handle(handle) }
+        };
+        if close_stdout {
+            timeout(Duration::from_secs(5), eof_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        if typed_abort {
+            request(
+                &state,
+                "tools.abort",
+                json!({
+                    "sessionId": session, "toolCallId": "blocked-grep", "toolName": "Grep"
+                }),
+            )
+            .await
+            .unwrap();
+            let result = timeout(Duration::from_secs(5), &mut grep)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result["errorCode"], "TOOL_ABORTED", "{result}");
+        }
+        drop(grep); // Also covers a transport timeout/disconnect without typed abort.
+        let mut byte = [0];
+        let child_closed = timeout(Duration::from_secs(5), gate.read(&mut byte)).await;
+        assert!(
+            matches!(child_closed, Ok(Ok(0)) | Ok(Err(_))),
+            "cancelled Grep retained its child and global file fence: {child_closed:?}"
+        );
+        let edit = timeout(Duration::from_secs(5), request(&state, "tools.execute", json!({
+            "sessionId": session, "mode": "agent", "toolCallId": "edit-after",
+            "toolName": "Edit", "args": {"path": "actual", "tag": tag, "ops": "PUT 1.=1:\n+after"}
+        }))).await.expect("Edit stayed blocked after Grep cancellation").unwrap();
+        assert_eq!(edit["ok"], true, "{edit}");
+        let write = timeout(
+            Duration::from_secs(5),
+            request(
+                &state,
+                "tools.execute",
+                json!({
+                    "sessionId": session, "mode": "agent", "toolCallId": "write-after",
+                    "toolName": "Write", "args": {"path": "second", "content": "independent"}
+                }),
+            ),
+        )
+        .await
+        .expect("Write stayed blocked after Grep cancellation")
+        .unwrap();
+        assert_eq!(write["ok"], true, "{write}");
+        assert!(std::fs::read_to_string(dir.path().join("project/actual"))
+            .unwrap()
+            .contains("after"));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("project/second")).unwrap(),
+            "independent"
+        );
+        assert_eq!(budget.snapshot().active, 0);
+        assert_eq!(budget.snapshot().queued, 0);
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::STILL_ACTIVE;
+            use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+            let mut code = 0;
+            assert_ne!(
+                unsafe { GetExitCodeProcess(child_handle.as_raw_handle(), &mut code) },
+                0
+            );
+            assert_ne!(
+                code, STILL_ACTIVE as u32,
+                "Grep lease released before its child exited"
+            );
+        }
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                unsafe { libc::waitpid(pid as i32, std::ptr::null_mut(), libc::WNOHANG) },
+                -1
+            );
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECHILD)
+            );
+        }
+    }
+}

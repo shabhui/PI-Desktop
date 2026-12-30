@@ -6,6 +6,7 @@
  * cannot take a different transport path from a fresh prompt.
  */
 export const MAX_INLINE_IMAGE_BYTES = 10_000_000;
+export const MAX_PROMPT_IMAGE_BYTES = 128 * 1024 * 1024;
 
 /**
  * Maximum aggregate raw image bytes inlined into V8 memory during history restoration.

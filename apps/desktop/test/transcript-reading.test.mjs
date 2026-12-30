@@ -165,6 +165,20 @@ test("both directions use physical cursors, deduplicate overlap, and preserve fo
   assert.equal(calls.length, 3);
 });
 
+test("history read failures remain retryable without changing the retained range", async () => {
+  let reads = 0;
+  const r = reader(async () => {
+    if (++reads === 1) throw new Error("temporary fixture read failure");
+    return page([message("older")], { messageStart: 20, messageEnd: 120 });
+  });
+  await r.loadTranscriptPage("s", "before");
+  assert.deepEqual(r.errors, ["temporary fixture read failure"]);
+  assert.equal(r.view().loading, null);
+  await r.loadTranscriptPage("s", "before");
+  assert.equal(reads, 2);
+  assert.equal(r.visible()[0].id, "older");
+});
+
 test("ordinary history uses the same page ownership and keeps receiving live output", async () => {
   const calls = [];
   const first = deferred();
@@ -838,4 +852,29 @@ test("prepareReturnToLatestTranscript is a no-op when no historical view exists"
     r.visible().map((m) => m.id),
     ["tail"],
   );
+});
+
+test("later pages retain the original search hit and never skip the unread gap", async () => {
+  const rows = Array.from({ length: 1200 }, (_, index) => message(`row-${index}`));
+  const r = reader(async (_id, options) => {
+    const end = Math.min(rows.length, options.messageAround ? 531 : options.messageBefore);
+    const start = Math.max(0, end - options.messageLimit);
+    return page(rows.slice(start, end), {
+      messageStart: start, messageEnd: end, hasMoreBefore: start > 0, hasMoreAfter: end < rows.length,
+    });
+  }, {
+    messages: rows.slice(-100),
+    sessionHistory: { s: { messageStart: 1100, messageEnd: 1200, hasMoreBefore: true } },
+  });
+  await r.navigateTranscript(target("row-500"));
+  for (let index = 0; index < 4; index++) await r.loadTranscriptPage("s", "after");
+  assert.equal(r.view().focus.messageId, "row-500", "original reading retains the selected row");
+  assert.equal(r.view().messageEnd, 771);
+  assert.equal(r.visible().at(-1).id, "row-770", "do not stitch in the live tail across an unread gap");
+  assert.equal(r.visible().some(row => row.id === "row-500"), true);
+  for (let index = 0; index < 10 && r.view().hasMoreAfter; index++) await r.loadTranscriptPage("s", "after");
+  assert.equal(r.view().hasMoreAfter, false);
+  assert.equal(r.view().focus.messageId, "row-500", "reaching the last page preserves the search selection");
+  assert.equal(r.visible().at(-1).id, "row-1199");
+  assert.equal(r.get().messages.length, 100, "reading does not enlarge the runtime cache");
 });

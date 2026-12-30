@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { usageForEvent, ownsUsageTurn, applyMessageUpdate, tagMessageToolLineage, toolCallLineage, type AgentEventEnvelope, type UiMessage } from "@pi-desktop/shared";
+import { toolEventForEmission } from "@pi-desktop/agent-runtime";
 import type { FinishTurn } from "./plans";
 import type { RuntimeState } from "./context";
 import type { InflightCheckpointer } from "@pi-desktop/host-runtime";
@@ -138,7 +139,10 @@ function subagentTagged(message: UiMessage, envelope: AgentEventEnvelope): UiMes
 }
 
 
-function persistAgentEvent(envelope: AgentEventEnvelope): UiMessage | undefined {
+function persistAgentEvent(incoming: AgentEventEnvelope): UiMessage | undefined {
+  // Project before deferral as well as serialization: a delayed replacement
+  // snapshot must never reintroduce binary media into the outbox.
+  const envelope = toolEventForEmission(incoming);
   const event = envelope.event;
   if (transcriptRewrite.deferTranscriptEvent(envelope)) return;
   const activeTurnId = activeTurns.get(envelope.sessionId);

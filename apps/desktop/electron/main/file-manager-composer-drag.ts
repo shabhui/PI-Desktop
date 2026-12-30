@@ -91,7 +91,7 @@ export function createFileManagerComposerDrag(
       const host = await checkFileManagerComposerRegistry(context, target.loaded);
       if (context.getHost() !== host || !isCurrent()) return null;
       const { session } = await host.call<{ session?: DropSession }>(
-        "session.get", { id: sessionId, messageLimit: 1, contentLimit: 1 }, 5_000,
+        "session.getMetadata", { id: sessionId }, 5_000,
       );
       // File Manager shows the project tree. An isolated session runs in a
       // different checkout, so the visible project file is not its counterpart.

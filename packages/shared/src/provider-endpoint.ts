@@ -105,6 +105,84 @@ export interface ProviderEndpointDefinition {
   npm?: string;
 }
 
+/** Keep the model list and every generation protocol on the configured Magpie agent route. */
+export function magpieGateway(name: string, baseUrl?: string, providerId?: string) {
+  if (!baseUrl) return;
+  const url = URL.parse(baseUrl);
+  if (!url || !["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) return;
+  const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+  if (providerId !== "magpie" && !(local && url.port === "3425") && !/\bmagpie\b/i.test(name)) return;
+  // Older rows may contain the full operation. Strip only versioned suffixes
+  // so an agent whose name happens to be "messages" keeps its route.
+  const path = url.pathname.replace(/\/+$/, "")
+    .replace(/\/v1(?:beta)?(?:\/(?:chat\/completions|responses|messages|models))?$/, "");
+  const route = `${url.origin}${path}`;
+  return { local, route, root: route.replace(/\/agent\/[^/]+$/, ""), modelsUrl: `${route}/v1/models` };
+}
+
+export type MagpieApiStyle = Extract<CatalogApiStyle,
+  "chat_completions" | "responses" | "anthropic_messages" | "google_generative_ai">;
+
+const MAGPIE_OPERATIONS = new Map<string, { api: string; apiStyle: MagpieApiStyle }>([
+  ["/v1/chat/completions", { api: "openai-completions", apiStyle: "chat_completions" }],
+  ["/v1/responses", { api: "openai-responses", apiStyle: "responses" }],
+  ["/v1/messages", { api: "anthropic-messages", apiStyle: "anthropic_messages" }],
+  ["/v1beta/models", { api: "google-generative-ai", apiStyle: "google_generative_ai" }],
+]);
+
+/** A gateway can choose a supported adapter, never a different destination. */
+export function magpieModelTransport(row?: Record<string, unknown> | null) {
+  if (!row) return;
+  const preferred = typeof row.magpie_prefers === "string" ? MAGPIE_OPERATIONS.get(row.magpie_prefers) : undefined;
+  if (preferred) return preferred;
+  if (Array.isArray(row.native_endpoints)) {
+    for (const entry of row.native_endpoints) {
+      const operation = typeof entry === "string" ? MAGPIE_OPERATIONS.get(entry) : undefined;
+      if (operation) return operation;
+    }
+  }
+  if (Array.isArray(row.api_types)) {
+    for (const style of row.api_types) {
+      for (const operation of MAGPIE_OPERATIONS.values()) {
+        if (operation.apiStyle === style) return operation;
+      }
+    }
+  }
+}
+
+export type MagpieMedia = { image?: boolean; audio?: boolean; video?: boolean };
+
+/** Read only the selected operation's media flags. An explicit denial beats a protocol default. */
+export function magpieMedia(row: Record<string, unknown>, apiStyle?: string): MagpieMedia {
+  const modalities = row.modalities;
+  const list = row.input_modalities ?? (modalities && typeof modalities === "object" && "input" in modalities ? modalities.input : undefined);
+  const native = apiStyle === "google_generative_ai";
+  const accepts = (kind: keyof MagpieMedia, flag: unknown) => {
+    if (flag === false) return false;
+    if (Array.isArray(list) && list.length) return list.includes(kind);
+    return flag === true || native ? true : undefined;
+  };
+  return {
+    image: accepts("image", row.supports_images),
+    audio: native && accepts("audio", row.supports_audio),
+    video: native && accepts("video", row.supports_video),
+  };
+}
+
+export function magpieInputModalities(
+  base: readonly import("./types/models.js").ModelModality[],
+  media: MagpieMedia,
+  pins?: { supportsImages?: boolean | null; supportsVideo?: boolean | null },
+) {
+  const input = new Set(base);
+  for (const kind of ["image", "audio", "video"] as const) {
+    const pin = kind === "image" ? pins?.supportsImages : kind === "video" ? pins?.supportsVideo : undefined;
+    if (pin === false || media[kind] === false) input.delete(kind);
+    else if (pin === true || media[kind]) input.add(kind);
+  }
+  return [...input];
+}
+
 export const MAX_DISCOVERY_CANDIDATES = 4;
 
 /** Wire style a discovery probe asks in, mirroring the transport adapter list. */
@@ -226,7 +304,7 @@ const OPERATION_SUFFIXES: ReadonlyArray<{ suffix: string; apiStyle?: CatalogApiS
  * already selected.
  */
 function wireStyleFamily(apiStyle: CatalogApiStyle): CatalogApiStyle {
-  if (apiStyle === "opencode_go") return "chat_completions";
+  if (apiStyle === "opencode_go" || apiStyle === "hajimi_gemini") return "chat_completions";
   if (apiStyle === "openai_codex_responses") return "responses";
   if (apiStyle === "pi_messages") return "anthropic_messages";
   return apiStyle;
@@ -497,6 +575,11 @@ export function buildDiscoveryCandidates(profile: EndpointProfile): EndpointCand
   const add = (candidate: EndpointCandidate) => {
     const parsed = parseEndpointInput(candidate.baseUrl);
     if (!parsed || parsed.origin !== profile.origin) return;
+    // Compatibility is an explicit generation choice, not a discovery inference.
+    // Keep it even when a fallback or registry candidate supplies another hint.
+    if (profile.apiStyle === "hajimi_gemini") {
+      candidate = { ...candidate, apiStyleHint: profile.apiStyle, discoveryStyle: "openai_models" };
+    }
     const key = `${discoveryProbeUrl(parsed.normalizedInput, candidate.discoveryStyle)}\u0000${candidate.discoveryStyle}`;
     if (seen.has(key)) return;
     seen.add(key);

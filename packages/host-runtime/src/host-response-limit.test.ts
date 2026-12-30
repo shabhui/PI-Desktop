@@ -11,7 +11,7 @@ vi.mock("node:child_process", async (importOriginal) => ({
 const maxResponseLineCodeUnits = 256;
 const privatePayload = "private text 中🙂\u2028\u2029";
 
-type Request = { id: string; method: string; params: { id?: string; sessionId?: string } };
+type Request = { id: string; method: string; params: { id?: string; sessionId?: string; toolCallId?: string; toolName?: string } };
 const frame = (value: unknown) => `${JSON.stringify(value)}\n`;
 
 function fixture() {
@@ -53,7 +53,7 @@ it("rejects only the matching session RPC and keeps the same child available", a
     const rejected = expect(first).rejects.toMatchObject({
       code: 1002,
       errorCode: "LIMIT_EXCEEDED",
-      data: { scope: "host-response", limitCodeUnits: maxResponseLineCodeUnits },
+      data: { scope: "host-response", method: "session.get", limitCodeUnits: maxResponseLineCodeUnits },
     });
     const second = host.call("session.get", { id: "session-b" }, 1000);
     const fulfilled = expect(second).resolves.toEqual({ session: { messages: [{ content: privatePayload }] } });
@@ -115,4 +115,93 @@ it("accepts multibyte text at the exact decoded string length ceiling", async ()
   } finally {
     await host.dispose();
   }
+});
+
+function fileCall(toolName: string, toolCallId: string, fileBatchTicket?: string) {
+  return { sessionId: "s", toolName, toolCallId, fileBatchTicket, args: { path: toolCallId } };
+}
+
+it("paces a 128-call search burst and leaves room for reads, writes and control RPCs", async () => {
+  const { host, stdout, requests } = fixture();
+  const searches = Array.from({ length: 128 }, (_, i) => host.call("tools.execute", fileCall("Glob", `g${i}`)));
+  const other = [host.call("tools.execute", fileCall("Read", "r")), host.call("tools.execute", fileCall("Write", "w")), host.call("app.health")];
+  const done = Promise.allSettled([...searches, ...other]);
+  try {
+    expect(requests.filter(r => r.params.toolName === "Glob")).toHaveLength(4);
+    expect(requests.slice(-3).map(r => r.params.toolCallId ?? r.method)).toEqual(["r", "w", "app.health"]);
+    for (let i = 0; i < 131; i++) {
+      stdout.write(frame({ id: requests[i].id, result: { ok: true } }));
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    expect((await done).every(r => r.status === "fulfilled")).toBe(true);
+    expect(new Set(requests.map(r => r.params.toolCallId)).size).toBe(131);
+  } finally { await host.dispose(); await done; }
+});
+
+it("cancels an unsent write and disposes the remaining backlog without late dispatch", async () => {
+  const { host, requests } = fixture();
+  const calls = Array.from({ length: 128 }, (_, i) => host.call("tools.execute", fileCall("Write", `w${i}`)));
+  const done = Promise.allSettled(calls);
+  try {
+    expect(requests).toHaveLength(16);
+    await expect(host.call("tools.abort", fileCall("Write", "w64"))).resolves.toMatchObject({ aborted: true });
+    await expect(calls[64]).resolves.toMatchObject({ ok: false, errorCode: "TOOL_ABORTED" });
+  } finally { await host.dispose(); await done; }
+  expect(requests).toHaveLength(16);
+  expect((await done).filter(r => r.status === "rejected")).toHaveLength(127);
+});
+
+it("keeps a late batch predecessor dispatchable when its successors arrive first", async () => {
+  const { host, stdout, requests } = fixture();
+  const slots = Array.from({ length: 24 }, (_, i) => fileCall("Write", `w${i}`, `ticket-${i}`));
+  for (const [ordinal, slot] of slots.entries()) {
+    const registered = host.call("tools.fileBatchRegister", { ...slot, batchId: "b", ordinal });
+    stdout.write(frame({ id: requests.at(-1)?.id, result: { ticket: slot.fileBatchTicket } }));
+    await registered;
+  }
+  requests.length = 0;
+  const done = Promise.allSettled(slots.reverse().map(slot => host.call("tools.execute", slot)));
+  try {
+    expect(requests[0].params.toolCallId).toBe("w0");
+    for (let i = 0; i < 24; i++) {
+      expect(requests[i].params.toolCallId).toBe(`w${i}`);
+      stdout.write(frame({ id: requests[i].id, result: { ok: true } }));
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    expect((await done).every(r => r.status === "fulfilled")).toBe(true);
+  } finally { await host.dispose(); await done; }
+});
+
+it("lets a ticketed Read pass queued searches but holds the next mutation", async () => {
+  const { host, stdout, requests } = fixture();
+  const slots = ["Glob", "Grep", "Glob", "Grep", "Glob", "Read", "Write", "Read"]
+    .map((name, i) => fileCall(name, `c${i}`, `ticket-${i}`));
+  for (const [ordinal, slot] of slots.entries()) {
+    const registered = host.call("tools.fileBatchRegister", { ...slot, batchId: "mixed", ordinal });
+    stdout.write(frame({ id: requests.at(-1)?.id, result: { ticket: slot.fileBatchTicket } }));
+    await registered;
+  }
+  requests.length = 0;
+  const done = Promise.allSettled(slots.map(slot => host.call("tools.execute", slot)));
+  try {
+    expect(requests.map(r => r.params.toolCallId)).toEqual(["c0", "c1", "c2", "c3", "c5"]);
+    stdout.write(frame({ id: requests[0].id, result: { ok: true } }));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(requests.slice(5).map(r => r.params.toolCallId)).toEqual(["c4", "c6", "c7"]);
+  } finally { await host.dispose(); await done; }
+});
+
+it("never sends a queued write after its caller deadline", async () => {
+  const { host, stdout, requests } = fixture();
+  const busy = Promise.allSettled(Array.from({ length: 16 }, (_, i) => host.call("tools.execute", fileCall("Read", `r${i}`))));
+  try {
+    vi.useFakeTimers();
+    const timed = host.call("tools.execute", fileCall("Write", "expires"), 100);
+    const expired = expect(timed).rejects.toMatchObject({ errorCode: "TOOL_TIMEOUT" });
+    await vi.advanceTimersByTimeAsync(100);
+    await expired;
+    for (const request of requests.slice()) stdout.write(frame({ id: request.id, result: { ok: true } }));
+    await busy;
+    expect(requests).toHaveLength(16);
+  } finally { vi.useRealTimers(); await host.dispose(); await busy; }
 });

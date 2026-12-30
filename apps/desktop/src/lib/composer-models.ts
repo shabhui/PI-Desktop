@@ -43,7 +43,7 @@ export function composerModelsForProvider(
   imageGeneration?: ImageGenerationBindings | null,
 ): ModelInfo[] {
   return configuredChatModels(provider, discovered, imageGeneration).map(({ modelId, metadata, binding }) => {
-    const contextWindow = effectiveContextWindow(
+    const contextWindow = metadata?.magpieContextWindow ?? effectiveContextWindow(
       metadata?.contextWindow,
       binding?.contextWindow,
       binding?.contextWindowSource,

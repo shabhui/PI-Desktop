@@ -188,6 +188,7 @@ pub(crate) fn declared_providers(manifest: &PluginManifest) -> Vec<DeclaredPlugi
                                     .get("supportsImages")
                                     .and_then(Value::as_bool),
                                 supports_documents: None,
+                                supports_video: None,
                                 available_for_subagents: None,
                                 native_web_search: None,
                                 fast_mode_allowed: None,

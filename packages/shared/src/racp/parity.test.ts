@@ -24,6 +24,8 @@ it("classifies every IPC channel exactly once", () => {
 
 it("binds every covered channel and keeps the excluded ones fixed", () => {
   expect(SHELL_CHANNELS).toHaveLength(38);
+  expect(CLIENT_CHANNELS).toContain("agentPause");
+  expect(CLIENT_CHANNELS).toContain("agentContinuePausedTurn");
   expect(RETIRED_CHANNELS).toHaveLength(6);
   for (const operation of Object.values(COVERED_CHANNELS)) expect(RACP_OPERATIONS).toHaveProperty([operation]);
 });

@@ -392,7 +392,14 @@ test("an owner creates, runs and pauses a scheduled task from a phone", { timeou
      await wait(() => document.querySelector(".scheduled-detail"), "the task"); await wait(() => document.querySelector(".scheduled-transcript, .scheduled-content .scheduled-hint"), "the run"); ${seen}`,
     `${press("run now")} await wait(() => document.querySelectorAll(".scheduled-run").length === 2, "the new run"); ${seen}`,
     `${press("^pause$")} await wait(() => /resume/i.test(document.querySelector(".scheduled-detail-actions").innerText), "the pause"); ${seen}`,
-    `${press("create")} ${type(".dest-create input", "Weekly report")} ${type(".scheduled-instruction-input", "Summarise the week")} ${seen}`,
+    `${press("create")} ${type(".dest-create input", "Weekly report")} ${type(".scheduled-instruction-input", "Summarise the week")}
+     const select = async (label, value) => {
+       (await wait(() => document.querySelector('.dest-create button[aria-label="' + label + '"]'), label)).click();
+       (await wait(() => [...document.querySelectorAll('[role="option"]')].find(item => item.textContent.trim() === value), value)).click();
+     };
+     await select("Conversation", "Reuse one conversation");
+     await select("Target session", "Fix login");
+     (await wait(() => document.querySelector('.scheduled-stop-trigger input:not(:disabled)'), "stop trigger")).click(); ${seen}`,
     `document.querySelector('.dest-create button[type="submit"]').click(); await wait(() => !document.querySelector(".dest-create") && document.documentElement.innerText.includes("Weekly report"), "the new task"); ${seen}`,
     // Following the link would end this script with its page.
     `const target = new Promise((resolve) => navigation.addEventListener("navigate", (event) => { event.preventDefault(); resolve(event.destination.url); }, { once: true }));
@@ -407,6 +414,7 @@ test("an owner creates, runs and pauses a scheduled task from a phone", { timeou
   assert.equal(new URL(results[5].target).pathname + new URL(results[5].target).hash, "/#/s/s-a1", "a run opens as a conversation");
   assert.equal(tasks[0].enabled, false);
   assert.deepEqual([tasks[1].title, tasks[1].prompt, tasks[1].workspacePath, tasks[1].permissionMode], ["Weekly report", "Summarise the week", "/work/a", "ask"]);
+  assert.deepEqual([tasks[1].sessionMode, tasks[1].targetSessionId, tasks[1].runOnSessionStop], ["reuse", "s-a1", true]);
   assert.equal(channels(received, IPC.invoke.scheduledExecute).length, 1);
 });
 

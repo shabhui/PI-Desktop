@@ -12,11 +12,11 @@ import type { FinishTurn } from "../runtime/plans";
 import { modeContinuationOrigin, type ModeRunCoordinator, type PreparedModeTurn } from "../runtime/mode-runs";
 import { toSidecarModeDefinition } from "../runtime/mode-sidecar-definition";
 import { goalPromptMode, goalStartRequested } from "../runtime/goal-start";
-import { expandSlashInvocation, visionFromModelConfig, type ComposerTemplate } from "@pi-desktop/agent-runtime";
+import { expandSlashInvocation, supportsNativeAudio, supportsNativeVideo, visionFromModelConfig, type ComposerTemplate } from "@pi-desktop/agent-runtime";
 import { appendPromptFallbackPaths, durableUserMessageId, preparePromptAttachments, type PreparedPromptAttachment } from "../prompt-attachments";
 import { composerReferences, resolveSessionReferences, withReferenceStatus } from "../session-references";
 import { resolvePromptAgentMentions } from "../agent-mentions";
-import { PERMISSION_CEILING_UNAVAILABLE, assertTurnCeilingRecorded, executionFromResponse, isPermissionCeiling, resolveSessionMessageInput, sessionMessageIdForPrompt, turnCeilingParams, type TurnClaim } from "@pi-desktop/host-runtime";
+import { PERMISSION_CEILING_UNAVAILABLE, assertTurnCeilingRecorded, executionFromResponse, isPermissionCeiling, resolveSessionMessageInput, sessionMessageIdForPrompt, sidecarPromptAttachments, turnCeilingParams, type TurnClaim } from "@pi-desktop/host-runtime";
 import type { AgentExtensionBridge } from "../agent-extensions";
 import { PROMOTED_PROMPT, STEERING_OUTCOME_UNKNOWN, TRUSTED_AGENT_HOST_MESSAGE_ID, TRUSTED_STEERING_DELIVERY, type AgentHostBridge } from "../agent-host-bridge";
 import type { AgentSidecar } from "../agent-sidecar";
@@ -215,7 +215,7 @@ export function registerAgentIpc({
           });
         }
       }
-      const context = await sidecar.call<{ projectPath?: string; remoteWorkspace?: RemoteWorkspace; supportsVision: boolean }>(
+      const context = await sidecar.call<{ projectPath?: string; remoteWorkspace?: RemoteWorkspace; supportsVision: boolean; supportsVideo?: boolean; supportsAudio?: boolean }>(
         "agent.steeringContext", { sessionId: req.sessionId, expectedTurnId: req.expectedTurnId },
       );
       const localProjectPath = context.remoteWorkspace || context.projectPath?.startsWith("remote-project:")
@@ -237,7 +237,7 @@ export function registerAgentIpc({
       const steerContent = mcpExpansion?.expanded ?? skill?.expanded ?? req.content;
       const prepared = await preparePromptAttachments(
         dataDir, req.sessionId, localProjectPath, req.attachments ?? [],
-        context.supportsVision, steerContent,
+        context.supportsVision, steerContent, context.supportsVideo, context.supportsAudio,
       );
       const references = await resolveSessionReferences({
         host, logger, sessionId: req.sessionId, projectPath: session?.projectPath,
@@ -289,12 +289,8 @@ export function registerAgentIpc({
           sessionId: req.sessionId, expectedTurnId: req.expectedTurnId, message,
           content: withReferenceStatus(appendPromptFallbackPaths(steerContent, prepared), req, references),
           ...(mcpExpansion ? { mcpServerIds: mcpExpansion.mcpServerIds, mcpToolNames: mcpExpansion.mcpToolNames } : {}),
-          attachments: [...prepared.filter((attachment) => attachment.inlineData || attachment.message.lineRange).map((attachment) => ({
-            path: attachment.message.ref, name: attachment.message.name, kind: attachment.message.kind,
-            mimeType: attachment.message.mimeType, size: attachment.message.size, data: attachment.inlineData,
-            ...(attachment.message.lineRange ? { lineRange: attachment.message.lineRange } : {}),
-            ...(attachment.message.inlinePath ? { inlinePath: attachment.message.inlinePath } : {}),
-          })), ...references.map(({ ref, name, kind, text }) => ({ path: ref, name, kind, text }))],
+          ...(prepared.some(item => item.storedImage) ? { attachmentsDir: dataDir + "/attachments" } : {}),
+          attachments: [...sidecarPromptAttachments(prepared), ...references.map(({ ref, name, kind, text }) => ({ path: ref, name, kind, text }))],
         });
       } catch (error) {
         const code = error && typeof error === "object"
@@ -670,6 +666,8 @@ export function registerAgentIpc({
         // The text the durable message will hold: an image chip the Composer
         // left inline keeps its place in the prompt and in the transcript.
         promptContent,
+        supportsNativeVideo(launch.sidecarParams.provider),
+        supportsNativeAudio(launch.sidecarParams.provider),
       );
     } catch (error) {
       await finishTurn(req.sessionId, "error", (error as any)?.errorCode, {
@@ -690,6 +688,7 @@ export function registerAgentIpc({
           ? session.projectPath.trim()
           : undefined,
       content: req.content,
+      ...(!session.remoteWorkspace ? { scratchDir: launch.sidecarParams.scratchDir } : {}),
     });
     const modelContent = sessionMessage?.content ?? appendPromptFallbackPaths(promptContent, preparedAttachments);
 
@@ -888,20 +887,7 @@ export function registerAgentIpc({
           ...(mcpExpansion ? { mcpServerIds: mcpExpansion.mcpServerIds, mcpToolNames: mcpExpansion.mcpToolNames } : {}),
           ...(sessionMessage ? { sessionMessage: sessionMessage.origin } : {}),
           attachments: [
-            ...preparedAttachments
-              .filter((attachment) => attachment.inlineData || attachment.message.lineRange)
-              .map((attachment) => ({
-                path: attachment.message.ref,
-                name: attachment.message.name,
-                kind: attachment.message.kind,
-                mimeType: attachment.message.mimeType,
-                size: attachment.message.size,
-                data: attachment.inlineData,
-                ...(attachment.message.lineRange ? { lineRange: attachment.message.lineRange } : {}),
-                ...(attachment.message.inlinePath
-                  ? { inlinePath: attachment.message.inlinePath }
-                  : {}),
-              })),
+            ...sidecarPromptAttachments(preparedAttachments),
             // A referenced conversation crosses the sidecar as quoted text for
             // this turn; the durable record above keeps it for later turns.
             ...sessionReferences.map((attachment) => ({
@@ -1142,6 +1128,18 @@ export function registerAgentIpc({
     // here: agent_end must arrive after the current reply/tool batch completes
     // and finish it as a normal completed turn.
     return sidecar.call("agent.stop", req);
+  });
+
+  handle(IPC.invoke.agentPause, async (req: { sessionId: string; turnId: string }) => {
+    if (!sidecar) throw new Error("sidecar unavailable");
+    if (typeof req?.turnId !== "string" || !req.turnId.trim() || activeTurns.get(req.sessionId) !== req.turnId) return { requested: false };
+    return sidecar.call("agent.pause", req);
+  });
+
+  handle(IPC.invoke.agentContinuePausedTurn, async (req: { sessionId: string; turnId: string }) => {
+    if (!sidecar) throw new Error("sidecar unavailable");
+    if (typeof req?.turnId !== "string" || !req.turnId.trim() || activeTurns.get(req.sessionId) !== req.turnId) return { continued: false };
+    return sidecar.call("agent.continuePausedTurn", req);
   });
 
   handle(IPC.invoke.agentGetStatus, async (sessionId: string) => {

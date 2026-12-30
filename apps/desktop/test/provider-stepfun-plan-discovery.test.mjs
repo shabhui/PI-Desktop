@@ -46,7 +46,7 @@ function jsonResponse(body, status = 200) {
   });
 }
 
-async function handlersFor(t, row) {
+async function handlersFor(t, row, data = [{ id: "step-5-preview" }]) {
   const catalog = new ModelsDevCatalog({ catalogPath });
   assert.equal(await catalog.ensureLoaded(), true, "the bundled snapshot must load");
 
@@ -55,7 +55,7 @@ async function handlersFor(t, row) {
   globalThis.fetch = async (url, init) => {
     calls.push({ url: String(url), method: init?.method ?? "GET", headers: init?.headers ?? {} });
     return init?.headers?.Authorization === "Bearer sk-secret"
-      ? jsonResponse({ data: [{ id: "step-5-preview" }] })
+      ? jsonResponse({ data })
       : jsonResponse({ error: { message: "Incorrect API key provided" } }, 401);
   };
   t.after(() => {
@@ -84,6 +84,24 @@ async function handlersFor(t, row) {
 
   return { calls, handlers };
 }
+
+test("Magpie discovery and connection tests use its agent catalog regardless of the legacy protocol", async (t) => {
+  const row = { ...stepfunPlanRow, name: "Renamed relay", id: "magpie", vendorKey: "custom",
+    apiStyle: "google_generative_ai", baseUrl: "https://gateway.example/agent/pi/v1beta" };
+  const { calls, handlers } = await handlersFor(t, row, [
+    { id: "group/first", native_endpoints: ["/v1/messages"] },
+    { id: "auto/second", magpie_prefers: "/v1/responses", native_endpoints: ["/v1/chat/completions"] },
+  ]);
+  const check = await handlers.get(IPC.invoke.providersTest)(row.id);
+  const list = await handlers.get(IPC.invoke.providersListModels)({ providerId: row.id, source: "refresh" });
+  assert.equal(check.ok, true);
+  assert.deepEqual(calls.map(call => call.url), Array(2).fill("https://gateway.example/agent/pi/v1/models"));
+  assert.ok(calls.every(call => call.headers.Authorization === "Bearer sk-secret"));
+  assert.deepEqual(list.models.map(model => [model.modelId, model.magpieApiStyle]), [
+    ["auto/second", "responses"], ["group/first", "anthropic_messages"],
+  ]);
+  assert.equal(row.apiStyle, "google_generative_ai");
+});
 
 test("the model list of an Anthropic-Messages plan is asked with a Bearer token", async (t) => {
   const { calls, handlers } = await handlersFor(t, stepfunPlanRow);

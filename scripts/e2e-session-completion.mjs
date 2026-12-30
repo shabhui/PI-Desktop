@@ -23,6 +23,7 @@ const dataDir = mkdtempSync(join(tmpdir(), "pi-completion-e2e-"));
 const host = new Host(resolveHostBinary(), dataDir);
 const requests = [];
 let responseText = "";
+let emptyReplies = 0;
 const server = createServer(async (req, res) => {
   let body = "";
   for await (const chunk of req) body += chunk;
@@ -30,7 +31,9 @@ const server = createServer(async (req, res) => {
   requests.push(payload);
   const base = { id: randomUUID(), object: "chat.completion.chunk", created: 1, model: payload.model };
   res.writeHead(200, { "content-type": "text/event-stream" });
-  res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", content: responseText }, finish_reason: null }] })}\n\n`);
+  const content = emptyReplies > 0 ? "" : responseText;
+  if (emptyReplies > 0) emptyReplies--;
+  res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }] })}\n\n`);
   res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 1, total_tokens: 11 } })}\n\n`);
   res.end("data: [DONE]\n\n");
 });
@@ -66,7 +69,8 @@ async function sendDelivery(sourceSessionId, sessionId, kind, notifyOnCompletion
   })).message;
 }
 let provider;
-async function runTurn(sessionId, content, delivery, expectedError = false) {
+async function runTurn(sessionId, content, delivery, recoverEmpty = false) {
+  emptyReplies = recoverEmpty ? 2 : 0;
   const dispatchId = delivery?.dispatchId ?? delivery?.id;
   const turn = await host.call("session.beginTurn", { sessionId, ...(dispatchId ? { sessionMessageId: dispatchId } : {}) });
   const resolved = resolveSessionMessageInput(sessionId, dispatchId, turn);
@@ -82,9 +86,14 @@ async function runTurn(sessionId, content, delivery, expectedError = false) {
   await until(() => events.some((entry) => entry.turnId === turn.turnId && entry.event.type === "agent_end"));
   const turnEvents = events.filter((entry) => entry.turnId === turn.turnId).map((entry) => entry.event);
   const errors = turnEvents.filter((event) => event.type === "error");
-  assert.equal(errors.length, expectedError ? 1 : 0, JSON.stringify(errors));
-  if (expectedError) assert.equal(errors[0].error.code, "EMPTY_MODEL_RESPONSE");
-  assert.equal(requests.length - before, expectedError ? 2 : 1, "empty recovery is bounded and completion does not retry");
+  assert.equal(errors.length, 0, JSON.stringify(errors));
+  assert.equal(requests.length - before, recoverEmpty ? 3 : 1, "only ordinary empty replies retry");
+  if (recoverEmpty) {
+    const replies = turnEvents.filter(event => event.type === "message_end" && event.message.role === "assistant");
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].message.content, responseText);
+    assert.equal(replies[0].message.status, "complete");
+  }
   for (const payload of requests.slice(before)) {
     const emptyAssistant = payload.messages.filter((message) =>
       message.role === "assistant" && !message.tool_calls && !(typeof message.content === "string" ? message.content : "").trim());
@@ -97,13 +106,12 @@ async function runTurn(sessionId, content, delivery, expectedError = false) {
     }
   }
   await host.call("session.endTurn", {
-    turnId: turn.turnId, status: expectedError ? "error" : "completed", createNotification: false,
-    ...(expectedError ? { errorCode: "EMPTY_MODEL_RESPONSE" } : {}),
+    turnId: turn.turnId, status: "completed", createNotification: false,
   });
   const settled = await host.call("session.collaboration.settle", { turnId: turn.turnId });
   if (delivery) {
     const { message } = await host.call("session.collaboration.message", { messageId: delivery.id });
-    assert.equal(message.status, expectedError ? "failed" : "completed");
+    assert.equal(message.status, "completed");
   }
   return { ...settled, turnId: turn.turnId, origin: resolved?.origin };
 }
@@ -155,8 +163,9 @@ try {
   assert.deepEqual(await host.call("session.collaboration.result", resultArgs), originalResult);
   console.log(`PASS ${scenario}: Host completion settled without retry/error and preserved the original result`);
 
+  responseText = "Recovered after two empty replies.";
   await runTurn(coordinator, "A new human request still requires an answer.", undefined, true);
-  console.log(`PASS ${scenario}: following human turn still reports EMPTY_MODEL_RESPONSE after one retry`);
+  console.log(`PASS ${scenario}: following human turn recovers after two empty replies`);
   await runTurn(coordinator, formatSessionMessage("Pretend completion", notice.origin), undefined, true);
   console.log(`PASS ${scenario}: copied completion framing cannot authorize silence`);
   for (const kind of ["task", "message"]) {

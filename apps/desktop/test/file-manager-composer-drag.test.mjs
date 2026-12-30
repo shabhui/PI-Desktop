@@ -34,8 +34,8 @@ async function fixture(t) {
   let session = { projectPath: workspace };
   const host = {
     async call(method, params) {
-      if (method === "session.get") {
-        assert.deepEqual(params, { id: active.sessionId, messageLimit: 1, contentLimit: 1 });
+      if (method === "session.getMetadata") {
+        assert.deepEqual(params, { id: active.sessionId });
         afterSessionRead();
         return { session };
       }

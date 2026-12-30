@@ -8,6 +8,7 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { api } from "../lib/api";
 import type {
   Mode,
   PermissionMode,
@@ -26,7 +27,6 @@ import {
 } from "@pi-desktop/shared";
 import { useAppStore } from "../stores/app-store";
 import { latestTurnContextInspector } from "../lib/latest-turn-context";
-import { api } from "../lib/api";
 import { isActivePlanExecution, isSessionInPlanDrafting, pendingRevisionPlan } from "../lib/plan-mode-state";
 import { headAsk, queuedAskCount } from "../lib/pending-asks";
 import type { QueuedPrompt } from "../lib/queued-prompts";
@@ -102,6 +102,9 @@ export function Composer({
   const agentStatus = useAppStore((s) =>
     s.activeSessionId ? s.agentStatuses[s.activeSessionId] : undefined,
   );
+  const activeTurnId = agentStatus?.currentTurnId;
+  const pauseState = agentStatus?.pauseState;
+  const [pauseRequestPending, setPauseRequestPending] = useState(false);
   const planningState = useAppStore((s) =>
     s.activeSessionId ? s.planningStates[s.activeSessionId] : undefined,
   );
@@ -361,6 +364,23 @@ export function Composer({
     : isRunning
       ? `${variant}-runtime`
       : `${variant}-idle-${composerPlaceholder.compactIndex}`;
+
+  const togglePause = async () => {
+    if (!activeSessionId || !activeTurnId || pauseRequestPending || pauseState === "pausing") return;
+    setPauseRequestPending(true);
+    try {
+      if (pauseState === "paused") {
+        await api.continuePausedTurn(activeSessionId, activeTurnId);
+      } else {
+        await api.pause(activeSessionId, activeTurnId);
+      }
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : String(error), { variant: "error" });
+    } finally {
+      setPauseRequestPending(false);
+    }
+  };
+
   const textareaMetricsRef = useRef<{ lineHeight: number; verticalChrome: number } | null>(null);
   const appliedHeightRef = useRef<number | null>(null);
   const appliedOverflowRef = useRef<string | null>(null);
@@ -783,12 +803,16 @@ export function Composer({
             stopAllowed={sessionAllows(capabilitySession, "canStop")}
             pasting={pasting}
             pickAndAttach={pickAndAttach}
+            pauseState={pauseState}
+            pausePending={pauseRequestPending}
+            canPause={Boolean(activeSessionId && activeTurnId && !nativeSession && !remoteSession && sessionAllows(capabilitySession, "canStop"))}
+            togglePause={() => void togglePause()}
             configureActiveSession={configureActiveSession}
             showToast={showToast}
             modelMenu={modelMenu}
             modelLabel={modelLabel}
             thinkingLabel={thinkingLabel}
-            modelFastMode={sessionFastModeActive(provider, modelId, activeSession ?? draftConfiguration)}
+            modelFastMode={sessionFastModeActive(provider, modelId, activeSession ?? draftConfiguration, selectedModelCatalog)}
             contextUsage={composerContextUsage ?? null}
             value={value}
             modelReady={modelReady}

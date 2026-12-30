@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { register } from "node:module";
 import test from "node:test";
-register(new URL("./helpers/ts-import-hooks.mjs", import.meta.url));
+register(new URL("./helpers/provider-settings-source-hooks.mjs", import.meta.url));
 const { API_STYLES } = await import("@pi-desktop/shared");
 const { CUSTOM_PROVIDER_API_STYLES, needsCustomApiStyleChoice, providerSetupPreset } =
   await import("../src/components/settings/provider-api-style.ts");
@@ -16,7 +16,7 @@ const source = (apiStyle) => ({
 
 test("custom creation offers general APIs without removing account or named transports", () => {
   assert.deepEqual(CUSTOM_PROVIDER_API_STYLES,
-    ["chat_completions", "responses", "anthropic_messages", "google_generative_ai"]);
+    ["chat_completions", "responses", "anthropic_messages", "google_generative_ai", "hajimi_gemini"]);
   for (const style of ["openai_codex_responses", "pi_messages", "opencode_go"]) {
     assert.ok(API_STYLES.includes(style));
   }
@@ -54,4 +54,15 @@ test("ordinary named services retain existing preset selection", () => {
 test("a named hostname cannot overwrite a manually saved protocol", () => {
   assert.equal(providerSetupPreset(source("chat_completions")), undefined);
 
+});
+
+test("explicit Hajimi Gemini remains a custom editable protocol on named hosts and copies", () => {
+  const original = source("hajimi_gemini");
+  const before = structuredClone(original);
+  assert.equal(providerSetupPreset(original), undefined);
+  const copy = copyProviderConfiguration(original, "Copy");
+  assert.equal(copy.apiStyle, "hajimi_gemini");
+  assert.equal(copy.baseUrl, original.baseUrl);
+  assert.equal(needsCustomApiStyleChoice(copy.apiStyle), false);
+  assert.deepEqual(original, before);
 });

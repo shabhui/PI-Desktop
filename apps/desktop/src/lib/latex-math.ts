@@ -11,6 +11,10 @@ type MdastLike = {
 
 /** Convert TeX-style delimiters to remark-math's equal-width dollar syntax. */
 export function normalizeLatexMathDelimiters(source: string): string {
+  // Most streamed replies have no TeX delimiters. Avoid allocating and walking
+  // a full character buffer on every smooth-text frame in that common case.
+  if (!source.includes("\\(") && !source.includes("\\[")) return source;
+
   const output = source.split("");
   let offset = 0;
   let codeTicks = 0;

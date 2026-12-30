@@ -63,17 +63,24 @@ test("disk metadata and project line ranges remain distinct in a mixed prompt", 
 });
 
 test("selection records reject forged paths, another project, remote context, and redirected files", async t => {
-  const { data, project, other, path, root } = await fixture(t);
+  const { data, project, other, path: original, root } = await fixture(t);
+  const folder = join(root, "selected");
+  await mkdir(folder);
+  const path = join(folder, "source.bin");
+  await rename(original, path);
   const [reference] = await referenceComposerFiles(data, "source", project, [path]);
   const resolve = (projectPath, source = path, id = reference.localReference) => resolveComposerFileReference(data, projectPath, source, id);
   await assert.rejects(resolve(other), /does not belong/);
   await assert.rejects(resolve(undefined), /unavailable/);
   await assert.rejects(resolve(project, path, "../../escape"), /unavailable/);
   await assert.rejects(resolve(project, join(root, "forged")), /does not belong/);
-  const moved = join(root, "moved.bin");
-  await rename(path, moved);
+  const redirectFolder = process.platform === "win32";
+  const selected = redirectFolder ? folder : path;
+  const moved = join(root, "moved");
+  await rename(selected, moved);
   await assert.rejects(resolve(project), /Referenced file is unavailable/);
-  await symlink(moved, path);
+  await symlink(moved, selected, redirectFolder ? "junction" : "file");
+  assert.equal(await realpath(path), redirectFolder ? join(moved, "source.bin") : moved);
   await assert.rejects(resolve(project), /Referenced file is unavailable/);
 });
 

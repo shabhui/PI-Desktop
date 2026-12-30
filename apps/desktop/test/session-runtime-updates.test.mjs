@@ -16,7 +16,7 @@ const envelope = (sessionId, id, deltaText) => ({
   event: { type: "message_update", stream: "delta", message: message(id, { content: "", status: "streaming" }), deltaText },
 });
 
-function harness(messages, background = []) {
+function harness(messages, background = [], dependencies = {}) {
   let runtime;
   let writes = 0;
   let state = {
@@ -45,11 +45,9 @@ function harness(messages, background = []) {
   runtime = createSessionRuntime(access);
   runtime.cacheSessionTranscript("active", messages);
   runtime.cacheSessionTranscript("background", background);
-  Object.assign(state, createEventsSlice({
-    ...access, runtime,
-    withoutRecordKey: (record, key) => Object.fromEntries(
-      Object.entries(record).filter(([entry]) => entry !== key),
-    ),
+  Object.assign(state, createEventsSlice({ ...access, runtime, ...dependencies,
+    withoutRecordKey: dependencies.withoutRecordKey ?? ((record, key) =>
+      Object.fromEntries(Object.entries(record).filter(([id]) => id !== key))),
     flushPendingSessionConfiguration: async () => {},
   }));
   return { ...access, runtime, writes: () => writes };
@@ -290,3 +288,73 @@ test("root turn attribution survives live messages, tool rows and background cac
     assert.equal(rows.at(-1).turnId, "round-two");
   }
 }));
+
+test("reconnecting clears orphaned busy sessions only after the sidecar confirms idle", async () => {
+  const h = harness([], [], {
+    getAgentStatus: async (sessionId) => {
+      if (sessionId === "unknown") throw new Error("IPC disconnected");
+      return { status: { sessionId, isRunning: sessionId === "background" } };
+    },
+    flushPendingSessionConfiguration: async () => undefined,
+  });
+  h.set({ isRunning: true, runningSessions: { active: true, background: true, unknown: true },
+    agentStatuses: {}, pendingPermissions: [], pendingAsks: [], planCheckpoints: {} });
+  await h.get().reconcileAgentRuntime?.();
+  assert.equal(h.get().isRunning, false);
+  assert.deepEqual(h.get().runningSessions, { active: false, background: true, unknown: true });
+});
+
+test("a delayed idle response cannot clear a new turn", async () => {
+  let reply;
+  const started = Promise.withResolvers();
+  const h = harness([], [], {
+    getAgentStatus: async (sessionId) => {
+      if (sessionId !== "active") return { status: { sessionId, isRunning: true } };
+      const pending = Promise.withResolvers(); reply = pending.resolve; started.resolve(); return pending.promise;
+    },
+  });
+  h.set({ isRunning: true, sessionOutcomes: {}, latestTurnResults: {}, planCheckpoints: {} });
+  const reconciled = h.get().reconcileAgentRuntime?.();
+  assert.ok(reconciled, "renderer recovery action is registered");
+  await started.promise;
+  h.get().handleAgentEvent({ sessionId: "active", turnId: "new", ts: 2, event: { type: "agent_start" } });
+  reply({ status: { sessionId: "active", isRunning: false } });
+  await reconciled;
+  assert.equal(h.get().runningSessions.active, true);
+  assert.equal(h.get().isRunning, true);
+});
+
+test("recovery retains a paused owned turn and ignores mismatched status identities", async () => {
+  const paused = { sessionId: "active", isRunning: true, currentTurnId: "owned-turn", pauseState: "paused" };
+  const h = harness([], [], {
+    getAgentStatus: async (sessionId) => ({ status: sessionId === "active" ? paused : { sessionId: "foreign", isRunning: false } }),
+    flushPendingSessionConfiguration: async () => assert.fail("a paused turn must not be settled"),
+  });
+  h.set({ isRunning: true, agentStatuses: {} });
+  assert.equal(typeof h.get().reconcileAgentRuntime, "function");
+  await h.get().reconcileAgentRuntime();
+  assert.equal(h.get().isRunning, true);
+  assert.equal(h.get().runningSessions.active, true);
+  assert.equal(h.get().runningSessions.background, true);
+  assert.deepEqual(h.get().agentStatuses.active, paused);
+});
+
+test("a superseded recovery request cannot overwrite the latest paused status", async () => {
+  const pending = Promise.withResolvers();
+  let calls = 0;
+  const h = harness([], [], {
+    getAgentStatus: async (sessionId) => {
+      if (sessionId !== "active") return { status: { sessionId, isRunning: true } };
+      if (++calls === 1) return pending.promise;
+      return { status: { sessionId, isRunning: true, currentTurnId: "new", pauseState: "paused" } };
+    },
+  });
+  h.set({ isRunning: true, agentStatuses: {} });
+  assert.equal(typeof h.get().reconcileAgentRuntime, "function");
+  const first = h.get().reconcileAgentRuntime();
+  await h.get().reconcileAgentRuntime();
+  pending.resolve({ status: { sessionId: "active", isRunning: false } });
+  await first;
+  assert.equal(h.get().isRunning, true);
+  assert.equal(h.get().agentStatuses.active.pauseState, "paused");
+});

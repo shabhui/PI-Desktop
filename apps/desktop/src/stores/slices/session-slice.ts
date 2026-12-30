@@ -36,6 +36,7 @@ import { api } from "../../lib/api";
 import { dropAskDraft } from "../../lib/pending-asks";
 import { isRemoteSession, safeSessionSummary, sessionAllows } from "../../lib/remote-session-safety";
 import { createRefreshCoordinator } from "../../lib/refresh-coordinator";
+import { runTranscriptActionOnce } from "../runtime/transcript-action";
 import { openRemoteProjectSession, remoteProjectForSession } from "../../lib/remote-project-session";
 import {
   applyOptimisticSessionConfiguration,
@@ -185,6 +186,8 @@ export function createSessionSlice({
   | "abortSession"
 > {
   const pendingInteractiveRestoreGenerations = new Map<string, number>();
+  const pendingForks = new Map<string, Promise<void>>();
+  const notifyFork = () => get().showToast(i18n.t("nav.creatingBranch"), { sound: false });
 
   const refreshSessionList = createRefreshCoordinator(async () => {
     const result = await api.listSessions();
@@ -571,6 +574,7 @@ export function createSessionSlice({
         const historyWindow = detail.session
           ? {
               messageStart: detail.session.messageStart ?? 0,
+              ...(detail.session.messageEnd === undefined ? {} : { messageEnd: detail.session.messageEnd }),
               hasMoreBefore: detail.session.hasMoreBefore === true,
               contentLimited: true,
             }
@@ -759,7 +763,7 @@ export function createSessionSlice({
       }));
     },
 
-    forkSession: async (id) => {
+    forkSession: async (id) => runTranscriptActionOnce(pendingForks, JSON.stringify([id]), async () => {
       const intent = runtime.beginNavigationIntent();
       const state = get();
       if (!id || state.runningSessions[id]) return;
@@ -794,37 +798,40 @@ export function createSessionSlice({
       commitForkedSession(result.session, {
         activate: runtime.navigationIntentIsCurrent(intent),
       });
-    },
+    }, notifyFork),
 
     forkAssistantMessage: async (messageId) => {
-      const intent = runtime.beginNavigationIntent();
-      // Fork needs only the anchor id: the host reads the canonical prefix.
-      // Hydrating the source here would overwrite its concurrently streaming tail.
-      const state = get();
-      const sessionId = state.activeSessionId;
-      if (!sessionId || state.selectingSessionId) return;
-      const message = findVisibleAssistantForkAnchor(state, sessionId, messageId);
-      const source = state.sessions.find((session) => session.id === sessionId);
-      if (!message || message.role !== "assistant" || !source) return;
-      if (!sessionAllows(source, "canEditMessages")) return;
+      const key = JSON.stringify([get().activeSessionId, messageId]);
+      return runTranscriptActionOnce(pendingForks, key, async () => {
+        const intent = runtime.beginNavigationIntent();
+        // Fork needs only the anchor id: the host reads the canonical prefix.
+        // Hydrating the source here would overwrite its concurrently streaming tail.
+        const state = get();
+        const sessionId = state.activeSessionId;
+        if (!sessionId || state.selectingSessionId) return;
+        const message = findVisibleAssistantForkAnchor(state, sessionId, messageId);
+        const source = state.sessions.find((session) => session.id === sessionId);
+        if (!message || message.role !== "assistant" || !source) return;
+        if (!sessionAllows(source, "canEditMessages")) return;
 
-      try {
-        const sourceTitle = source.title.trim() || i18n.t("chat.untitledTask");
-        const result = await api.forkSession(
-          sessionId,
-          i18n.t("nav.branchTitle", { title: sourceTitle }),
-          messageId,
-        );
-        commitForkedSession(result.session, {
-          activate: runtime.navigationIntentIsCurrent(intent),
-          clearError: true,
-        });
-      } catch (error) {
-        set({
-          error: error instanceof Error ? error.message : String(error),
-          errorCode: (error as { code?: string })?.code ?? null,
-        });
-      }
+        try {
+          const sourceTitle = source.title.trim() || i18n.t("chat.untitledTask");
+          const result = await api.forkSession(
+            sessionId,
+            i18n.t("nav.branchTitle", { title: sourceTitle }),
+            messageId,
+          );
+          commitForkedSession(result.session, {
+            activate: runtime.navigationIntentIsCurrent(intent),
+            clearError: true,
+          });
+        } catch (error) {
+          set({
+            error: error instanceof Error ? error.message : String(error),
+            errorCode: (error as { code?: string })?.code ?? null,
+          });
+        }
+      }, notifyFork);
     },
 
     configureActiveSession: async (config, targetSessionId) => {

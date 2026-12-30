@@ -19,6 +19,7 @@
   border-radius: var(--radius-lg-plus);
   border-bottom-right-radius: var(--radius-xs);
   background: color-mix(in oklab, var(--ds-text-primary) 8%, transparent);
+  box-shadow: var(--ds-bubble-user-shadow);
   padding: 10px 15px;
   color: var(--ds-text-primary);
   font-size: var(--text-base);
@@ -47,7 +48,8 @@
   min-width: var(--ds-main-pane-min-width, 450px);
   flex: 1;
   flex-direction: column;
-  background: var(--ds-bg-primary);
+  background-color: var(--ds-bg-primary);
+  background-image: var(--ds-main-ambient);
   --chat-content-max-width: 760px;
   --chat-composer-max-width: var(--chat-content-max-width);
   --chat-prose-max-width: var(--chat-content-max-width);

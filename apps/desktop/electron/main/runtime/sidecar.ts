@@ -1,10 +1,12 @@
 import type { SessionSkillScopes } from "./session-skill-scopes";
 import { readPrivateSubagentSkill } from "./subagent-private-skills";
 import { userSkillsForSkillFailure } from "./skill-failure-catalog";
-import { IPC, SUBAGENT_SKILL_PREFIX, type AgentEventEnvelope, type ComputerGrantView, type RemoteWorkspace, type UiMessage } from "@pi-desktop/shared";
+import { IPC, SUBAGENT_SKILL_PREFIX, type AgentEventEnvelope, type AgentStatus, type ComputerGrantView, type RemoteWorkspace, type UiMessage } from "@pi-desktop/shared";
+import { reconcileActiveTurns as reconcileRecoveredTurns, settleCrashedTurns } from "./crash-recovery";
 import {
   findSubagentProviderSource,
   modelConfigWithBinding,
+  optionalProviderHeaders,
   loadInstructionChain,
   subagentProviderLookupError,
   classifySidecarCrash,
@@ -32,6 +34,7 @@ import { summarizeToolResult, type Logger } from "../logger";
 import type { ModelsDevCatalog } from "../models-dev-catalog";
 import type { PluginRuntime } from "../plugin-runtime";
 import type { RuntimeState } from "./context";
+import { createEndpointModelResolver } from "./endpoint-model";
 import type { FinishTurn } from "./plans";
 import { formatSkillToolContent, type LoadedSkillDocument } from "../skill-document";
 import { currentSystemProxyRelayUrl } from "../network-proxy";
@@ -135,7 +138,29 @@ export function createSidecarRuntime({
   emitAgentEvent: (envelope: AgentEventEnvelope) => void;
   wireSidecar: (sidecar: AgentSidecar) => void;
   startSidecar: () => Promise<void>;
+  reconcileActiveTurns: () => Promise<void>;
 } {
+  const reconcileActiveTurns = async (): Promise<void> => {
+    const sidecar = runtimeState.sidecar;
+    if (!sidecar) return;
+    await reconcileRecoveredTurns({
+      activeTurns,
+      getStatus: async (sessionId) => {
+        const result = await sidecar.call<{ status?: AgentStatus }>("agent.getStatus", { sessionId });
+        if (runtimeState.sidecar !== sidecar) throw new Error("sidecar changed during status reconciliation");
+        const status = result?.status;
+        if (!status) throw new Error("sidecar did not return an agent status");
+        return { sessionId: status.sessionId, isRunning: status.isRunning };
+      },
+      finishTurn: (sessionId, turnId) => finishTurn(sessionId, "aborted", "HOST_UNAVAILABLE", { turnId }),
+      onStatusError: (sessionId, error) => logger.app("runtime", "warn", "turn status reconciliation failed after restart", {
+        sessionId, data: String(error),
+      }),
+      onSettleError: (sessionId, error) => logger.app("runtime", "warn", "orphaned turn settlement failed after restart", {
+        sessionId, data: String(error),
+      }),
+    });
+  };
   const emitAgentEvent = (envelope: AgentEventEnvelope) => {
     // A terminal event for a turn that no longer owns its session must not clear
     // the current turn's state in Agent Host or the renderer. Persistence is a
@@ -226,6 +251,7 @@ export function createSidecarRuntime({
   const wireSidecar = (s: AgentSidecar) => {
 
   s.onNotification((method, params) => {
+    if (runtimeState.sidecar !== s) return;
     if (method === "native.agent.event") {
       // Native AgentSession already persisted the event to its canonical Pi
       // JSONL. It owns neither the Desktop outbox nor Host queue/turn state.
@@ -244,7 +270,6 @@ export function createSidecarRuntime({
       return;
     }
     if (method === "agent.event") {
-      if (runtimeState.sidecar !== s) return;
       const envelope = params as AgentEventEnvelope;
       observeBackgroundResult?.(envelope);
       subagentContinuations?.observe(s, envelope);
@@ -377,28 +402,30 @@ export function createSidecarRuntime({
     // A sidecar crash closes live approval waiters before the replacement
     // sidecar starts. This prevents an old renderer response from waking a
     // dead runtime and records the durable turn as interrupted.
-    for (const sessionId of [...activeTurns.keys()]) {
-      // Snapshot the turn this cleanup belongs to before the awaits below: the
-      // session can start a new turn while this one is still unwinding, and a
-      // late cleanup must not settle or abort that newer turn.
-      const crashedTurnId = activeTurns.get(sessionId);
-      if (!crashedTurnId) continue;
-      void settleCrashedSession(sessionId, crashedTurnId, crashErrorCode).catch((error: unknown) => {
-        // The crash handler cannot await this and the sidecar is already gone:
-        // log the failure instead of leaving the rejection unhandled.
-        logger.app("runtime", "warn", "crashed-turn settlement failed", {
-          sessionId,
-          data: String(error),
-        });
+    void settleCrashedTurns({
+      activeTurns,
+      settleSession: (sessionId, crashedTurnId) =>
+        settleCrashedSession(sessionId, crashedTurnId, crashErrorCode),
+      onSettleError: (sessionId, error) => logger.app("runtime", "warn", "crashed-turn settlement failed", {
+        sessionId, data: String(error),
+      }),
+      restart: async () => {
+        await Promise.all([...claimedExecutionSessions.keys()].map(async (executionId) => {
+          try {
+            await finishApprovedExecution(executionId, "interrupted", "PLAN_EXECUTION_INTERRUPTED");
+          } catch (error) {
+            logger.app("runtime", "warn", "approved execution recovery failed", {
+              data: { executionId, error: String(error) },
+            });
+          }
+        }));
+        await superviseRestart("sidecar");
+      },
+    }).catch((error: unknown) => {
+      logger.app("runtime", "error", "sidecar recovery orchestration failed", {
+        data: String(error),
       });
-    }
-    for (const [executionId] of claimedExecutionSessions) {
-      void finishApprovedExecution(
-        executionId,
-        "interrupted",
-        "PLAN_EXECUTION_INTERRUPTED",
-      );
-    }
+    });
     logger.app("runtime", "error", "agent sidecar exited unexpectedly", {
       data: {
         exitCode: code,
@@ -413,7 +440,6 @@ export function createSidecarRuntime({
       component: "sidecar",
       restarting: true,
     });
-    void superviseRestart("sidecar");
   });
   };
   const startSidecar = async (): Promise<void> => {
@@ -455,7 +481,7 @@ export function createSidecarRuntime({
     if (!host) return null;
     const res = await host.call<{
       session: { projectPath?: string; worktree?: unknown } | null;
-    }>("session.get", { id: sessionId, messageLimit: 1 });
+    }>("session.getMetadata", { id: sessionId });
     if (res?.session?.worktree) {
       const location = await host.call<{ path?: string }>("worktree.location", { sessionId });
       return location.path?.trim() || null;
@@ -567,7 +593,7 @@ export function createSidecarRuntime({
   s.setVendorAuthResolver(async ({ providerId }) =>
     vendorOAuth.resolveAuth(providerId),
   );
-  s.setSubagentModelResolver(async (key: string) => {
+  s.setSubagentModelResolver(async (key: string, sessionId: string) => {
     const slash = key.indexOf("/");
     if (slash < 1) throw new Error("invalid model key");
     const providerPart = key.slice(0, slash);
@@ -607,6 +633,7 @@ export function createSidecarRuntime({
     if (isVendorAccount) {
       const vendorBinding = await vendorOAuth.bindingFor(provider.id, modelId);
       if (!vendorBinding) throw new Error(`vendor "${provider.name}" does not offer "${modelId}"`);
+      s.addVendorAuthBinding(sessionId, provider.id);
       catalogModelConfig =
         vendorBinding.modelConfig ?? catalogModelConfigFor(modelsDevCatalog, {
           providerId: provider.id,
@@ -624,11 +651,16 @@ export function createSidecarRuntime({
         modelId,
       });
     }
-    const { modelConfig, capabilities } = effectiveSubagentModelConfig(
+    const effective = effectiveSubagentModelConfig(
       provider,
       modelId,
       catalogModelConfig,
+      { deferContextPercent: !isVendorAccount },
     );
+    const { capabilities } = effective;
+    const modelConfig = effective.modelConfig && !isVendorAccount
+      ? await createEndpointModelResolver(runtimeState, logger).resolveEndpointModel({ ...provider, apiKey }, modelId, effective.modelConfig, binding)
+      : effective.modelConfig;
 
     return {
       id: provider.id,
@@ -637,7 +669,10 @@ export function createSidecarRuntime({
       modelId,
       apiKey,
       ...(provider.authKind ? { authKind: provider.authKind } : {}),
-      ...(provider.apiStyle ? { apiStyle: provider.apiStyle } : {}),
+      apiStyle: modelConfig?.magpieTransport?.apiStyle ?? provider.apiStyle,
+      ...optionalProviderHeaders(provider.headers),
+      maxConcurrentRequests: provider.maxConcurrentRequests,
+      updatedAt: provider.updatedAt,
       supportsReasoning: capabilities.supportsReasoning,
       supportedThinkingLevels: [...capabilities.supportedThinkingLevels],
       ...(modelConfig ? { modelConfig } : {}),
@@ -806,5 +841,5 @@ export function createSidecarRuntime({
   logger.app("runtime", "info", "agent sidecar configured");
   subagentContinuations?.wake();
   };
-  return { emitAgentEvent, wireSidecar, startSidecar };
+  return { emitAgentEvent, wireSidecar, startSidecar, reconcileActiveTurns };
 }

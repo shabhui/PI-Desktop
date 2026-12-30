@@ -1,3 +1,5 @@
+import { APP_VERSION } from "@pi-desktop/shared";
+
 /**
  * Renderer startup watchdog.
  *
@@ -125,7 +127,7 @@ export function buildStartupDiagnostics(input: StartupDiagnosticsInput): string 
     `waited: ${seconds}s`,
     `platform: ${input.platform}`,
     `locale: ${input.locale ?? "unknown"}`,
-    `app version: ${input.appVersion ?? "unknown"}`,
+    `app version: ${input.appVersion ?? APP_VERSION}`,
     `last startup error: ${input.error ?? "none"}`,
     `reported down: ${
       input.downComponent

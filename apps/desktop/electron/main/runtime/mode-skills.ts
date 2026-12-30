@@ -455,10 +455,7 @@ export function createModeSkillRuntime(deps: {
     if (!host) {
       throw modeSkillError("HOST_UNAVAILABLE", "mode skills need the host to resolve a session mode");
     }
-    const detail = await host.call<{ session?: { mode?: string } | null }>("session.get", {
-      id: sessionId,
-      messageLimit: 1,
-    });
+    const detail = await host.call<{ session?: { mode?: string } | null }>("session.getMetadata", { id: sessionId });
     const mode = detail?.session?.mode;
     if (typeof mode !== "string" || !mode) {
       throw modeSkillError("MODE_NOT_FOUND", `Session "${sessionId}" has no mode`);

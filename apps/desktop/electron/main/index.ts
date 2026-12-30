@@ -59,6 +59,7 @@ import { hasSingleInstanceLock, isDevelopmentBuild } from "./installation";
 import { getStorageBootstrap } from "./storage/bootstrap";
 import { createPlanUiProbe } from "./plan-ui-probe";
 import { registerIpcHandlers } from "./ipc/register";
+import { createScheduledPrompt } from "./ipc/scheduled-ipc";
 import { createVoiceService } from "./voice-service";
 import { MicrophoneLeaseRegistry } from "./live-voice/microphone-lease";
 import { createLiveCallService } from "./live-voice/runtime";
@@ -74,6 +75,7 @@ import { createForegroundCacheWarming } from "./runtime/foreground-cache-warming
 import { createComputerCursorOverlay } from "./computer-use/cursor-overlay";
 import { createEventPersistence } from "./runtime/event-persistence";
 import { createPlanRuntime } from "./runtime/plans";
+import { createSessionStopDispatcher } from "./runtime/scheduled-runner";
 import { createModeServices } from "./runtime/mode-services";
 import { createExpertServices, type ExpertServices } from "./experts";
 import { GOAL_RESUME_CONTENT, createGoalResumptions } from "./runtime/goal-resumptions";
@@ -396,7 +398,7 @@ const {
   enrichProvider,
   enrichProviderList,
   sessionCapabilityContext,
-  enrichSession,
+  enrichSession, enrichSessions,
   normalizeSettings,
   validateSettingsWrite,
   normalizeThinkingLevel,
@@ -646,6 +648,7 @@ const pendingExecutionFinishes = new Map<
 const inFlightExecutionFinishes = new Set<string>();
 /** sessionId → turnId → scheduled task_run id awaiting completion. */
 const scheduledRunsBySession = new Map<string, Map<string, string>>();
+let dispatchOnSessionStop: ReturnType<typeof createSessionStopDispatcher> | undefined;
 /** Preserve tool metadata until the result is persisted at tool_end. Subagent
  * calls also carry their attribution, which is what lets a permission request
  * name the delegate that asked (ADR 0062). */
@@ -802,6 +805,7 @@ const planRuntime = createPlanRuntime({
     }
   },
   onTurnEnded: (sessionId, turnId, end) => modeServices.runs.settleTurn(sessionId, turnId, end),
+  onSessionStopped: async (sessionId, turnId) => dispatchOnSessionStop?.(sessionId, turnId),
   onTurnStarted: (sessionId, turnId) => expertServices?.instances.markTurnStarted(sessionId, turnId),
   onTurnFinalized: (sessionId, turnId) => expertServices?.instances.markTurnEnded(sessionId, turnId),
   hasPendingBackgroundWork,
@@ -940,6 +944,7 @@ runtimeLifecycle = createRuntimeLifecycle({
     await startSidecar();
     foregroundCacheWarming.sync();
   },
+  reconcileAgentTurns: () => sidecarRuntime.reconcileActiveTurns(),
   drainApprovedPlanExecutions,
   applyNetworkProxyFromAppSettings,
   plugins,
@@ -1020,7 +1025,7 @@ const localApps: LocalAppCatalog = {
 };
 
 function registerIpc() {
-  return registerIpcHandlers({
+  const invoke = registerIpcHandlers({
     modeServices,
     restartForStorage: () => {
       // The job is saved; let the caller, which may be another device, hear so first.
@@ -1069,7 +1074,7 @@ function registerIpc() {
     localApps,
     speech,
     sessionCapabilityContext,
-    enrichSession,
+    enrichSession, enrichSessions,
     acquireSessionOperation,
     beginTranscriptRewrite: eventPersistence.beginTranscriptRewrite,
     forgetTranscriptRewriteHistory: sessionCoordination.forgetTranscriptRewriteHistory,
@@ -1155,6 +1160,17 @@ function registerIpc() {
     liveVoiceWidget,
     expertServices,
   });
+  dispatchOnSessionStop = createSessionStopDispatcher({
+    getHost,
+    isQuitting: () => mainState.quitting,
+    isSessionBusy: (sessionId) => isSessionBusy(sessionId) || !!mainState.agentHostBridge?.queue.list(sessionId).length ||
+      !!mainState.agentHostBridge?.requests.active(sessionId)?.length,
+    waitForTurnSettlement: sessionCoordination.waitForTurnSettlement,
+    runs: scheduledRunsBySession,
+    prompt: createScheduledPrompt(invoke),
+    report: (error) => logger.app("runtime", "warn", "session-stop task failed", { data: String(error) }),
+  });
+  return invoke;
 }
 
 // Default hardening for every web contents Electron creates.

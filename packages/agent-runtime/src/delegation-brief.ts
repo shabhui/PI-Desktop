@@ -4,6 +4,8 @@ import type { RuntimeHost } from "./host-client.js";
 export const USER_REQUEST_TAG = "user_request";
 export const COORDINATOR_CONTEXT_TAG = "coordinator_context";
 export const MAX_DELEGATE_BRIEF_CHARS = 60_000;
+export const MAX_DELEGATE_ACCEPTANCE_ITEMS = 8;
+export const MAX_DELEGATE_ACCEPTANCE_CHARS = 400;
 
 /** Choose a delimiter absent from both inputs instead of escaping, trimming,
  * or normalizing the user's words. The usual tags need no suffix. */
@@ -22,10 +24,23 @@ function frame(tag: string, body: string): string {
 }
 
 /** The runtime, not the coordinator, owns the outer framing. */
-export function composeDelegateBrief({ task, userRequest }: { task: string; userRequest?: string }): string {
-  const suffix = framingSuffix(task, userRequest ?? "");
-  if (userRequest === undefined && !suffix && !/<\/?user_request:\d+>/.test(task)) return task;
-  const context = frame(COORDINATOR_CONTEXT_TAG + suffix, task);
+export function composeDelegateBrief({ task, userRequest, acceptance }: {
+  task: string;
+  userRequest?: string;
+  acceptance?: unknown;
+}): string {
+  const criteria = Array.isArray(acceptance)
+    ? acceptance.slice(0, MAX_DELEGATE_ACCEPTANCE_ITEMS)
+        .flatMap((item) => typeof item === "string" && item.trim()
+          ? [item.trim().slice(0, MAX_DELEGATE_ACCEPTANCE_CHARS)]
+          : [])
+    : [];
+  const body = criteria.length
+    ? `${task}\n\nAcceptance criteria (report evidence, unverified checks, or blockers for each):\n${criteria.map((item) => `- ${item}`).join("\n")}`
+    : task;
+  const suffix = framingSuffix(body, userRequest ?? "");
+  if (userRequest === undefined && !suffix && !/<\/?user_request:\d+>/.test(body)) return body;
+  const context = frame(COORDINATOR_CONTEXT_TAG + suffix, body);
   return userRequest === undefined ? context : `${frame(USER_REQUEST_TAG + suffix, userRequest)}\n\n${context}`;
 }
 

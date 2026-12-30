@@ -10,6 +10,7 @@ import { useTranslation } from "react-i18next";
 import {
   THINKING_LEVELS,
   bindingDefaultThinkingMenuLevels,
+  formatTokenCount,
   modelMatchesFilter,
   resolveBindingDefaultThinkingLevel,
   sortThinkingLevels,
@@ -45,6 +46,7 @@ export type ModelAdvancedSettingsProps = {
   /** The context window still follows models.dev until the user pins it. */
   followsCatalog: boolean;
   apiStyle?: string;
+  magpieManaged?: boolean;
   busy: boolean;
   imageModelSelected: boolean;
   onImageModelChange?: (id: string, selected: boolean) => void;
@@ -62,6 +64,7 @@ export function ModelAdvancedSettings({
   publishedLevels,
   followsCatalog,
   apiStyle,
+  magpieManaged,
   busy,
   imageModelSelected,
   onImageModelChange,
@@ -71,6 +74,7 @@ export function ModelAdvancedSettings({
   updateBinding,
 }: ModelAdvancedSettingsProps) {
   const { t } = useTranslation();
+  if (magpieManaged && hidden) return <div className="provider-chosen-row-body" id={id} hidden />;
   // The catalog is a baseline, not a capability gate. Always show the
   // canonical ladder so a proxy or newly released model can be configured
   // before models.dev catches up.
@@ -109,7 +113,14 @@ export function ModelAdvancedSettings({
             }
           />
         </label>
-        <div className="provider-chosen-limits">
+        {magpieManaged ? (
+          <div className="provider-chosen-field">
+            <span className="provider-chosen-field-label">{t("settings.contextWindow")} · {t("settings.maxOutput")}</span>
+            <span>{info?.magpieContextWindow
+              ? `Magpie · ${formatTokenCount(info.magpieContextWindow)} · ${formatTokenCount(info.limit?.output)}`
+              : `Magpie · ${t("extensions.subagents.maxTokensDefault")}`}</span>
+          </div>
+        ) : <div className="provider-chosen-limits">
           <TokenLimitField
             label={t("settings.contextWindow")}
             // A catalog window keeps following models.dev until the user
@@ -135,7 +146,7 @@ export function ModelAdvancedSettings({
               })
             }
           />
-        </div>
+        </div>}
       </section>
 
       <section className="provider-advanced-section provider-chosen-thinking">
@@ -253,6 +264,12 @@ export function ModelAdvancedSettings({
             published={publishedDocuments}
             value={binding.supportsDocuments}
             onChange={(next) => updateBinding(binding.id, { supportsDocuments: next })}
+          />
+          <CapabilityToggle
+            label={t("settings.videoInput")}
+            published={info?.modalities?.input.includes("video") ?? false}
+            value={binding.supportsVideo}
+            onChange={(next) => updateBinding(binding.id, { supportsVideo: next })}
           />
           <span className="provider-chosen-capability-item">
             <Checkbox

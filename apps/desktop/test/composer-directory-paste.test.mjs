@@ -21,11 +21,12 @@ function extract(source, name) {
 function harness(native, { files = [], text = "", items = [], paused, sourceSessionId = "source",
   attachmentsAllowed = true, insertSucceeds = true, references = [], selection = { start: 7, end: 7 },
   largePasteAsFile = true, types = ["Files"],
+  failBatchAt = null,
 } = {}) {
   const read = path => readFileSync(new URL(path, import.meta.url), "utf8");
   const editor = read("../src/features/chat/composer/editor.ts");
   const hook = read("../src/features/chat/composer/hooks/useComposerAttachments.ts");
-  const drafts = [], errors = [], writes = [], imported = [], transfers = [], created = [];
+  const drafts = [], errors = [], writes = [], imported = [], transfers = [], retentions = [], created = [];
   const nativeReads = [], textInsertions = [];
   let revision = 0;
   let activeSessionId = sourceSessionId;
@@ -36,7 +37,7 @@ function harness(native, { files = [], text = "", items = [], paused, sourceSess
     draftKey: sourceSessionId ?? "home", largePasteThreshold: 1000, largePasteAsFile,
     ref: { current: element }, valueRef: { current: element.textContent },
     previousWorkspacePathRef: { current: "/synthetic/project" },
-    snapshotReferences: () => [], invalidateComposerTransforms() {},
+    snapshotReferences: () => references, invalidateComposerTransforms() {},
     applyEditorDraft: (text, references) => drafts.push({ text, references }),
     showToast(message, options) { if (options?.variant === "error") errors.push(message); },
     t: key => key,
@@ -44,7 +45,7 @@ function harness(native, { files = [], text = "", items = [], paused, sourceSess
   let sequence = 0;
   const environment = {
     copied: { current: null },
-    module: { exports: {} }, Array, TextEncoder, crypto, FILE_LINES_CLIPBOARD_TYPE,
+    module: { exports: {} }, Array, TextEncoder, crypto, setTimeout, FILE_LINES_CLIPBOARD_TYPE,
     context: () => context, ...context, draft: context, isInputBlocked: false,
     setPasting() {}, readEditorValue: editor => editor.textContent,
     editorSelectionRange: () => selection,
@@ -59,9 +60,16 @@ function harness(native, { files = [], text = "", items = [], paused, sourceSess
         assert.equal(reference, true);
         return { files: [{ path: "/synthetic/original/notes.txt", name: "notes.txt", kind: "file", size: 67108865, localReference: "selection-id" }] };
       },
-      pasteFiles: async (_session, payload) => {
+      pasteFiles: async (_session, payload, retain) => {
         transfers.push(payload);
-        return { files: payload.map(file => ({ path: "/synthetic/scratch/" + file.name, name: file.name, kind: "file", mimeType: file.mimeType })) };
+        retentions.push(retain);
+        if (failBatchAt !== null && transfers.length === failBatchAt) throw new Error("paste batch failed");
+        return { files: payload.map((file, index) => ({
+          path: "pi-draft:" + (transfers.length - 1) + "-" + index,
+          name: file.name,
+          kind: "file",
+          mimeType: file.mimeType,
+        })) };
       },
     },
     nextChipToken: () => String.fromCodePoint(0xe001 + sequence++),
@@ -78,11 +86,20 @@ function harness(native, { files = [], text = "", items = [], paused, sourceSess
   };
   const code = ["clipboardFiles", "preferClipboardText", "normalizeClipboardLineEndings"].map(name => extract(editor, name)).join("\n")
     + "\n" + extract(read("../src/lib/composer-draft-cache.ts"), "isDraftAttachmentPath")
+    + "\nconst MAX_PASTED_FILES = " + extract(hook, "MAX_PASTED_FILES") + ";"
+    + "\nconst MAX_PASTED_FILE_BYTES = " + extract(hook, "MAX_PASTED_FILE_BYTES") + ";"
+    + "\nconst MAX_PASTED_TOTAL_BYTES = " + extract(hook, "MAX_PASTED_TOTAL_BYTES") + ";"
+    + "\nconst PASTE_BATCH_FILE_LIMIT = " + extract(hook, "PASTE_BATCH_FILE_LIMIT") + ";"
+    + "\nconst PASTE_BATCH_BYTE_LIMIT = " + extract(hook, "PASTE_BATCH_BYTE_LIMIT") + ";"
     + "\n" + extract(hook, "retainedDraftFiles")
+    + "\n" + extract(hook, "yieldComposerTask")
+    + "\n" + extract(hook, "assertPastedFilesWithinLimits")
+    + "\n" + extract(hook, "readFilePayloadsBounded")
+    + "\n" + extract(hook, "pasteFilesInBoundedBatches")
     + "\nmodule.exports = " + extract(hook, "pasteClipboardFiles");
   vm.runInNewContext(ts.transpileModule(code, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, environment);
   return {
-    drafts, errors, writes, imported, transfers, created, nativeReads, textInsertions,
+    drafts, errors, writes, imported, transfers, retentions, created, nativeReads, textInsertions,
     edit(text) { element.textContent = text; revision++; },
     switchSession() { activeSessionId = "other"; },
     switchProject() { workspacePath = "/synthetic/other-project"; },
@@ -269,4 +286,89 @@ test("remote-workspace clipboard files keep their existing attachment flow", asy
   const run = harness(null, { files: [new File(["notes"], "notes.txt", { type: "text/plain" })], largePasteAsFile: false });
   await run.paste();
   assert.equal(run.transfers.length, 1);
+});
+
+test("many pasted images are read and sent in bounded batches in order", async () => {
+  const files = Array.from({ length: 9 }, (_, index) => new File([String(index)], "shot-" + index + ".png", { type: "image/png" }));
+  const run = harness(null, { files });
+  await run.paste();
+  assert.deepEqual(Array.from(run.transfers, batch => Array.from(batch, file => file.name)), [
+    ["shot-0.png", "shot-1.png", "shot-2.png", "shot-3.png"],
+    ["shot-4.png", "shot-5.png", "shot-6.png", "shot-7.png"],
+    ["shot-8.png"],
+  ]);
+  assert.deepEqual(Array.from(run.drafts[0].references, reference => reference.name),
+    files.map(file => file.name));
+  assert.deepEqual(run.errors, []);
+});
+
+test("the byte budget splits batches and allows one larger file on its own", async () => {
+  const half = new File([new Uint8Array(8 * 1024 * 1024)], "half.png", { type: "image/png" });
+  const small = new File(["x"], "small.png", { type: "image/png" });
+  const large = new File([half, half, small], "large.png", { type: "image/png" });
+  const run = harness(null, { files: [half, half, small, large, small] });
+  await run.paste();
+  assert.deepEqual(Array.from(run.transfers, batch => Array.from(batch, file => file.name)), [
+    ["half.png", "half.png"], ["small.png"], ["large.png"], ["small.png"],
+  ]);
+  assert.deepEqual(run.errors, []);
+});
+
+test("inconsistent file bytes cannot bypass the paste size preflight", async () => {
+  const changed = new File(["x"], "changed.png", { type: "image/png" });
+  changed.arrayBuffer = async () => new ArrayBuffer(2);
+  const run = harness(null, { files: [changed] });
+  await run.paste();
+  assert.deepEqual(run.transfers, []);
+  assert.deepEqual(run.drafts, []);
+  assert.deepEqual(run.errors, ["chat.attachmentReadChanged"]);
+});
+
+test("pasted batches pass retained draft keys forward so earlier chips survive", async () => {
+  const retained = { path: "pi-draft:existing", name: "existing.png" };
+  const files = Array.from({ length: 5 }, (_, index) => new File([String(index)], "shot-" + index + ".png", { type: "image/png" }));
+  const run = harness(null, { files, sourceSessionId: null, references: [retained] });
+  await run.paste();
+  assert.deepEqual(Array.from(run.retentions[0]), ["pi-draft:existing"]);
+  assert.deepEqual(Array.from(run.retentions[1]).slice(0, 1), ["pi-draft:existing"]);
+  assert.match(run.retentions[1][1], /^pi-draft:/);
+  assert.equal(run.retentions[1].length, 5);
+});
+
+test("a failed paste batch stops the remaining batches and reports one error", async () => {
+  const files = Array.from({ length: 5 }, (_, index) => new File([String(index)], "shot-" + index + ".png", { type: "image/png" }));
+  const run = harness(null, { files, failBatchAt: 1 });
+  await run.paste();
+  assert.equal(run.transfers.length, 1);
+  assert.deepEqual(run.errors, ["paste batch failed"]);
+  assert.equal(run.drafts.length, 0);
+});
+
+test("oversized pasted batches are rejected before any IPC call", async () => {
+  const tooMany = Array.from({ length: 21 }, (_, index) => new File(["x"], "shot-" + index + ".png", { type: "image/png" }));
+  const many = harness(null, { files: tooMany });
+  await many.paste();
+  assert.deepEqual(many.errors, ["chat.attachmentCountLimit"]);
+  assert.deepEqual(many.transfers, []);
+
+  const draft = harness(null, { files: tooMany.slice(1), sourceSessionId: null,
+    references: [{ path: "pi-draft:existing", name: "existing.png" }] });
+  await draft.paste();
+  assert.deepEqual(draft.errors, ["chat.attachmentCountLimit"]);
+  assert.deepEqual(draft.transfers, []);
+
+  const big = new File(["x"], "huge.png", { type: "image/png" });
+  Object.defineProperty(big, "size", { value: 64 * 1024 * 1024 + 1 });
+  const oversized = harness(null, { files: [big] });
+  await oversized.paste();
+  assert.deepEqual(oversized.errors, ["chat.attachmentFileSizeLimit"]);
+  assert.deepEqual(oversized.transfers, []);
+
+  const half = new File(["x"], "half.png", { type: "image/png" });
+  Object.defineProperty(half, "size", { value: 64 * 1024 * 1024 });
+  half.arrayBuffer = () => assert.fail("the total must be checked before reading bytes");
+  const combined = harness(null, { files: [half, half, tooMany[0]] });
+  await combined.paste();
+  assert.deepEqual(combined.errors, ["chat.attachmentTotalSizeLimit"]);
+  assert.deepEqual(combined.transfers, []);
 });

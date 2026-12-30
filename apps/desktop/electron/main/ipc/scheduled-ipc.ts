@@ -1,7 +1,7 @@
 import { IPC } from "@pi-desktop/shared";
 import type { HostProcess } from "../host-process";
 import type { IpcRegistrar } from "./types";
-import { claimLegacyScheduledRun, executeScheduledTask, type ScheduledRunsBySession } from "../runtime/scheduled-runner";
+import { claimLegacyScheduledRun, executeScheduledTask, type ScheduledPrompt, type ScheduledRunsBySession } from "../runtime/scheduled-runner";
 import { markAutomationRequest } from "../runtime/user-message-provenance";
 
 export type ScheduledIpcDependencies = {
@@ -11,6 +11,17 @@ export type ScheduledIpcDependencies = {
   invoke: (channel: string, args: readonly unknown[]) => Promise<unknown>;
   isQuitting: () => boolean;
 };
+
+export function createScheduledPrompt(invoke: ScheduledIpcDependencies["invoke"]): ScheduledPrompt {
+  return (sessionId, content, permissionMode, runId) => {
+    const request = {
+      sessionId, content, scheduledRunId: runId,
+      ...(permissionMode === "ask" || permissionMode === "accept-edits" || permissionMode === "auto" ? { permissionMode } : {}),
+    };
+    markAutomationRequest(request);
+    return invoke(IPC.invoke.agentPrompt, [request]);
+  };
+}
 
 export function registerScheduledIpc({
   registrar,
@@ -47,15 +58,7 @@ export function registerScheduledIpc({
     return executeScheduledTask({
       host, id, automatic, runs: scheduledRunsBySession,
       isCurrent: () => !isQuitting() && getHost() === host,
-      prompt: (sessionId, content, permissionMode, runId) => {
-        const request = {
-          sessionId, content, scheduledRunId: runId,
-          ...(permissionMode === "ask" || permissionMode === "accept-edits" || permissionMode === "auto" ? { permissionMode } : {}),
-        };
-        // Main-trusted, like the control gateway's automation prompt.
-        markAutomationRequest(request);
-        return invoke(IPC.invoke.agentPrompt, [request]);
-      },
+      prompt: createScheduledPrompt(invoke),
     });
   });
   const handle = (channel: string, fn: (...args: any[]) => Promise<any>) => {

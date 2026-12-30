@@ -24,6 +24,7 @@ export const API_STYLE_LABEL_KEYS: Record<CatalogApiStyle, string> = {
   openai_codex_responses: "settings.apiStyleCodexResponses",
   pi_messages: "settings.apiStylePiMessages",
   opencode_go: "settings.apiStyleOpenCodeGo",
+  hajimi_gemini: "settings.apiStyleHajimiGemini",
 };
 
 export function needsCustomApiStyleChoice(

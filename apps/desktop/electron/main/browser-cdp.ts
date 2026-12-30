@@ -1,4 +1,9 @@
 import type { WebContents } from "electron";
+import {
+  BROWSER_SCREENSHOT_DEADLINE_MS, SCREENSHOT_MAX_WIDTH, SCREENSHOT_MAX_HEIGHT,
+  SCREENSHOT_MAX_CSS_DIMENSION, inspectScreenshotJpeg, validatedJpeg, withBrowserScreenshotDeadline,
+} from "./browser-screenshot";
+
 /** Chrome DevTools Protocol revision attached to the work-panel guest. */
 export const BROWSER_CDP_PROTOCOL = "1.3";
 
@@ -37,8 +42,6 @@ export const BROWSER_CDP_ALLOWLIST = new Set([
 
 const MAX_EVALUATE_CHARS = 64 * 1024;
 const MAX_CONSOLE_MESSAGES = 100;
-const SCREENSHOT_MAX_WIDTH = 1280;
-const SCREENSHOT_MAX_HEIGHT = 2048;
 
 /** Largest scale (at most 1) that keeps a CSS-pixel area inside the screenshot limits once rendered at `ratio`. */
 function screenshotScale(width: number, height: number, ratio: number): number {
@@ -307,72 +310,61 @@ export class BrowserCdp {
   async screenshot(
     wc: WebContents,
     input: { fullPage?: boolean } = {},
+    deadline = Date.now() + BROWSER_SCREENSHOT_DEADLINE_MS,
   ): Promise<{ mimeType: string; data: string }> {
-    await this.attach(wc);
-    const metrics = (await wc.debugger.sendCommand("Page.getLayoutMetrics")) as {
-      contentSize?: { width?: number; height?: number };
-      cssContentSize?: { width?: number; height?: number };
-      cssVisualViewport?: { pageX?: number; pageY?: number; clientWidth?: number; clientHeight?: number };
+    await withBrowserScreenshotDeadline(() => this.attach(wc), deadline, "CDP attach");
+    const metrics = (await withBrowserScreenshotDeadline(
+      () => wc.debugger.sendCommand("Page.getLayoutMetrics"), deadline, "layout measurement",
+    )) as {
+      contentSize?: { width?: unknown; height?: unknown };
+      cssContentSize?: { width?: unknown; height?: unknown };
+      cssVisualViewport?: { pageX?: unknown; pageY?: unknown; clientWidth?: unknown; clientHeight?: unknown };
+      cssLayoutViewport?: { pageX?: unknown; pageY?: unknown; clientWidth?: unknown; clientHeight?: unknown };
     };
-    // A viewport capture uses Chromium's visible viewport directly. Supplying
-    // a CSS clip here is unsafe: page zoom changes the clip coordinate space.
-    const ratio = await this.devicePixelRatio(wc);
-    let clip: { x: number; y: number; width: number; height: number; scale: number } | undefined;
-    if (input.fullPage) {
-      const size = metrics.cssContentSize ?? metrics.contentSize ?? { width: 0, height: 0 };
-      const width = Math.max(1, Number(size.width) || 1);
-      const height = Math.max(1, Number(size.height) || 1);
-      clip = { x: 0, y: 0, width, height, scale: screenshotScale(width, height, ratio) };
+    const scaleResult = (await withBrowserScreenshotDeadline(
+      () => wc.debugger.sendCommand("Runtime.evaluate", { expression: "window.devicePixelRatio", returnByValue: true }),
+      deadline, "device scale measurement",
+    )) as { result?: { value?: unknown } };
+    const deviceScale = scaleResult.result?.value;
+    if (typeof deviceScale !== "number" || !Number.isFinite(deviceScale) || deviceScale <= 0 || deviceScale > 16) {
+      throw new Error("screenshot layout has an invalid device pixel ratio");
     }
-    const result = (await wc.debugger.sendCommand("Page.captureScreenshot", {
-      format: "jpeg",
-      quality: 70,
-      ...(clip ? { clip, captureBeyondViewport: true } : {}),
-    })) as { data?: string };
-    if (typeof result?.data !== "string" || !result.data) {
-      throw new Error("screenshot produced no data");
+    const viewport = metrics.cssVisualViewport ?? metrics.cssLayoutViewport;
+    const content = metrics.cssContentSize ?? metrics.contentSize;
+    const width = input.fullPage ? content?.width : viewport?.clientWidth;
+    const height = input.fullPage ? content?.height : viewport?.clientHeight;
+    if (typeof width !== "number" || !Number.isFinite(width) || width < 1 || width > SCREENSHOT_MAX_CSS_DIMENSION ||
+        typeof height !== "number" || !Number.isFinite(height) || height < 1 || height > SCREENSHOT_MAX_CSS_DIMENSION) {
+      throw new Error("screenshot layout dimensions are missing or exceed the capture limit");
     }
-    const { nativeImage } = await import("electron");
-    if (!nativeImage) {
-      if (process.versions.electron) {
-        throw new Error("screenshot image normalization is unavailable in Electron");
+    const clip = input.fullPage ? { x: 0, y: 0, width, height,
+      scale: screenshotScale(width, height, deviceScale) } : undefined;
+    const result = await withBrowserScreenshotDeadline(
+      () => wc.debugger.sendCommand("Page.captureScreenshot", {
+        format: "jpeg", quality: 70, ...(clip ? { clip, captureBeyondViewport: true } : {}),
+      }), deadline, "pixel capture",
+    ) as { data?: unknown };
+    const jpeg = inspectScreenshotJpeg(result?.data);
+    if (jpeg.width <= SCREENSHOT_MAX_WIDTH && jpeg.height <= SCREENSHOT_MAX_HEIGHT) {
+      return { mimeType: "image/jpeg", data: jpeg.data };
+    }
+    // A zoomed viewport uses Chromium's visible region, not a CSS-space clip.
+    // Normalize actual, bounded JPEG dimensions even when the page misreports DPR.
+    return withBrowserScreenshotDeadline(async () => {
+      const { nativeImage } = await import("electron");
+      if (!nativeImage) throw new Error("screenshot image normalization is unavailable");
+      const image = nativeImage.createFromBuffer(Buffer.from(jpeg.data, "base64"));
+      const actual = image.getSize();
+      if (actual.width !== jpeg.width || actual.height !== jpeg.height) {
+        throw new Error("screenshot JPEG could not be decoded at its declared dimensions");
       }
-      return { mimeType: "image/jpeg", data: result.data };
-    }
-    const image = nativeImage.createFromBuffer(Buffer.from(result.data, "base64"));
-    const size = image.getSize();
-    if (size.width < 1 || size.height < 1) {
-      throw new Error("screenshot produced an invalid image");
-    }
-    if (size.width <= SCREENSHOT_MAX_WIDTH && size.height <= SCREENSHOT_MAX_HEIGHT) {
-      return { mimeType: "image/jpeg", data: result.data };
-    }
-    const scale = Math.min(
-      SCREENSHOT_MAX_WIDTH / size.width,
-      SCREENSHOT_MAX_HEIGHT / size.height,
-    );
-    const resized = image.resize({
-      width: Math.max(1, Math.floor(size.width * scale)),
-      height: Math.max(1, Math.floor(size.height * scale)),
-    });
-    const resizedSize = resized.getSize();
-    if (resizedSize.width > SCREENSHOT_MAX_WIDTH || resizedSize.height > SCREENSHOT_MAX_HEIGHT) {
-      throw new Error("screenshot could not be resized to provider-safe dimensions");
-    }
-    return { mimeType: "image/jpeg", data: resized.toJPEG(70).toString("base64") };
-  }
-
-  private async devicePixelRatio(wc: WebContents): Promise<number> {
-    try {
-      const evaluated = (await wc.debugger.sendCommand("Runtime.evaluate", {
-        expression: "window.devicePixelRatio",
-        returnByValue: true,
-      })) as { result?: { value?: unknown } };
-      const value = Number(evaluated?.result?.value);
-      return Number.isFinite(value) && value > 0 ? value : 1;
-    } catch {
-      return 1;
-    }
+      const factor = screenshotScale(actual.width, actual.height, 1);
+      const resized = image.resize({
+        width: Math.max(1, Math.floor(actual.width * factor)),
+        height: Math.max(1, Math.floor(actual.height * factor)),
+      });
+      return { mimeType: "image/jpeg", data: validatedJpeg(resized.toJPEG(70).toString("base64")) };
+    }, deadline, "image normalization");
   }
 
   async click(wc: WebContents, uid: string): Promise<void> {

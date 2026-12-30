@@ -60,9 +60,6 @@ test("a topology node opens a real subagent tab in the work panel", () => {
   assert.match(tabsSource, /tab\.kind === "subagent"\)/);
   // Retained runtime state must survive the session-switch sanitizer.
   assert.match(tabsSource, /export function subagentTabDisplayLabels\(/);
-  assert.match(tabsSource, /tab\.kind === "subagent"\)/);
-  // Retained runtime state must survive the session-switch sanitizer.
-  assert.match(tabsSource, /export function subagentTabDisplayLabels\(/);
 });
 
 test("the work panel renders the delegation tab like every other resource", () => {
@@ -84,19 +81,31 @@ test("the work panel renders the delegation tab like every other resource", () =
   assert.doesNotMatch(appSource, /subagentPanelOpen/);
 });
 
-test("the delegation tab renders a message list with a read-only composer", () => {
+test("the delegation tab uses the idle parent send path for settled follow-ups", () => {
   assert.match(tabSource, /data-testid="subagent-transcript-tab"/);
   assert.match(tabSource, /buildSubagentTranscript\(messages, delegationId\)/);
   assert.match(tabSource, /className="message-row user"/);
   assert.match(tabSource, /<CollapsibleUserText messageId=\{call\.id\}/);
   assert.match(tabSource, /<AssistantTurnBody[\s\S]*entry=\{reply\}/);
   assert.match(tabSource, /<TranscriptSearchContext.Provider value=\{searchTarget\}>/);
-  assert.match(tabSource, /className="composer-shell"/);
-  assert.match(tabSource, /t\("panel\.subagentReadOnly"\)/);
+  assert.match(tabSource, /<Textarea/);
+  assert.match(tabSource, /disabled=\{!canResume \|\| submitting\}/);
+  assert.match(tabSource, /rows=\{2\}/);
+  assert.match(tabSource, /t\(canResume \? "panel\.subagentContinuePlaceholder" : "panel\.subagentReadOnly"\)/);
+  assert.match(tabSource, /className="subagent-transcript-composer-controls"/);
   assert.match(tabSource, /delegateModelId\(latest\)/);
   assert.match(tabSource, /delegateThinkingLevel\(latest\)/);
   assert.match(tabSource, /delegationIdForMessage\(latest\)/);
-  assert.doesNotMatch(tabSource, /<Textarea|contentEditable|<Composer|aria-haspopup|onSubmit|onSend/);
+  assert.match(tabSource, /stopId \? <SubagentStopButton delegationId=\{stopId\} name=\{agentName\} running compact/);
+  assert.match(workPanelCss, /\.subagent-transcript-composer-controls \{/);
+  // Follow-up ownership stays with the idle parent; unread later history and
+  // non-settled chains cannot accidentally target a stale delegation.
+  assert.match(tabSource, /!parentRunning && !transcript\.hasMoreAfter/);
+  assert.match(tabSource, /latestTurn\?\.status === "completed" \|\| latestTurn\?\.status === "failed" \|\| latestTurn\?\.status === "timed_out"/);
+  assert.match(tabSource, /buildSubagentResumePrompt\(agentName, latestTurn\.delegationId, draft\)/);
+  assert.match(tabSource, /if \(await sendPrompt\(prompt, undefined, sessionId\)\) setDraft\(""\)/);
+  assert.match(tabSource, /onSubmit=\{submitFollowUp\}/);
+  assert.doesNotMatch(tabSource, /api\.(?:send|agent)|createSubagent|dispatchSubagent/);
 });
 
 test("the tab owns one scroll surface and pins to the latest output", () => {
@@ -118,6 +127,7 @@ test("composer copy names the driver and lives in the field, per locale", () => 
     ["zh-CN", chineseCatalogSource],
   ]) {
     assert.match(source, /subagentReadOnly: "/);
+    assert.match(source, /subagentContinuePlaceholder: "/);
     assert.match(source, /tabs: \{[^}]*subagent: "/s);
     assert.doesNotMatch(source, /subagentClose/);
   }

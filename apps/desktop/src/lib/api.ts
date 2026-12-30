@@ -183,6 +183,7 @@ import {
   defaultCommandShellForPlatform,
   IPC,
   isCommandShellId,
+  isSubagentConcurrencyLimit,
   normalizeBuiltinMode,
   normalizeLargePasteThreshold,
   normalizeMode,
@@ -190,7 +191,10 @@ import {
   normalizeNetworkPolicy,
   isValidProviderRetryRules,
   normalizeProviderRetryRules,
+  normalizeModelRequestSettings,
+  validateModelRequestSettings,
   normalizeSidebarModulePreferences,
+  normalizeSubagentConcurrencyLimit,
   DEFAULT_FONT_SCALE,
   TYPOGRAPHY_AXES_VERSION,
   sidebarModulesWriteError,
@@ -452,7 +456,9 @@ export function normalizeSettings(settings: AppSettings): AppSettings {
     // The default mode stays a builtin; user modes are chosen per session.
     defaultMode: normalizeBuiltinMode((settings as { defaultMode?: unknown }).defaultMode),
     providerRetryRules: normalizeProviderRetryRules(settings.providerRetryRules),
+    ...normalizeModelRequestSettings(settings),
     infiniteProviderRetry: settings.infiniteProviderRetry === true,
+    maxSubagentConcurrency: normalizeSubagentConcurrencyLimit(settings.maxSubagentConcurrency),
     jevEnabled: (settings as { jevEnabled?: unknown }).jevEnabled === true,
     codemodeEnabled: (settings as { codemodeEnabled?: unknown }).codemodeEnabled === true,
     defaultCommandShell: isCommandShellId(
@@ -493,6 +499,7 @@ export function normalizeSettings(settings: AppSettings): AppSettings {
 
 export function validateSettingsWrite(settings: AppSettings): AppSettings {
   rejectRetiredSettings(settings);
+  validateModelRequestSettings(settings);
   if (
     settings.thinkingDisplayMode !== undefined &&
     settings.thinkingDisplayMode !== "detailed" &&
@@ -629,6 +636,14 @@ export function validateSettingsWrite(settings: AppSettings): AppSettings {
     !isValidProviderRetryRules(value.providerRetryRules)
   ) {
     throw Object.assign(new Error("providerRetryRules is invalid"), { errorCode: "INVALID_PARAMS" });
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(value, "maxSubagentConcurrency") &&
+    !isSubagentConcurrencyLimit(value.maxSubagentConcurrency)
+  ) {
+    throw Object.assign(new Error("maxSubagentConcurrency must be an integer from 1 to 64"), {
+      errorCode: "INVALID_PARAMS",
+    });
   }
   if (
     Object.prototype.hasOwnProperty.call(value, "jevEnabled") &&
@@ -877,18 +892,24 @@ export const api = {
     invoke<SessionSearchPage>(IPC.invoke.sessionSearch, { query, offset }),
   getSearchContext: (request: SessionSearchContextRequest) =>
     invoke<SessionSearchContext>(IPC.invoke.sessionSearchContext, request),
-  getSession: (id: string, options?: SessionHistoryReadOptions) =>
-    invoke<{ session: SessionDetail | null }>(IPC.invoke.sessionGet, {
-      id,
-      ...(options ?? {}),
-    }).then((result) => ({
-      ...result,
-      session: normalizeSessionDetail(result.session),
-    })),
+  getSession: async (id: string, options?: SessionHistoryReadOptions) => {
+    const read = (request: { id: string } & SessionHistoryReadOptions) =>
+      invoke<{ session: SessionDetail | null }>(IPC.invoke.sessionGet, request);
+    const completeLocal = (!options || !Object.keys(options).length) && !window.piDesktop?.remote &&
+      !id.startsWith("native-pi:") && !isRemoteSession({ id });
+    const result = completeLocal
+      ? await import("./session-action-history").then(({ readSessionActionHistory }) => readSessionActionHistory(id, read))
+      : await read({ id, ...options });
+    return { ...result, session: normalizeSessionDetail(result.session) };
+  },
   listSessionCollaborations: () => invoke<import("@pi-desktop/shared").SessionCollaborationList>(IPC.invoke.sessionCollaborationList),
   getSessionCollaboration: (sessionId: string) => invoke<SessionCollaborationSummary>(IPC.invoke.sessionCollaboration, { sessionId }),
   getSessionUsageCost: (sessionId: string) =>
     invoke<import("@pi-desktop/shared").SessionUsageCost>(IPC.invoke.sessionUsageCost, { sessionId }),
+  getSessionCompactionFocus: (sessionId: string) =>
+    invoke<{ focus: string }>(IPC.invoke.sessionGetCompactionFocus, { sessionId }),
+  setSessionCompactionFocus: (sessionId: string, focus: string) =>
+    invoke<{ focus: string }>(IPC.invoke.sessionSetCompactionFocus, { sessionId, focus }),
   deleteSession: (id: string) => invoke(IPC.invoke.sessionDelete, id),
   getSessionScratchPath: (sessionId: string) =>
     invoke<{ path: string }>(IPC.invoke.sessionGetScratchPath, { sessionId }),
@@ -910,7 +931,7 @@ export const api = {
       projectPath,
     }).then((result) => ({ ...result, session: normalizeSession(result.session) })),
   configureSessionModel: (id: string, config: import("@pi-desktop/shared").SessionModelConfiguration) =>
-    invoke<{ session: SessionSummary; modelSwitch?: import("@pi-desktop/shared").ModelSwitchStatus }>(
+    invoke<{ session: SessionSummary; modelSwitch?: import("@pi-desktop/shared").ModelSwitchStatus; magpieWindow?: import("@pi-desktop/shared").MagpieWindow }>(
       IPC.invoke.sessionConfigureModel, id, config,
     ).then(result => ({ ...result, session: normalizeSession(result.session) })),
   configureSession: (
@@ -1275,6 +1296,7 @@ export const api = {
     thinkingLevel?: ScheduledTask["thinkingLevel"] | null;
     sessionMode?: ScheduledTask["sessionMode"];
     targetSessionId?: string | null;
+    runOnSessionStop?: boolean;
     providerId?: string | null;
     modelId?: string | null;
   }) => invoke<{ task: ScheduledTask }>(IPC.invoke.scheduledCreate, input),
@@ -1337,6 +1359,10 @@ export const api = {
     invoke<AgentStopSubagentsResponse>(IPC.invoke.agentStopSubagents, req),
   stop: (sessionId: string, turnId?: string) =>
     invoke<AgentStopResponse>(IPC.invoke.agentStop, { sessionId, ...(turnId ? { turnId } : {}) }),
+  pause: (sessionId: string, turnId: string) =>
+    invoke<{ requested: boolean }>(IPC.invoke.agentPause, { sessionId, turnId }),
+  continuePausedTurn: (sessionId: string, turnId: string) =>
+    invoke<{ continued: boolean }>(IPC.invoke.agentContinuePausedTurn, { sessionId, turnId }),
   queuePrompt: (req: AgentQueuePushRequest) =>
     invoke<QueuedTurnSummary>(IPC.invoke.agentQueuePush, req),
   listQueuedPrompts: (sessionId: string, attach = false) =>

@@ -23,6 +23,7 @@ const fields = {
   thinkingLevel: nullable(Type.Unsafe<NonNullable<ScheduledTask["thinkingLevel"]>>({ type: "string", maxLength: 64 })),
   sessionMode: Type.Optional(one<NonNullable<ScheduledTask["sessionMode"]>>("perRun", "reuse")),
   targetSessionId: nullable(Id),
+  runOnSessionStop: Type.Optional(Type.Boolean()),
   providerId: nullable(Id),
   modelId: nullable(Text),
 };

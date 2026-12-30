@@ -173,10 +173,14 @@ function pathLeaf(id: string): string {
   return slash >= 0 ? id.slice(slash + 1) : id;
 }
 
+export function modelWireIdKey(id: string): string {
+  return id.trim().toLowerCase();
+}
+
 /** Configured-model identity: compare the complete wire ID, not catalog aliases. */
 export function modelWireIdsEqual(left: string, right: string): boolean {
-  const requested = right.trim().toLowerCase();
-  return requested.length > 0 && left.trim().toLowerCase() === requested;
+  const requested = modelWireIdKey(right);
+  return requested.length > 0 && modelWireIdKey(left) === requested;
 }
 
 /** Compare configured binding IDs without collapsing distinct route paths or variants. */
@@ -261,6 +265,7 @@ export type ModelBinding = {
    * the capability the model actually has rather than switching the encoding.
    */
   supportsDocuments?: boolean | null;
+  supportsVideo?: boolean | null;
   /**
    * Whether this model is available for AI-driven subagent delegation.
    * When true, the model appears in the delegation model catalog so the
@@ -340,6 +345,12 @@ export type ModelInfo = {
   modelId: string;
   displayName: string;
   providerId: string;
+  /** Gateway-advertised transport for this model. Never persisted as a user pin. */
+  magpieApiStyle?: import("../provider-endpoint.js").MagpieApiStyle;
+  /** Effective Magpie route window, including local caps. Not a saved binding. */
+  magpieContextWindow?: number;
+  /** Prevent an older live turn from overwriting a newer discovery. */
+  magpieWindowObservedAt?: number;
   description?: string;
   family?: string;
   attachment?: boolean;

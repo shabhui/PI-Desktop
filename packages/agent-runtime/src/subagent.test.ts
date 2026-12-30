@@ -17,6 +17,7 @@ import {
 } from "./subagent.js";
 import { delegateToolActivation } from "./subagent-extensions.js";
 import type { RuntimeProviderConfig } from "./provider-binding.js";
+import { genericModelConfig } from "./model-capabilities.js";
 import { classifyAgentError } from "./agent-errors.js";
 import { DESKTOP_AGENT_IDENTITY } from "./agent-identity.js";
 import {
@@ -167,10 +168,21 @@ describe("composeSubagentSystemPrompt", () => {
     expect(prompt).toContain('You are the "explorer" subagent');
     expect(prompt).toContain("Read, Glob, Grep");
     expect(prompt).toContain("no tools that change files");
+    expect(prompt).toContain("bounded Read windows");
     expect(prompt).toContain("Find the answer and report it.");
     expect(prompt.indexOf("Find the answer and report it.")).toBeLessThan(
       prompt.indexOf("Follow the project rules."),
     );
+  });
+
+  it("explains how Bash-capable delegates can use Python", () => {
+    const prompt = composeSubagentSystemPrompt({
+      definition: definition({ tools: ["Read", "Bash"] }),
+    });
+
+    expect(prompt).toContain("Python through `Bash`");
+    expect(prompt).toContain("when `python` is available in the selected shell");
+    expect(prompt).toContain("native shell syntax");
   });
 
   it("tells a mutating delegate to stay inside its task", () => {
@@ -205,6 +217,43 @@ describe("composeSubagentSystemPrompt", () => {
 });
 
 describe("SubagentRun event forwarding", () => {
+  it("keeps Read video only in the native child request, never the forwarded or fallback transcript", () => {
+    const video = { type: "image" as const, mimeType: "video/mp4", data: Buffer.from("short clip").toString("base64") };
+    const content = [{ type: "text" as const, text: "clip.mp4" }, video];
+    const initialMessages = [
+      assistantMessage({ content: [{ type: "toolCall", id: "read", name: "Read", arguments: { path: "clip.mp4" } }] }),
+      { role: "toolResult", toolCallId: "read", toolName: "Read", content, isError: false, timestamp: 2 },
+    ] as AgentMessage[];
+    const { run, events } = createRun({
+      initialMessages,
+      provider: { ...provider, apiStyle: "google_generative_ai", modelId: "gemini-3-test",
+        modelConfig: { ...genericModelConfig("gemini-3-test"), modalities: { input: ["text", "video"], output: ["text"] } } },
+    });
+    run.handleEvent({ type: "tool_execution_end", toolCallId: "read", result: { content }, isError: false });
+    expect(events[0]?.event.type).toBe("tool_end");
+    expect(JSON.stringify(events)).not.toContain(video.data);
+    expect(JSON.stringify(events)).toMatch(/video.*omitted/i);
+    expect(JSON.stringify(run.agent.convertToLlm(run.agent.state.messages))).toContain(video.data);
+    const { run: other } = createRun({ initialMessages });
+    expect(JSON.stringify(other.agent.convertToLlm(other.agent.state.messages))).not.toContain(video.data);
+  });
+
+  it("never mistakes the Gemini binary carrier for image support on a restricted child", () => {
+    const image = { type: "image" as const, mimeType: "image/png", data: Buffer.from("ordinary png").toString("base64") };
+    const initialMessages = [{ role: "user", content: [image], timestamp: 1 }] as AgentMessage[];
+    const config = genericModelConfig("gemini-3-test");
+    for (const kind of ["audio", "video", "text"] as const) {
+      const { run } = createRun({
+        initialMessages,
+        provider: { ...provider, apiStyle: "google_generative_ai", modelId: "gemini-3-test",
+          modelConfig: { ...config, modalities: { input: ["text", kind], output: ["text"] } } },
+      });
+      if (kind !== "text") expect(run.agent.state.model?.input).toContain("image");
+      expect(JSON.stringify(run.agent.convertToLlm(run.agent.state.messages))).not.toContain(image.data);
+      expect(JSON.stringify(run.agent.state.messages)).toContain(image.data);
+    }
+  });
+
   it("resumes a malformed-call history without executing its old tools", async () => {
     const { run } = createRun({ initialMessages: [assistantMessage({ content: [
       { type: "text", text: "Retained findings." },

@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, expect, it } from "vitest";
@@ -17,14 +18,14 @@ afterAll(async () => {
   await Promise.all(temps.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
-async function writeFiles(root: string, paths: string[]): Promise<void> {
-  for (let at = 0; at < paths.length; at += 500) {
-    await Promise.all(
-      paths.slice(at, at + 500).map(async (path) => {
-        await mkdir(dirname(join(root, path)), { recursive: true });
-        await writeFile(join(root, path), "x");
-      }),
-    );
+function writeFiles(root: string, paths: string[]): void {
+  // Keep fixture creation synchronous so a timeout cannot race cleanup with pending writes.
+  const files = paths.map((path) => join(root, path));
+  for (const directory of new Set(files.map((file) => dirname(file)))) {
+    mkdirSync(directory, { recursive: true });
+  }
+  for (const file of files) {
+    writeFileSync(file, "x");
   }
 }
 
@@ -36,7 +37,7 @@ async function largeTree(prefix: string): Promise<string> {
     { length: FS_INDEX_MAX_ENTRIES + 100 },
     (_, index) => `Assets/Art/Group${Math.floor(index / 300)}/asset_${index}.png`,
   );
-  await writeFiles(root, [...assets, DEEP_SCRIPT, "node_modules/pkg/FeatureController.cs"]);
+  writeFiles(root, [...assets, DEEP_SCRIPT, "node_modules/pkg/FeatureController.cs"]);
   return root;
 }
 
@@ -85,6 +86,15 @@ it("searches a git repository's full listing and keeps its ignore rules", async 
   const found = await searchWorkspaceFiles(root, "FeatureController");
   expect(found.truncated).toBe(false);
   expect(found.entries.map((entry) => entry.path)).toEqual([DEEP_SCRIPT]);
+});
+
+it("resolves a typed directory prefix without including sibling matches", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-fs-scoped-"));
+  temps.push(root);
+  writeFiles(root, [DEEP_SCRIPT, "Assets/Sibling/FeatureController.cs"]);
+
+  const result = await searchWorkspaceFiles(root, "Assets/_Game/Scripts/Gameplay/Player/Controllers/Feature");
+  expect(result).toEqual({ entries: [{ path: DEEP_SCRIPT, kind: "file" }], truncated: false });
 });
 
 it("returns directories and honors the result limit", async () => {

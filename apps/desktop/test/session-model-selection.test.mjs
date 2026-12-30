@@ -71,6 +71,38 @@ const config = { mode: "agent", providerId: "B", modelId: "B", thinkingLevel: "o
 const selection = { turnId: "turn", version: 1, providerId: "B", modelId: "B", thinkingLevel: "off", state: "queued" };
 const response = { session: { id: "session", ...config }, modelSwitch: selection };
 
+test("live Magpie capacity reaches the composer without opening the menu and ignores superseded routes", async t => {
+  const { resolveContextWindow } = await import("../src/lib/context-usage.ts");
+  const f = fixture();
+  const providerId = "magpie", modelId = "group/back";
+  const provider = { id: providerId, name: "local", baseUrl: "http://127.0.0.1:3425/v1", updatedAt: "v2",
+    models: [modelId, "auto/back"].map(id => ({ id, contextWindow: 1050000 })) };
+  const initial = { modelId, providerId, contextWindow: 1050000, displayName: "Back", source: "user", capabilities: ["text"] };
+  f.set({ providers: [provider], providerModels: { magpie: [initial] }, sessions: [{ ...f.get().sessions[0], providerId, modelId }] });
+  const windowFor = id => resolveContextWindow(providerId, id, f.get().providerModels, [provider]);
+  const route = { providerId, modelId, providerUpdatedAt: "v2", contextWindow: 312000, observedAt: 2 };
+  const publish = (patch = {}, turnId = "turn") => f.events.handleAgentEvent({ sessionId: "session", turnId, ts: 3,
+    event: { type: "status", status: { ...f.get().agentStatuses.session, modelId, currentTurnId: turnId, magpieWindow: { ...route, ...patch } } } });
+  publish();
+  assert.equal(windowFor(modelId), 312000);
+  assert.equal(windowFor("auto/back"), 1050000);
+  assert.equal(initial.contextWindow, 1050000);
+  const prior = f.get().providerModels;
+  publish();
+  publish({ contextWindow: 922000, observedAt: 1 });
+  publish({ contextWindow: 922000, providerUpdatedAt: "v1" });
+  publish({ contextWindow: 922000 }, "old-turn");
+  publish({ contextWindow: 0 });
+  assert.equal(f.get().providerModels, prior);
+  const next = { providerId, modelId: "auto/back", thinkingLevel: "off" };
+  t.mock.method(api, "configureSessionModel", async () => ({ session: { ...f.get().sessions[0], ...next },
+    magpieWindow: { ...route, modelId: next.modelId, contextWindow: 256000, observedAt: 3 } }));
+  await f.slice.configureActiveSession({ mode: "agent", ...next }, "session");
+  assert.equal(windowFor(next.modelId), 256000);
+  assert.equal(windowFor(modelId), 312000);
+  assert.equal(provider.models[0].contextWindow, 1050000);
+});
+
 // Enter at the same store action as Composer, with real store/coordination wiring.
 test("a captured model click saves to its original session after navigation and clears stale deferred model fields", async t => {
   const f = fixture();
@@ -437,7 +469,7 @@ test("terminal policy flush preserves the real model-only IPC commit when a post
   const writes = [];
   const provider = { id: "B", name: "Fixture", authKind: "none" };
   const host = { async call(method, params) {
-    if (method === "session.get") return { session: durable };
+    if (method === "session.getMetadata") return { session: durable };
     if (method === "settings.get") return {};
     if (method === "providers.list") {
       if (durable.modelId === "B") throw new Error("provider catalog unavailable after commit");

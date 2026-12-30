@@ -889,12 +889,15 @@ describe("SubagentScheduler", () => {
     });
     scheduler.sessionDelegations("sess-late").set(record.delegationId, record);
     scheduler.recordSettled("sess-late", record);
-    expect(scheduler.claimDeliveries("sess-late")).toHaveLength(1);
+    const claimed = scheduler.claimDeliveries("sess-late");
+    expect(claimed).toHaveLength(1);
     vi.advanceTimersByTime(5_000);
     expect(scheduler.listPendingDeliveries("sess-late")).toEqual([
       { sessionId: "sess-late", ids: ["d-late"] },
     ]);
     expect(scheduler.ackDeliveries("sess-late", ["d-late"])).toEqual(["d-late"]);
+    // A late AGENT_BUSY reply must not resurrect a report read by TaskWait.
+    scheduler.requeueDeliveries("sess-late", claimed);
     expect(scheduler.listPendingDeliveries("sess-late")).toEqual([]);
     expect(scheduler.hasActiveOrPending("sess-late")).toBe(false);
     expect(record.reportDelivered).toBe(true);

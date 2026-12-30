@@ -165,6 +165,13 @@ test("the diagnostics report states what the renderer already knows", () => {
   assert.match(report, /reported down: host \(HOST_UNAVAILABLE\)/);
 });
 
+test("a 41-second slow-start report uses the packaged version without a backend reply", async () => {
+  const { version } = JSON.parse(await read("../package.json"));
+  const report = buildStartupDiagnostics({ phase: "slow", elapsedMs: 41_000, platform: "win32" });
+  assert.ok(report.includes("waited: 41s"));
+  assert.ok(report.includes("app version: " + version), report);
+});
+
 test("the diagnostics report degrades to explicit unknowns, never to silence", () => {
   const report = buildStartupDiagnostics({
     phase: "slow",
@@ -174,7 +181,7 @@ test("the diagnostics report degrades to explicit unknowns, never to silence", (
 
   assert.match(report, /waited: 30s/);
   assert.match(report, /locale: unknown/);
-  assert.match(report, /app version: unknown/);
+  assert.doesNotMatch(report, /app version: unknown/);
   assert.match(report, /last startup error: none/);
   assert.match(report, /reported down: none/);
   // Nothing the user did not already see: no paths, no session or token data.
@@ -206,8 +213,8 @@ test("the recovery surface stays operable with no backend at all", () => {
   assert.match(recovery, /aria-live="polite">\{copyLabel\}/);
   assert.match(recovery, /startup\.diagnosticsCopied/);
   assert.match(recovery, /startup\.diagnosticsFailed/);
-  // The version read is bounded: a wedged bridge must not hang the action.
-  assert.match(recovery, /Promise\.race\(/);
+  // Copying diagnostics must not wait on a stalled bridge.
+  assert.doesNotMatch(recovery, /api\.getVersion\(/);
 });
 
 test("the shell watches the wait and renders the recovery surface", () => {

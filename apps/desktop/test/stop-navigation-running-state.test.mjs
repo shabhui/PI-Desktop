@@ -6,7 +6,7 @@ const { createTranscriptSlice } = await import("../src/stores/slices/transcript-
 const { createSessionRuntime } = await import("../src/stores/runtime/session-runtime.ts");
 const { api } = await import("../src/lib/api.ts");
 
-test("a Stop hydration finishing after navigation does not stop the visible session", async t => {
+test("a pending retraction finishing after navigation does not stop the visible session", async t => {
   const user = { id: "prompt", role: "user", content: "pending" };
   let state = { activeSessionId: "first", sessions: [{ id: "first" }, { id: "second" }], messages: [user], isRunning: true, runningSessions: { first: true, second: true }, pendingPermissions: {}, retainedTranscripts: {}, sessionHistory: {} };
   const access = { get: () => state, set: patch => { state = { ...state, ...(typeof patch === "function" ? patch(state) : patch) }; } };
@@ -16,12 +16,12 @@ test("a Stop hydration finishing after navigation does not stop the visible sess
   const slice = createTranscriptSlice({ ...access, runtime, flushPendingSessionConfiguration: async () => {} });
   t.mock.method(api, "abort", async () => ({}));
   let release;
-  t.mock.method(api, "getSession", () => new Promise(resolve => { release = resolve; }));
+  t.mock.method(api, "retractPendingSessionPrompt", () => new Promise(resolve => { release = resolve; }));
   const stopping = slice.abort();
   while (!release) await new Promise(resolve => setImmediate(resolve));
   const secondRows = [{ id: "second-answer", role: "assistant", content: "live", status: "streaming" }];
   state = { ...state, activeSessionId: "second", messages: secondRows };
-  release({ session: { messages: [user, { id: "first-answer", role: "assistant", content: "finished" }] } });
+  release({ ok: true, retracted: true, removedCount: 1 });
   await stopping;
   assert.equal(state.runningSessions.first, false);
   assert.equal(state.runningSessions.second, true);
@@ -30,7 +30,7 @@ test("a Stop hydration finishing after navigation does not stop the visible sess
   assert.equal(runtime.submittedComposerDrafts.has("first"), false);
 });
 
-test("a synchronous navigation at hydration commit preserves the new session's running flag", async t => {
+test("a synchronous navigation at retraction commit preserves the new session's running flag", async t => {
   const user = { id: "prompt", role: "user", content: "pending" };
   let state = { activeSessionId: "first", sessions: [{ id: "first" }], messages: [user], isRunning: true, runningSessions: { first: true, second: true }, pendingPermissions: {}, retainedTranscripts: {}, sessionHistory: {} };
   const other = [{ id: "second-answer", role: "assistant", content: "stream", status: "streaming" }];
@@ -42,7 +42,7 @@ test("a synchronous navigation at hydration commit preserves the new session's r
   const runtime = createSessionRuntime(access);
   const actions = createTranscriptSlice({ ...access, runtime, flushPendingSessionConfiguration: async () => {} });
   t.mock.method(api, "abort", async () => ({}));
-  t.mock.method(api, "getSession", async () => ({ session: { messages: [user, { id: "answer", role: "assistant", content: "finished" }] } }));
+  t.mock.method(api, "retractPendingSessionPrompt", async () => ({ ok: true, retracted: true, removedCount: 1 }));
   await actions.abort();
   assert.equal(state.activeSessionId, "second");
   assert.equal(state.isRunning, true);

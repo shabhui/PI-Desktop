@@ -33,6 +33,7 @@ pub(crate) mod binary_storage;
 mod binary_storage_tests;
 pub(crate) mod context_restore;
 pub(crate) mod cut;
+pub(crate) mod fork;
 pub mod layout;
 pub(crate) mod restore;
 #[cfg(test)]
@@ -1091,6 +1092,26 @@ pub(crate) fn read_transcript_snapshot_window(
     message_limit: Option<usize>,
     snapshot_end: Option<u64>,
 ) -> Result<TranscriptRead> {
+    read_transcript_snapshot_window_with_display_limit(
+        data_dir,
+        session_id,
+        layout,
+        message_start,
+        message_limit,
+        snapshot_end,
+        None,
+    )
+}
+
+pub(crate) fn read_transcript_snapshot_window_with_display_limit(
+    data_dir: &Path,
+    session_id: &str,
+    layout: &TranscriptLayout,
+    message_start: usize,
+    message_limit: Option<usize>,
+    snapshot_end: Option<u64>,
+    display_content_limit: Option<usize>,
+) -> Result<TranscriptRead> {
     let path = transcript_path(data_dir, session_id)?;
     binary_migration::validate_header(&path)?;
     let mut out = TranscriptRead::default();
@@ -1196,7 +1217,10 @@ pub(crate) fn read_transcript_snapshot_window(
             .with_context(|| format!("read indexed transcript line in {}", path.display()))?;
         let trimmed = line.trim();
         match kind {
-            "message" => match binary_storage::read::<MessageRecord>(trimmed) {
+            "message" => match display_content_limit.map_or_else(
+                || binary_storage::read::<MessageRecord>(trimmed),
+                |limit| binary_storage::read_for_display::<MessageRecord>(trimmed, limit),
+            ) {
                 Ok(record) => out.messages.push(record),
                 Err(error)
                     if binary_storage::is_error(&error) && !binary_storage::is_torn_eof(&error) =>
@@ -1208,8 +1232,16 @@ pub(crate) fn read_transcript_snapshot_window(
                 }
                 Err(error) => return Err(error).context("decode indexed transcript message"),
             },
-            "compaction" => match binary_storage::read::<CompactionRecord>(trimmed) {
-                Ok(record) => out.compactions.push(record),
+            "compaction" => match display_content_limit.map_or_else(
+                || binary_storage::read::<CompactionRecord>(trimmed),
+                |limit| binary_storage::read_for_display::<CompactionRecord>(trimmed, limit),
+            ) {
+                Ok(mut record) => {
+                    if display_content_limit.is_some() {
+                        record.retained_tail = None;
+                    }
+                    out.compactions.push(record);
+                }
                 Err(error)
                     if binary_storage::is_error(&error) && !binary_storage::is_torn_eof(&error) =>
                 {
@@ -1340,7 +1372,16 @@ pub fn read_transcript_with_compactions(
 
 /// Return every valid compaction checkpoint in append order.
 pub fn read_compactions(data_dir: &Path, session_id: &str) -> Result<Vec<CompactionRecord>> {
-    Ok(read_transcript_with_compactions(data_dir, session_id)?.compactions)
+    layout::with_layout_recovery(data_dir, session_id, |layout| {
+        let read = read_transcript_window_with_layout(
+            data_dir,
+            session_id,
+            layout,
+            layout.message_count(),
+            None,
+        )?;
+        Ok(read.compactions)
+    })
 }
 
 /// Fingerprint the exact JSONL representation of a plugin-owned text chat.

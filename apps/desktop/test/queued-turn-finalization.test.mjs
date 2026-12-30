@@ -40,8 +40,9 @@ function deferred() {
 const SESSION = "s1";
 const FIRST_TURN = "initial";
 
-function fixture({ onTurnEnded, hasPendingBackgroundWork, settleTranscript } = {}) {
+function fixture({ onTurnEnded, onSessionStopped, hasPendingBackgroundWork, settleTranscript } = {}) {
   const activeTurns = new Map([[SESSION, FIRST_TURN]]);
+  const scheduledRunsBySession = new Map();
   const persistedQueue = new Map();
   const prompts = [];
   const writes = [];
@@ -76,6 +77,7 @@ function fixture({ onTurnEnded, hasPendingBackgroundWork, settleTranscript } = {
         writes.push({ ...write, turnId: params.turnId, createNotification: params.createNotification });
         return write.promise;
       }
+      if (method === "scheduled.finishRun") return { ok: true };
       if (method === "session.appendMessage") {
         const write = deferred();
         appends.push({ ...write, ...params });
@@ -152,7 +154,7 @@ function fixture({ onTurnEnded, hasPendingBackgroundWork, settleTranscript } = {
       if (channel === IPC.event.agentMessage) rendererEvents.push(envelope);
     },
     coordination,
-    scheduledRunsBySession: new Map(),
+    scheduledRunsBySession,
     activeToolCalls: new Map(),
     planSubmissionTurnIds: new Set(),
     approvedExecutionIdsBySession: new Map(),
@@ -174,6 +176,7 @@ function fixture({ onTurnEnded, hasPendingBackgroundWork, settleTranscript } = {
     },
     isQuitting: () => quitting,
     onTurnEnded,
+    onSessionStopped,
     hasPendingBackgroundWork,
     settleTranscript,
   });
@@ -222,6 +225,7 @@ function fixture({ onTurnEnded, hasPendingBackgroundWork, settleTranscript } = {
     bridge,
     coordination,
     activeTurns,
+    scheduledRunsBySession,
     turnFinalizations: coordination.turnFinalizations,
     persistedQueue,
     prompts,
@@ -685,6 +689,70 @@ async function endTurn(f, sessionId, turnId, status, options = {}) {
 const RUNNING_TASK_SUBAGENT = [
   { delegationId: "d1", agentName: "Task", status: "running", taskTurnId: "child-turn", stopRequested: false },
 ];
+
+test("each durable, idle user turn triggers once after release without waiting for the task", async () => {
+  const events = [];
+  const dispatched = deferred();
+  const state = fixture({ onSessionStopped: async (sessionId, turnId) => {
+    events.push([sessionId, turnId, state.coordination.isSessionBusy(sessionId)]);
+    await dispatched.promise;
+  } });
+  const first = state.finish();
+  const duplicate = state.finish("error");
+  await setImmediate();
+  assert.deepEqual(events, []);
+  state.writes[0].resolve({ ok: true });
+  await Promise.all([first, duplicate]);
+  await endTurn(state, SESSION, "cancelled", "aborted");
+  await endTurn(state, SESSION, "failed", "error");
+  assert.deepEqual(events, [
+    [SESSION, FIRST_TURN, false], [SESSION, "cancelled", false], [SESSION, "failed", false],
+  ]);
+  dispatched.resolve();
+});
+
+test("scheduled turns and their background continuations cannot trigger a stop loop", async () => {
+  let pending = false;
+  const events = [];
+  const state = fixture({
+    hasPendingBackgroundWork: async () => pending,
+    onSessionStopped: async (_sessionId, turnId) => { events.push(turnId); },
+  });
+  state.scheduledRunsBySession.set(SESSION, new Map([[FIRST_TURN, "run"]]));
+  await endTurn(state, SESSION, FIRST_TURN, "completed");
+  assert.equal(state.scheduledRunsBySession.size, 0);
+  pending = true;
+  state.scheduledRunsBySession.set(SESSION, new Map([["source", "background-run"]]));
+  await endTurn(state, SESSION, "source", "completed");
+  pending = false;
+  await endTurn(state, SESSION, "continuation", "completed");
+  assert.equal(state.scheduledRunsBySession.size, 0);
+  assert.deepEqual(events, []);
+  await endTurn(state, SESSION, "user", "completed");
+  assert.deepEqual(events, ["user"]);
+});
+
+test("no session-stop dispatch on queue handoff, pending work, stale ownership or failed settlement", async () => {
+  const events = [];
+  const onSessionStopped = async (_sessionId, turnId) => { events.push(turnId); };
+  const queued = fixture({ onSessionStopped });
+  await queued.bridge.queue.push({ sessionId: SESSION, content: "queued" });
+  await endTurn(queued, SESSION, FIRST_TURN, "completed");
+  const background = fixture({ onSessionStopped, hasPendingBackgroundWork: async () => true });
+  await endTurn(background, SESSION, FIRST_TURN, "completed");
+  for (const scenario of ["quit", "host", "turn", "failure", "stale"]) {
+    const state = fixture({ onSessionStopped });
+    const finish = state.finish();
+    await setImmediate();
+    if (scenario === "quit") state.setQuitting(true);
+    if (scenario === "host") state.runtimeState.host = { ...state.runtimeState.host };
+    if (scenario === "turn") state.activeTurns.set(SESSION, "newer");
+    if (scenario === "failure") state.writes[0].reject(new Error("busy"));
+    else state.writes[0].resolve({ ok: scenario !== "stale" });
+    await finish;
+  }
+  assert.deepEqual(events, []);
+});
 
 test("finite work holds FIFO across two automatic turns without starving delivery", async () => {
   let pending = true;

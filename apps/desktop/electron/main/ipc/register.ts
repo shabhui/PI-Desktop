@@ -156,7 +156,7 @@ export function registerIpcHandlers(dependencies: RegisterIpcDependencies) {
     localApps,
     speech,
     sessionCapabilityContext,
-    enrichSession,
+    enrichSession, enrichSessions,
     acquireSessionOperation,
     beginTranscriptRewrite,
     forgetTranscriptRewriteHistory,
@@ -345,7 +345,7 @@ export function registerIpcHandlers(dependencies: RegisterIpcDependencies) {
     logger,
     plugins,
     sessionCapabilityContext,
-    enrichSession,
+    enrichSession, enrichSessions,
     acquireSessionOperation,
     beginTranscriptRewrite,
     forgetTranscriptRewriteHistory,
@@ -417,6 +417,20 @@ export function registerIpcHandlers(dependencies: RegisterIpcDependencies) {
     onProviderInvalidated: async (providerId) => {
       await getSidecar()?.call("agent.invalidateCacheWarming", { providerId }).catch(() => undefined);
       await liveCallService?.invalidateProvider(providerId);
+    },
+    onSubagentModelCatalog: async (keys) => {
+      const sidecar = getSidecar();
+      if (!sidecar) return;
+      await sidecar.call("agent.refreshSubagentModelCatalog", { keys });
+    },
+    onProviderConcurrencyLimitChanged: async (provider) => {
+      const sidecar = getSidecar();
+      if (!sidecar) return;
+      await sidecar.call("provider.concurrencyLimit", {
+        providerId: provider.id,
+        maxConcurrentRequests: provider.maxConcurrentRequests ?? null,
+        updatedAt: provider.updatedAt,
+      });
     },
   });
   registerJevIpc({ registrar, logger });

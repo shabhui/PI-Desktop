@@ -38,7 +38,7 @@ function harness(options = {}) {
   const coordination = createSessionCoordination({ activeTurns, getMainWindow: () => null, getViewingSessionId: () => null });
   const host = { async call(method, input) {
     calls.push({ method, input });
-    if (method === "session.get") return { session: { ...saved } };
+    if (method === "session.getMetadata") return { session: { ...saved } };
     if (method === "settings.get") return {};
     if (method === "providers.list") {
       if (saved.modelId === "B" && options.postSaveReadError) throw options.postSaveReadError;

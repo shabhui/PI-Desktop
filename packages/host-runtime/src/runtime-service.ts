@@ -350,6 +350,7 @@ export class RuntimeService implements RuntimePort {
         prepared = await preparePromptAttachments(
           this.options.dataDir!, sessionId, launch.projectPath, request.attachments,
           launch.sidecarParams.provider.supportsVision === true, content,
+          undefined, { referenceImages: typeof launch.sidecarParams.attachmentsDir === "string" },
         );
       } catch (error) {
         await this.finishTurn(sessionId, "error", errorCodeOf(error), { turnId });

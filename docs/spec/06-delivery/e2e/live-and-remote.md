@@ -1178,9 +1178,11 @@ HTTP listener and local HTTPS reverse proxy with a fixture certificate):
 
 - **Preconditions:** A paired phone with Full control and a task with a finished run.
 - **Steps:** Open Scheduled from Settings. Read the run, run the task now, pause it,
-  create another task for a project and open a run as a conversation.
+  create another task targeting an existing project conversation, enable its
+  stop trigger and open a run as a conversation.
 - **Expected:** The computer shows each change and keeps to its own time zone. The
-  run appears without reloading. A device without Full control is refused.
+  run appears without reloading. A device without Full control is refused. The
+  device can configure the trigger but cannot forge a stop event through Run now.
 - **Automation:** `racp-admin-operations.test.mjs` for operations and roles;
   `lan-webui-settings-page.e2e.mjs` for the phone page.
 - **Acceptance:** C, E.

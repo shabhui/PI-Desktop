@@ -230,8 +230,8 @@ export const PERMISSION_DECLARING_SOURCES: ReadonlySet<SubagentSource> = new Set
 /** Caps that keep delegation cheap and predictable (see ADR 0062). */
 export const MAX_SUBAGENT_DEFINITIONS = 16;
 export const MAX_SUBAGENT_PROVIDERS = 8;
-/** Running delegates per session, across batches (see ADR 0089). */
-export const MAX_SUBAGENT_CONCURRENCY = 64;
+/** @deprecated Default only; use the configured per-parent limit for admission. */
+export { DEFAULT_SUBAGENT_CONCURRENCY as MAX_SUBAGENT_CONCURRENCY } from "./subagent-concurrency.js";
 /** Resumable chains kept per subagent name before the oldest is evicted
  * (ADR 0279). A chain is one delegate session across any number of `resume`s. */
 export const MAX_RESUMABLE_CHAINS_PER_AGENT = 2;

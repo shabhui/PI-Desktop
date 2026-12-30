@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
 
+use crate::session_cleanup::regular_directory;
 use crate::transcripts::{CompactionRecord, MessageRecord};
 use crate::{scratch, visualizations};
 
@@ -35,7 +36,13 @@ impl Drop for ForkFiles {
         }
         match self.kind {
             ForkDirectory::Visualization => visualizations::remove_session_root(&self.destination),
-            ForkDirectory::Scratch if self.destination.exists() => {
+            ForkDirectory::Scratch
+                if self
+                    .destination
+                    .parent()
+                    .is_some_and(|base| regular_directory(base).is_ok())
+                    && regular_directory(&self.destination).is_ok() =>
+            {
                 if let Err(error) = fs::remove_dir_all(&self.destination) {
                     tracing::warn!(%error, "fork attachment rollback failed");
                 }
@@ -125,13 +132,79 @@ fn rewrite(
     changed
 }
 
-pub(super) fn preserve(
-    data_dir: &Path,
-    source_id: &str,
-    child_id: &str,
-    records: &mut [MessageRecord],
-    compactions: &mut [CompactionRecord],
-) -> Result<ForkFiles> {
+struct CopiedInput {
+    path: PathBuf,
+    target: PathBuf,
+    spellings: Vec<(String, String)>,
+    copied: bool,
+}
+
+pub(super) struct Pasted {
+    guard: ForkFiles,
+    inputs: Vec<CopiedInput>,
+}
+
+fn mentions_pasted(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains("pasted/") || text.contains("pasted\\"),
+        Value::Array(values) => values.iter().any(mentions_pasted),
+        Value::Object(fields) => fields.values().any(mentions_pasted),
+        _ => false,
+    }
+}
+
+impl Pasted {
+    fn empty(guard: ForkFiles) -> Self {
+        Self {
+            guard,
+            inputs: Vec::new(),
+        }
+    }
+
+    pub(super) fn apply(
+        &mut self,
+        records: &mut [MessageRecord],
+        compactions: &mut [CompactionRecord],
+    ) -> Result<()> {
+        if self.inputs.is_empty()
+            || (compactions.is_empty()
+                && !records.iter().any(|record| {
+                    mentions_pasted(&record.blocks)
+                        || record.meta.as_ref().is_some_and(mentions_pasted)
+                }))
+        {
+            return Ok(());
+        }
+        for input in &mut self.inputs {
+            let mut referenced = false;
+            for (source, target) in &input.spellings {
+                referenced |= rewrite(records, compactions, source, target);
+            }
+            if referenced && !input.copied {
+                for directory in input.path.ancestors().skip(1).take(3) {
+                    regular_directory(directory)?;
+                }
+                if !fs::symlink_metadata(&input.path)?.is_file() {
+                    return Err(anyhow!("referenced fork input is not a regular file"));
+                }
+                if !scratch::ensure_directory(&self.guard.destination)?
+                    || !scratch::ensure_directory(&self.guard.destination.join("pasted"))?
+                {
+                    return Err(anyhow!("invalid fork scratch directory"));
+                }
+                copy_regular_file(&input.path, &input.target)?;
+                input.copied = true;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(self) -> ForkFiles {
+        self.guard
+    }
+}
+
+pub(super) fn pasted_inputs(data_dir: &Path, source_id: &str, child_id: &str) -> Result<Pasted> {
     let source = scratch::session_dir(data_dir, source_id)
         .ok_or_else(|| anyhow!("invalid source session id"))?;
     let destination = scratch::session_dir(data_dir, child_id)
@@ -148,47 +221,55 @@ pub(super) fn preserve(
     // Scratch is disposable: historical inputs that have already expired do
     // not prevent branching. Never follow a link out of the owned input tree.
     for directory in [scratch::base_dir(data_dir), source, pasted.clone()] {
-        match fs::symlink_metadata(&directory) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-            Ok(_) => return Err(anyhow!("fork input directory is not a regular directory")),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(guard),
+        match regular_directory(&directory) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Pasted::empty(guard))
+            }
             Err(error) => return Err(error.into()),
         }
     }
+    let mut inputs = Vec::new();
     for entry in fs::read_dir(&pasted)? {
         let entry = entry?;
         let path = entry.path();
         let target = guard.destination.join("pasted").join(entry.file_name());
         let source_path = path.to_string_lossy();
         let target_path = target.to_string_lossy();
-        let mut referenced = rewrite(records, compactions, &source_path, &target_path);
+        let mut spellings = vec![(source_path.to_string(), target_path.to_string())];
         if entry.file_type()?.is_file() {
             let canonical = path.canonicalize()?;
             let canonical_path = canonical.to_string_lossy();
             if canonical_path != source_path {
-                referenced |= rewrite(records, compactions, &canonical_path, &target_path);
+                spellings.push((canonical_path.to_string(), target_path.to_string()));
             }
         }
-        // Renderer path references may use forward slashes on Windows.
         #[cfg(windows)]
-        {
-            referenced |= rewrite(
-                records,
-                compactions,
-                &source_path.replace('\\', "/"),
-                &target_path.replace('\\', "/"),
-            );
-        }
-        if !referenced {
-            continue;
-        }
-        if !entry.file_type()?.is_file() {
-            return Err(anyhow!("referenced fork input is not a regular file"));
-        }
-        fs::create_dir_all(guard.destination.join("pasted"))?;
-        copy_regular_file(&path, &target)?;
+        spellings.push((
+            source_path.replace('\\', "/"),
+            target_path.replace('\\', "/"),
+        ));
+        inputs.push(CopiedInput {
+            path,
+            target,
+            spellings,
+            copied: false,
+        });
     }
-    Ok(guard)
+    Ok(Pasted { guard, inputs })
+}
+
+#[cfg(test)]
+fn preserve(
+    data_dir: &Path,
+    source_id: &str,
+    child_id: &str,
+    records: &mut [MessageRecord],
+    compactions: &mut [CompactionRecord],
+) -> Result<ForkFiles> {
+    let mut inputs = pasted_inputs(data_dir, source_id, child_id)?;
+    inputs.apply(records, compactions)?;
+    Ok(inputs.finish())
 }
 
 /// Copy one regular file without following a symlink at the source and
@@ -300,13 +381,11 @@ fn rewrite_visualizations(
 /// Give a fork its own copies of the visualization fragments its transcript
 /// references (D671), so deleting the source session cannot break the
 /// child's cards. Unreferenced fragments stay behind.
-pub(super) fn preserve_visualizations(
+pub(super) fn visualization_inputs(
     data_dir: &Path,
     source_id: &str,
     child_id: &str,
-    records: &mut [MessageRecord],
-    compactions: &mut [CompactionRecord],
-) -> Result<ForkFiles> {
+) -> Result<Visualizations> {
     let source = visualizations::session_dir(data_dir, source_id)
         .ok_or_else(|| anyhow!("invalid source session id"))?;
     let destination = visualizations::session_dir(data_dir, child_id)
@@ -322,11 +401,11 @@ pub(super) fn preserve_visualizations(
             ) =>
         {
             tracing::warn!(%error, "fork visualization source unavailable");
-            return Ok(ForkFiles {
+            return Ok(Visualizations::empty(ForkFiles {
                 destination,
                 kind: ForkDirectory::Visualization,
                 committed: true,
-            });
+            }));
         }
         Err(error) => return Err(error.into()),
     };
@@ -342,36 +421,89 @@ pub(super) fn preserve_visualizations(
     visualizations::validate_session_root(&source)?;
     let entries = match fs::read_dir(&source) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(guard),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Visualizations::empty(guard))
+        }
         Err(error) => return Err(error.into()),
     };
+    let mut fragments = Vec::new();
     for entry in entries {
         let entry = entry?;
-        let path = entry.path();
-        if !visualizations::is_regular_fragment_file(&path)? {
-            continue;
+        if visualizations::is_regular_fragment_file(&entry.path())? {
+            if let Ok(name) = entry.file_name().into_string() {
+                fragments.push((name, false));
+            }
         }
-        let name = entry.file_name();
-        let Some(file_name) = name.to_str() else {
-            continue;
-        };
-        let target_reference = destination.join(&name);
-        if !rewrite_visualizations(
-            records,
-            compactions,
-            source_id,
-            file_name,
-            &target_reference.to_string_lossy(),
-        ) {
-            continue;
-        }
-        // Use the canonical data-parent spelling chosen at the start, but
-        // advertise the child's original data-directory spelling.
-        visualizations::ensure_session_root(&guard.destination)?;
-        visualizations::validate_session_root(&source)?;
-        copy_regular_file(&path, &guard.destination.join(&name))?;
     }
-    Ok(guard)
+    Ok(Visualizations {
+        guard,
+        source,
+        destination,
+        fragments,
+    })
+}
+
+pub(super) struct Visualizations {
+    guard: ForkFiles,
+    source: PathBuf,
+    destination: PathBuf,
+    fragments: Vec<(String, bool)>,
+}
+
+impl Visualizations {
+    fn empty(guard: ForkFiles) -> Self {
+        Self {
+            guard,
+            source: PathBuf::new(),
+            destination: PathBuf::new(),
+            fragments: Vec::new(),
+        }
+    }
+
+    pub(super) fn apply(
+        &mut self,
+        source_id: &str,
+        records: &mut [MessageRecord],
+        compactions: &mut [CompactionRecord],
+    ) -> Result<()> {
+        for (name, copied) in &mut self.fragments {
+            let target = self.destination.join(&*name);
+            if rewrite_visualizations(
+                records,
+                compactions,
+                source_id,
+                name,
+                &target.to_string_lossy(),
+            ) && !*copied
+            {
+                visualizations::ensure_session_root(&self.guard.destination)?;
+                visualizations::validate_session_root(&self.source)?;
+                copy_regular_file(
+                    &self.source.join(&*name),
+                    &self.guard.destination.join(&*name),
+                )?;
+                *copied = true;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(self) -> ForkFiles {
+        self.guard
+    }
+}
+
+#[cfg(test)]
+fn preserve_visualizations(
+    data_dir: &Path,
+    source_id: &str,
+    child_id: &str,
+    records: &mut [MessageRecord],
+    compactions: &mut [CompactionRecord],
+) -> Result<ForkFiles> {
+    let mut inputs = visualization_inputs(data_dir, source_id, child_id)?;
+    inputs.apply(source_id, records, compactions)?;
+    Ok(inputs.finish())
 }
 
 #[cfg(test)]

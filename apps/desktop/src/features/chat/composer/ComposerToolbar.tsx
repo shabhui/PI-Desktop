@@ -27,6 +27,8 @@ import {
   IconSparkles,
   IconStop,
   IconUndo2,
+  IconPause,
+  IconPlay,
 } from "../../../components/icons";
 import { isSubagentRunning } from "../../../lib/subagent-live";
 import type { ComposerTaskKind } from "./task-chip";
@@ -83,6 +85,10 @@ export type ComposerToolbarProps = {
   hasDraftContent: boolean;
   abort: AppState["abort"];
   submit: () => Promise<void>;
+  pauseState?: "pausing" | "paused";
+  pausePending: boolean;
+  canPause: boolean;
+  togglePause: () => void;
   workSessionId?: string;
   workSessionLabel?: string;
   boundExpert?: SessionExpertBinding | null;
@@ -135,6 +141,10 @@ export function ComposerToolbar({
   hasDraftContent,
   abort,
   submit,
+  pauseState,
+  pausePending,
+  canPause,
+  togglePause,
   workSessionId,
   boundExpert,
   allowedBaseModes,
@@ -297,6 +307,20 @@ export function ComposerToolbar({
             <IconUndo2 size={15} aria-hidden="true" />
           </TooltipButton>
         ) : null}
+        {runActive && canPause ? (
+          <TooltipButton
+            type="button"
+            className="icon-btn icon-btn-square"
+            tooltip={pauseState === "paused" ? t("chat.continuePausedTurn") : t("chat.pauseGenerating")}
+            ariaLabel={pauseState === "paused" ? t("chat.continuePausedTurn") : t("chat.pauseGenerating")}
+            aria-busy={pausePending || pauseState === "pausing"}
+            disabled={pausePending || pauseState === "pausing"}
+            onClick={togglePause}
+          >
+            {pauseState === "paused" ? <IconPlay size={15} /> : <IconPause size={15} />}
+          </TooltipButton>
+        ) : null}
+
         <StopAllButton
           t={t}
           sessionId={workSessionId}

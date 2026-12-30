@@ -5,6 +5,7 @@ use serde_json::{Map, Value};
 
 pub(super) fn capture(settings: &mut Map<String, Value>) {
     settings.retain(|key, _| PORTABLE_APPLICATION_FIELDS.contains(&key.as_str()));
+    crate::model_request_settings::normalize(settings);
     if settings.contains_key("providerRetryRules") {
         crate::provider_retry::normalize(settings);
     }
@@ -16,8 +17,8 @@ pub(super) fn apply(
     current: &mut Map<String, Value>,
     incoming: &Map<String, Value>,
 ) -> anyhow::Result<()> {
-    if !crate::provider_retry::valid(incoming) {
-        anyhow::bail!("CONFIG_SYNC_INVALID: providerRetryRules is invalid");
+    if let Some(key) = crate::model_request_settings::invalid_field(incoming) {
+        anyhow::bail!("CONFIG_SYNC_INVALID: {key} is invalid");
     }
     for &field in PORTABLE_APPLICATION_FIELDS {
         let Some(value) = incoming.get(field) else {

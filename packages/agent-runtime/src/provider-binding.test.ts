@@ -1,6 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DEEPSEEK_REASONING_REPLAY_PLACEHOLDER } from "@pi-desktop/shared";
-import type { ModelAuth } from "@earendil-works/pi-ai";
+import {
+  createAssistantMessageEventStream,
+  type AssistantMessageEventStream,
+  type Api,
+  type Model,
+  type ModelAuth,
+  type ProviderStreams,
+} from "@earendil-works/pi-ai";
 import { convertMessages } from "@earendil-works/pi-ai/api/openai-completions";
 import { genericModelConfig, modelConfigFromPi, modelConfigWithBinding } from "./model-capabilities.js";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
@@ -10,11 +20,15 @@ import {
   apiBindingForStyle,
   buildProviderModel,
   copilotRequestHeaders,
+  createAccountModels,
   createProviderModels,
   providerRequestFetch,
   runtimeBaseUrlForApi,
   type RuntimeProviderConfig,
 } from "./provider-binding.js";
+import { configureProviderRequestLimit, limitProviderStreams } from "./provider-request-concurrency.js";
+import { invalidateMagpieCatalog, magpieRequestGates, modelConfigWithMagpieLimits } from "./magpie-sync.js";
+import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 
 const keyedProvider: RuntimeProviderConfig = {
   id: "acme",
@@ -27,6 +41,803 @@ const keyedProvider: RuntimeProviderConfig = {
   supportedThinkingLevels: ["off"],
 };
 
+type ControlledRequest = { modelId: string; stream: AssistantMessageEventStream };
+
+function controlledProviderStreams(
+  onStart: (model: Model<Api>, stream: AssistantMessageEventStream) => void,
+): ProviderStreams {
+  const stream: ProviderStreams["stream"] = (model) => {
+    const response = createAssistantMessageEventStream();
+    onStart(model, response);
+    return response;
+  };
+  return { stream, streamSimple: stream };
+}
+
+function finishControlledRequest(
+  model: Model<Api>,
+  stream: AssistantMessageEventStream,
+  stopReason: "stop" | "error" = "stop",
+): void {
+  stream.end({
+    role: "assistant",
+    content: [],
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason,
+    ...(stopReason === "error" ? { errorMessage: "Fixture request failed" } : {}),
+    timestamp: Date.now(),
+  });
+}
+
+function signalOnStart() {
+  let resolve: () => void = () => {};
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+function startControlledRequest(models: ReturnType<typeof createAccountModels>, model: Model<Api>) {
+  return models.streamSimple(model, {
+    systemPrompt: "",
+    messages: [{ role: "user", content: "fixture", timestamp: 1 }],
+    tools: [],
+  }, {});
+}
+
+describe("Magpie model settings", () => {
+  it("coalesces route refreshes and only retains the exact last good route during a short outage", async () => {
+    const row = { ...keyedProvider, name: "Magpie", baseUrl: "https://refresh.test/agent/pi/v1" };
+    const modelId = "relay/one";
+    const config = genericModelConfig(modelId);
+    const resolve = (provider = row, id = modelId) => modelConfigWithMagpieLimits(provider, id, config);
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    let status = 200;
+    let models = [{ id: modelId, context_window: 540_000, max_output_tokens: 24_000, magpie_prefers: "/v1/messages" }];
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ data: models }, { status }));
+    const expected = { api: "anthropic-messages", contextWindow: 540_000, maxTokens: 24_000 };
+    try {
+      expect(await resolve()).toMatchObject(expected);
+      status = 503;
+      now += 11_000;
+      const results = await Promise.all(Array.from({ length: 32 }, () => resolve()));
+      for (const result of results) expect(result).toMatchObject(expected);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(await resolve(row, "other/one")).toBe(config);
+      expect(await resolve({ ...row, headers: { "X-Magpie-Account": "other" } })).toBe(config);
+      expect(await resolve({ ...row, baseUrl: "https://refresh.test/agent/other/v1" })).toBe(config);
+      now += 60_000;
+      expect(await resolve()).toBe(config);
+      status = 200;
+      now += 11_000;
+      expect(await resolve()).toMatchObject(expected);
+      models = [];
+      now += 11_000;
+      expect(await resolve()).toBe(config);
+      status = 503;
+      now += 11_000;
+      expect(await resolve()).toBe(config);
+    } finally {
+      invalidateMagpieCatalog(row);
+      fetcher.mockRestore();
+      clock.mockRestore();
+    }
+  });
+
+  it.each(["invalidation", "denial"])("discards previous Magpie routes on %s", async reason => {
+    const row = { ...keyedProvider, name: "Magpie", baseUrl: "https://invalidate.test/agent/pi/v1" };
+    const config = genericModelConfig("any/m");
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const fetcher = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ data: [{ id: "any/m", context_window: 400_000 }] }))
+      .mockResolvedValueOnce(new Response(null, { status: reason === "denial" ? 403 : 502 }))
+      .mockRejectedValueOnce(new Error("offline"));
+    try {
+      expect(await modelConfigWithMagpieLimits(row, "any/m", config)).toMatchObject({ contextWindow: 400_000 });
+      if (reason === "invalidation") invalidateMagpieCatalog(row);
+      else now += 11_000;
+      expect(await modelConfigWithMagpieLimits(row, "any/m", config)).toBe(config);
+      now += 11_000;
+      expect(await modelConfigWithMagpieLimits(row, "any/m", config)).toBe(config);
+    } finally {
+      invalidateMagpieCatalog(row);
+      fetcher.mockRestore();
+      clock.mockRestore();
+    }
+  });
+
+  it("isolates pinned status and route gates while sharing the gateway key limit", async () => {
+    const row = { ...keyedProvider, name: "Magpie", baseUrl: "https://gates.test/agent/pi/v1" };
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      const pin = new Headers(init?.headers).get("x-magpie-account");
+      if (String(url).endsWith("/accounts")) return Response.json({ object: "list", data: ["one", "two"].map(provider => ({
+        provider, pin, id: "test", kind: "key", on: true,
+      })) });
+      return Response.json({ maxConcurrency: 4 });
+    });
+    try {
+      const gates = (pin: string) => magpieRequestGates({ ...row, headers: { "X-Magpie-Account": pin, Authorization: "ignore" } })!;
+      const [first, other, second, repeat] = await Promise.all([
+        gates("pin-a")("one/a"), gates("pin-a")("two/a"), gates("pin-b")("one/b"), gates("pin-a")("one/b"),
+      ]);
+      expect(first).toHaveLength(2);
+      expect(first).toEqual(repeat);
+      expect(new Set([first[0], other[0], second[0]]).size).toBe(3);
+      expect(first[1]).toBe(second[1]);
+      expect(first.join(":")).not.toContain("pin-a");
+      expect(fetcher).toHaveBeenCalledTimes(6);
+      for (const [, init] of fetcher.mock.calls) {
+        const headers = new Headers(init?.headers);
+        expect(headers.get("authorization")).toBe("Bearer sk-test");
+        expect(headers.get("x-magpie-account")).toMatch(/^pin-[ab]$/);
+      }
+    } finally {
+      fetcher.mockRestore();
+    }
+  });
+
+  it("retains exact concurrency gates briefly on transient status failures but never after denial", async () => {
+    const row = { ...keyedProvider, name: "Magpie", baseUrl: "https://status-outage.test/agent/pi/v1" };
+    const gates = magpieRequestGates(row)!;
+    let now = Date.now();
+    let status = 200;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async url => {
+      if (status !== 200) return new Response(null, { status });
+      if (String(url).endsWith("/accounts")) {
+        return Response.json({ object: "list", data: [{ provider: "direct", id: "test", kind: "key", on: true }] });
+      }
+      if (String(url).endsWith("/concurrency")) return Response.json({ object: "concurrency", data: { "direct#test": { limit: 2 } } });
+      return Response.json({ maxConcurrency: 4 });
+    });
+    try {
+      const original = await gates("direct/one");
+      expect(original).toHaveLength(2);
+      status = 503;
+      now += 11_000;
+      const refreshed = await Promise.all(Array.from({ length: 10 }, () => gates("direct/two")));
+      expect(refreshed.every(keys => keys.join() === original.join())).toBe(true);
+      expect(fetcher).toHaveBeenCalledTimes(6);
+      expect(await magpieRequestGates({ ...row, headers: { "X-Magpie-Account": "elsewhere" } })!("direct/one")).toHaveLength(1);
+      now += 51_000;
+      expect(await gates("direct/one")).toHaveLength(1);
+      for (const nextStatus of [200, 403, 503]) {
+        status = nextStatus;
+        now += 11_000;
+        expect(await gates("direct/one")).toHaveLength(nextStatus === 200 ? 2 : 1);
+      }
+    } finally {
+      invalidateMagpieCatalog(row);
+      fetcher.mockRestore();
+      clock.mockRestore();
+    }
+  });
+
+  it("ages each successful status feed separately during a partial outage", async () => {
+    const row = { ...keyedProvider, name: "Magpie", baseUrl: "https://partial-status.test/agent/pi/v1" };
+    const gates = magpieRequestGates(row)!;
+    let now = Date.now();
+    let offline = "";
+    let provider = "before";
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async url => {
+      if (offline && String(url).endsWith(offline)) return new Response(null, { status: 503 });
+      if (String(url).endsWith("/accounts")) {
+        return Response.json({ object: "list", data: [{ provider, id: "test", kind: "key", on: true }] });
+      }
+      if (String(url).endsWith("/concurrency")) return Response.json({ object: "concurrency", data: {} });
+      return Response.json({ maxConcurrency: 2 });
+    });
+    try {
+      expect(await gates("before/model")).toHaveLength(2);
+      now += 55_000;
+      offline = "/limit";
+      provider = "after";
+      const refreshed = await gates("after/model");
+      expect(refreshed).toHaveLength(2);
+      expect(await gates("before/model")).toHaveLength(1);
+      now += 6_000;
+      expect(await gates("after/model")).toEqual(refreshed);
+      offline = "/accounts";
+      now += 6_000;
+      expect(await gates("after/model")).toEqual(refreshed);
+      now += 49_000;
+      expect(await gates("after/model")).toHaveLength(1);
+    } finally {
+      invalidateMagpieCatalog(row);
+      fetcher.mockRestore();
+      clock.mockRestore();
+    }
+  });
+
+  it("resolves alias input capabilities by exact route, with explicit pins and text-only exclusions", async () => {
+    const { supportsNativeVideo } = await import("./provider-binding.js");
+    const provider = { ...keyedProvider, id: "magpie", apiStyle: "responses", baseUrl: "https://media.invalid/agent/pi/v1" };
+    const rows = [
+      { id: "any/alias", magpie_prefers: "/v1beta/models", input_modalities: ["text", "image", "video"] },
+      { id: "auto/alias", magpie_prefers: "/v1/chat/completions", modalities: { input: ["text", "image", "video"] } },
+      { id: "group/alias", magpie_prefers: "/v1beta/models", input_modalities: ["text"] },
+      { id: "direct/alias", magpie_prefers: "/v1beta/models" },
+      { id: "direct/limited", magpie_prefers: "/v1beta/models", supports_video: false, supports_images: false, supports_audio: false },
+    ];
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ data: rows }));
+    try {
+      const read = async (modelId: string, pins = {}) => {
+        const modelConfig = await modelConfigWithMagpieLimits(provider, modelId, genericModelConfig(modelId), pins);
+        const target = { ...provider, modelId, modelConfig };
+        return [modelConfig.input.includes("image"), supportsNativeVideo(target), buildProviderModel(target).input.includes("image")];
+      };
+      expect(await Promise.all(rows.map(row => read(row.id)))).toEqual([
+        [true, true, true], [true, false, true], [false, false, false], [true, true, true], [false, false, false],
+      ]);
+      expect(await read("any/alias", { supportsVideo: false, supportsImages: false })).toEqual([false, false, false]);
+    } finally { fetcher.mockRestore(); }
+  });
+
+  it("selects audio per native Gemini route, honoring explicit gateway input restrictions", async () => {
+    const provider = { ...keyedProvider, id: "magpie", apiStyle: "chat_completions", baseUrl: "https://audio.example/agent/pi/v1" };
+    const rows = [
+      { id: "any/voice", native_endpoints: ["/v1beta/models"] },
+      { id: "auto/text", magpie_prefers: "/v1beta/models", input_modalities: ["text"] },
+      { id: "group/chat", native_endpoints: ["/v1/chat/completions"], input_modalities: ["text", "audio"] },
+      { id: "group/voice", magpie_prefers: "/v1beta/models", modalities: { input: ["audio", "text"] } },
+    ];
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ data: rows }));
+    try {
+      const inputs = await Promise.all(rows.map(async ({ id }) => {
+        const config = await modelConfigWithMagpieLimits(provider, id, genericModelConfig(id));
+        return buildProviderModel({ ...provider, modelId: id, modelConfig: config }).input;
+      }));
+      expect(inputs).toEqual([["text", "image"], ["text"], ["text"], ["text", "image"]]);
+    } finally {
+      fetcher.mockRestore();
+    }
+  });
+
+  it("uses magpie_prefers before other native operations on renamed gateway accounts", async () => {
+    const provider = { ...keyedProvider, id: "magpie", name: "My relay", apiStyle: "chat_completions",
+      baseUrl: "https://gateway.example/agent/pi-desktop/v1" };
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ data: [
+      { id: "auto/one", magpie_prefers: "/v1/responses", native_endpoints: ["/v1/chat/completions", "/v1/responses"] },
+      { id: "group/two", magpie_prefers: "/v1/messages" },
+      { id: "group/three", magpie_prefers: "https://foreign.invalid/v1/messages", native_endpoints: ["/v1/responses"] },
+      { id: "group/four", context_length: 180_000, api_types: ["anthropic_messages"] },
+    ] }));
+    try {
+      const result = await Promise.all(["auto/one", "group/two", "group/three", "group/four"].map(async modelId => {
+        const modelConfig = await modelConfigWithMagpieLimits(provider, modelId, genericModelConfig(modelId));
+        return buildProviderModel({ ...provider, modelId, modelConfig }).api;
+      }));
+      expect(result).toEqual(["openai-responses", "anthropic-messages", "openai-responses", "anthropic-messages"]);
+      expect(fetcher.mock.calls.map(([url]) => url)).toEqual(["https://gateway.example/agent/pi-desktop/v1/models"]);
+    } finally {
+      fetcher.mockRestore();
+    }
+  });
+
+  it("lets the gateway translate abbreviated lists and override a legacy synchronous account", async () => {
+    const row = { ...keyedProvider, vendorKey: "custom", name: "Magpie", apiStyle: "hajimi_gemini",
+      baseUrl: "https://gateway.example/agent/legacy/v1" };
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ data: [
+      { id: "group/front", magpie_prefers: "/v1/responses" },
+      { id: "auto/private", context_window: 122_000 },
+    ] }));
+    try {
+      const resolve = async (modelId: string) => {
+        const modelConfig = await modelConfigWithMagpieLimits(row, modelId, genericModelConfig(modelId));
+        return buildProviderModel({ ...row, modelId, modelConfig });
+      };
+      expect(await resolve("group/front")).toMatchObject({ api: "openai-responses", baseUrl: row.baseUrl });
+      expect(await resolve("auto/private")).toMatchObject({ api: "openai-completions", contextWindow: 122_000 });
+      const reduced = await modelConfigWithMagpieLimits({ ...row, apiStyle: "google_generative_ai" },
+        "auto/private", genericModelConfig("auto/private"));
+      expect(reduced.magpieTransport?.apiStyle).toBe("chat_completions");
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    } finally {
+      fetcher.mockRestore();
+    }
+  });
+
+  it("routes unlabelled direct, auto, any and group models on a single legacy account", async () => {
+    const provider = { ...keyedProvider, name: "Magpie", vendorKey: "custom", apiStyle: "responses",
+      baseUrl: "https://gateway.example/team/agent/pi/v1beta" };
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ data: [
+      { id: "group/backend", native_endpoints: ["/v1/messages", "/v1/chat/completions"] },
+      { id: "auto/project/model", native_endpoints: ["/v1/responses"], context_window: 333_000 },
+      { id: "any/project/model", native_endpoints: ["/v1beta/models"] },
+      { id: "project/model", native_endpoints: ["/v1/chat/completions"] },
+    ] }));
+    try {
+      const resolved = await Promise.all(["group/backend", "auto/project/model", "any/project/model", "project/model"].map(async modelId => {
+        const config = await modelConfigWithMagpieLimits(provider, modelId, genericModelConfig(modelId));
+        const model = buildProviderModel({ ...provider, modelId, modelConfig: config });
+        return [model.id, model.api, model.baseUrl];
+      }));
+      expect(resolved).toEqual([
+        ["group/backend", "anthropic-messages", "https://gateway.example/team/agent/pi"],
+        ["auto/project/model", "openai-responses", "https://gateway.example/team/agent/pi/v1"],
+        ["any/project/model", "google-generative-ai", "https://gateway.example/team/agent/pi/v1beta"],
+        ["project/model", "openai-completions", "https://gateway.example/team/agent/pi/v1"],
+      ]);
+      expect(fetcher.mock.calls.map(([url]) => url)).toEqual(["https://gateway.example/team/agent/pi/v1/models"]);
+      expect(provider.apiStyle).toBe("responses");
+    } finally {
+      fetcher.mockRestore();
+    }
+  });
+
+  it("isolates discovery by account and protects gateway authentication from header overrides", async () => {
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const pin = new Headers(init?.headers).get("x-magpie-account");
+      return Response.json({ data: [{ id: "group/one", magpie_label: "Group",
+        native_endpoints: [pin === "first" ? "/v1/messages" : "/v1/responses"] }] });
+    });
+    try {
+      const configs = await Promise.all(["first", "second"].map(pin => modelConfigWithMagpieLimits({
+        ...keyedProvider, name: "Magpie", baseUrl: "https://pinned.example/v1",
+        headers: { "X-Magpie-Account": pin, Authorization: "invalid" },
+      }, "group/one", genericModelConfig("group/one"))));
+      expect(configs.map(c => c.magpieTransport?.apiStyle)).toEqual(["anthropic_messages", "responses"]);
+      expect(fetcher.mock.calls.map(([, init]) => new Headers(init?.headers).get("authorization")))
+        .toEqual(["Bearer sk-test", "Bearer sk-test"]);
+    } finally {
+      fetcher.mockRestore();
+    }
+  });
+
+  it("uses the exact route's first supported native operation and limits across model and agent switches", async () => {
+    const row = { ...keyedProvider, vendorKey: "custom", name: "Magpie", apiStyle: "chat_completions" };
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const other = new URL(String(input)).pathname.includes("/other/");
+      return Response.json({ data: [
+        { id: "a/one", magpie_label: "A", context_window: other ? 900_000 : 800_000, max_output_tokens: 32_000,
+          native_endpoints: other ? ["/v1/chat/completions"] : ["/unknown", "/v1/messages", "/v1/responses"] },
+        { id: "b/one", magpie_label: "B", context_length: 200_000, native_endpoints: ["/v1/responses"] },
+        { id: "auto/one", magpie_label: "Group", owned_by: "a", context_window: 128_000 },
+      ] });
+    });
+    try {
+      const resolve = async (modelId: string, agent = "pi") => {
+        const provider = { ...row, modelId, baseUrl: `https://relay.example/agent/${agent}/v1` };
+        const modelConfig = await modelConfigWithMagpieLimits(provider, modelId, genericModelConfig(modelId), {});
+        return buildProviderModel({ ...provider, modelConfig });
+      };
+      expect(await resolve("a/one")).toMatchObject({
+        api: "anthropic-messages", baseUrl: "https://relay.example/agent/pi", contextWindow: 800_000, maxTokens: 32_000,
+      });
+      expect(await resolve("b/one")).toMatchObject({ api: "openai-responses", contextWindow: 200_000 });
+      expect(await resolve("auto/one")).toMatchObject({ api: "openai-completions", contextWindow: 128_000 });
+      expect(await resolve("a/one", "other")).toMatchObject({ api: "openai-completions", contextWindow: 900_000 });
+      expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+        "https://relay.example/agent/pi/v1/models", "https://relay.example/agent/other/v1/models",
+      ]);
+    } finally {
+      fetcher.mockRestore();
+    }
+  });
+
+  it("caps native, grouped and automatic requests before budgeting even without Magpie labels", async () => {
+    const home = await mkdtemp(join(tmpdir(), "magpie-context-"));
+    vi.stubEnv("XDG_CONFIG_HOME", home);
+    const provider = { ...keyedProvider, id: "magpie", baseUrl: "http://127.0.0.1:3425/agent/budget/v1" };
+    const models = ["relay/large", "auto/large", "any/large", "group/back", "group/inherit", "relay/small", "relay/override"];
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({
+      data: models.map(id => ({ id, native_endpoints: ["/v1/responses"],
+        context_window: id === "relay/small" ? 128_000 : 1_050_000, max_output_tokens: 32_000 })),
+    }));
+    try {
+      await mkdir(join(home, "magpie"));
+      await writeFile(join(home, "magpie/providers.json"), JSON.stringify({
+        providers: [{ id: "relay", models: ["large", "small", "override"], contexts: { "*": 312_000, override: 220_000 } }],
+        groups: [{ id: "back", context: 312_000, output: 16_000 }, { id: "inherit", members: ["relay/large"] }],
+      }));
+      const { contextBudgetLimitsFor, automaticCompactionThresholdFor } = await import("./context-budget.js");
+      const resolve = async (id: string, account = provider) => {
+        const baseline = { ...genericModelConfig(id), contextWindow: 1_050_000, catalogContextWindow: 1_050_000,
+          limit: { context: 1_050_000, input: 1_050_000 }, maxTokens: 128_000 };
+        const config = await modelConfigWithMagpieLimits(account, id, baseline, { contextWindowSource: "user" });
+        return buildProviderModel({ ...account, modelId: id, modelConfig: config });
+      };
+      const resolved = await Promise.all(models.map(id => resolve(id)));
+      expect(resolved.map(row => row.contextWindow)).toEqual([312_000, 312_000, 312_000, 312_000, 312_000, 128_000, 220_000]);
+      expect(resolved[3]?.maxTokens).toBe(16_000);
+      // Strategy-derived threshold: PI-Desktop reserves 15% of the Magpie-capped 312k window.
+      expect(automaticCompactionThresholdFor(contextBudgetLimitsFor(resolved[0]!))).toBe(265_200);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      fetcher.mockRejectedValue(new Error("offline"));
+      const offline = { ...provider, baseUrl: "http://localhost:3425/agent/offline/v1" };
+      expect((await resolve("group/back", offline)).contextWindow).toBe(312_000);
+      expect((await resolve("relay/large", offline)).contextWindow).toBe(312_000);
+    } finally {
+      fetcher.mockRestore();
+      vi.unstubAllEnvs();
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("fills missing local gateway fields from the routed provider without copying upstream data", async () => {
+    const configHome = await mkdtemp(join(tmpdir(), "pi-magpie-settings-"));
+    vi.stubEnv("XDG_CONFIG_HOME", configHome);
+    const provider = { ...keyedProvider, vendorKey: "custom", apiStyle: "responses", baseUrl: "http://localhost:3425/agent/test/v1" };
+    const fetcher = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ data: [
+      { id: "relay/alpha", magpie_label: "Relay", max_output_tokens: 10_000 },
+      { id: "relay/beta", magpie_label: "Relay", context_window: 0, max_output_tokens: -42 },
+      { id: "relay/live", magpie_label: "Relay", context_window: 400_000, native_endpoints: ["/v1/messages"] },
+    ] }));
+    try {
+      await mkdir(join(configHome, "magpie"));
+      await writeFile(join(configHome, "magpie", "providers.json"), JSON.stringify({ providers: [
+        { id: "relay", gemini: "https://upstream.invalid/v1beta", key: "upstream-private", models: ["alpha", "beta", "live"],
+          contexts: { "*": 272_000, alpha: 1_000_000, beta: -5 } },
+      ] }));
+      const config = genericModelConfig("alpha");
+      const a = await modelConfigWithMagpieLimits(provider, "relay/alpha", config, { contextWindowSource: "user" });
+      expect(a).toMatchObject({ contextWindow: 1_000_000, catalogContextWindow: 1_000_000, limit: { context: 1_000_000, output: 10_000 } });
+      expect(JSON.stringify(a)).not.toContain("upstream");
+      expect(buildProviderModel({ ...provider, modelId: "relay/alpha", modelConfig: a })).toMatchObject({
+        api: "google-generative-ai", baseUrl: "http://localhost:3425/agent/test/v1beta",
+      });
+      expect(await modelConfigWithMagpieLimits(provider, "relay/beta", config)).toMatchObject({ contextWindow: 272_000, maxTokens: config.maxTokens });
+      // The local wildcard caps even a larger model-list value, without changing the selected API.
+      expect(await modelConfigWithMagpieLimits(provider, "relay/live", config)).toMatchObject({ contextWindow: 272_000, api: "anthropic-messages" });
+      expect(await modelConfigWithMagpieLimits(provider, "auto/alpha", config)).toBe(config);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    } finally {
+      fetcher.mockRestore();
+      vi.unstubAllEnvs();
+      await rm(configHome, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps manual fallbacks for ordinary providers and missing or invalid gateway metadata", async () => {
+    const fetcher = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({ data: [
+      { id: "r/a", magpie_label: "Old", native_endpoints: ["https://elsewhere.invalid/v1/messages"], context_window: 3.5, max_output_tokens: -1 },
+    ] })).mockRejectedValueOnce(new Error("offline"));
+    try {
+      const config = genericModelConfig("r/a");
+      for (const provider of [keyedProvider, { ...keyedProvider, name: "Magpie" }, { ...keyedProvider, name: "Magpie", apiKey: "other-fixture" }]) {
+        expect(await modelConfigWithMagpieLimits(provider, "r/a", config)).toBe(config);
+      }
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    } finally {
+      fetcher.mockRestore();
+    }
+  });
+});
+
+describe("provider request concurrency", () => {
+  it("does not release a shared Magpie key queue when a different pin fails discovery", async () => {
+    const row = { ...keyedProvider, name: "Magpie", id: "shared-pin-test", baseUrl: "https://pin-limit.test/agent/pi/v1" };
+    const unavailable = { ...row, headers: { "X-Magpie-Account": "unavailable" } };
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (new Headers(init?.headers).has("x-magpie-account")) return new Response(null, { status: 503 });
+      return Response.json(String(url).endsWith("/limit") ? { maxConcurrency: 1 } : { data: [] });
+    });
+    const starts: AssistantMessageEventStream[] = [];
+    const first = signalOnStart();
+    const model = buildProviderModel(row);
+    const models = createAccountModels(row, {
+      models: [model],
+      api: controlledProviderStreams((startedModel, stream) => {
+        starts.push(stream);
+        first.resolve();
+        if (starts.length > 1) finishControlledRequest(startedModel, stream);
+      }),
+    });
+    const active = startControlledRequest(models, model);
+    const queued = startControlledRequest(models, model);
+    try {
+      await first.promise;
+      await magpieRequestGates(unavailable)!(model.id);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(starts).toHaveLength(1);
+    } finally {
+      finishControlledRequest(model, starts[0]!);
+      await Promise.all([active.result(), queued.result()]);
+      invalidateMagpieCatalog(row);
+      invalidateMagpieCatalog(unavailable);
+      fetcher.mockRestore();
+    }
+    expect(starts).toHaveLength(2);
+  });
+
+  it("applies Magpie's configured account ceiling alongside its gateway key and PI limits", async () => {
+    const configHome = await mkdtemp(join(tmpdir(), "pi-magpie-limits-"));
+    const starts = new Map<string, ControlledRequest>();
+    const provider = { ...keyedProvider, id: "magpie-fixture", name: "Magpie", baseUrl: "http://127.0.0.1:34567/v1", maxConcurrentRequests: 2 };
+    const accountId = "fixture-key-hash";
+    vi.stubEnv("XDG_CONFIG_HOME", configHome);
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith("/limit")) return Response.json({ limited: false, maxConcurrency: 4, issuerMaxConcurrency: 3 });
+      if (path.endsWith("/concurrency")) return Response.json({ object: "concurrency", data: {} });
+      if (path.endsWith("/accounts")) return Response.json({ object: "list", data: [
+        { provider: "gpt", kind: "key", id: accountId, on: true },
+      ] });
+      return Response.json({ data: [{
+        id: "gpt/a", magpie_label: "Fixture", context_window: 196_000, max_output_tokens: 12_000,
+      }] });
+    });
+    try {
+      await mkdir(join(configHome, "magpie"));
+      await writeFile(join(configHome, "magpie", "providers.json"), JSON.stringify({ providers: [
+        { id: "gpt", maxConcurrency: 6, accountConcurrency: { [accountId]: 1 } },
+      ] }));
+      const requests = ["gpt/a", "gpt/b", "other/a"].map((modelId) => {
+        const row = { ...provider, modelId };
+        const model = buildProviderModel(row);
+        const models = createAccountModels(row, {
+          models: [model],
+          api: controlledProviderStreams((started, stream) => starts.set(started.id, { modelId: started.id, stream })),
+        });
+        return { model, stream: startControlledRequest(models, model) };
+      });
+      await vi.waitFor(() => expect([...starts.keys()].sort()).toEqual(["gpt/a", "other/a"]));
+      expect(fetcher).toHaveBeenCalledTimes(3);
+      finishControlledRequest(requests[0]!.model, starts.get("gpt/a")!.stream);
+      await vi.waitFor(() => expect(starts.has("gpt/b")).toBe(true));
+      for (const { model } of requests.slice(1)) finishControlledRequest(model, starts.get(model.id)!.stream);
+      await Promise.all(requests.map(({ stream }) => stream.result()));
+
+      const config = genericModelConfig("gpt/a");
+      expect(await modelConfigWithMagpieLimits(provider, "gpt/a", config, {
+        contextWindowSource: "catalog", maxTokensSource: "catalog",
+      })).toMatchObject({ contextWindow: 196_000, maxTokens: 12_000 });
+      expect(await modelConfigWithMagpieLimits(provider, "gpt/a", config, {
+        contextWindowSource: "user", maxTokensSource: "user",
+      })).toMatchObject({ contextWindow: 196_000, maxTokens: 12_000 });
+      expect(await modelConfigWithMagpieLimits(provider, "gpt/b", config)).toBe(config);
+      expect(fetcher).toHaveBeenCalledTimes(4);
+    } finally {
+      fetcher.mockRestore();
+      vi.unstubAllEnvs();
+      await rm(configHome, { recursive: true, force: true });
+    }
+  });
+
+  it("shares one provider row's limit across model registries without blocking other providers", async () => {
+    const firstStarted = signalOnStart();
+    const secondStarted = signalOnStart();
+    const otherProviderStarted = signalOnStart();
+    const starts: string[] = [];
+    const controls = new Map<string, ControlledRequest>();
+    const makeAccount = (providerId: string, modelId: string, signal: ReturnType<typeof signalOnStart>) => {
+      const provider = { ...keyedProvider, id: providerId, modelId, maxConcurrentRequests: 1 };
+      const model = buildProviderModel(provider);
+      const models = createAccountModels(provider, {
+        models: [model],
+        api: controlledProviderStreams((startedModel, stream) => {
+          starts.push(startedModel.id);
+          signal.resolve();
+          controls.set(startedModel.id, { modelId: startedModel.id, stream });
+        }),
+      });
+      return { model, models };
+    };
+    const first = makeAccount("limited-provider-row", "model-a", firstStarted);
+    const second = makeAccount("limited-provider-row", "model-b", secondStarted);
+    const other = makeAccount("independent-provider-row", "model-c", otherProviderStarted);
+    const firstStream = startControlledRequest(first.models, first.model);
+    const secondStream = startControlledRequest(second.models, second.model);
+    const otherStream = startControlledRequest(other.models, other.model);
+
+    await Promise.all([firstStarted.promise, otherProviderStarted.promise]);
+    expect(starts).toHaveLength(2);
+    expect(new Set(starts)).toEqual(new Set(["model-a", "model-c"]));
+
+    finishControlledRequest(first.model, controls.get("model-a")!.stream);
+    await secondStarted.promise;
+    finishControlledRequest(second.model, controls.get("model-b")!.stream);
+    finishControlledRequest(other.model, controls.get("model-c")!.stream);
+    await Promise.all([firstStream.result(), secondStream.result(), otherStream.result()]);
+  });
+
+  it("does not dispatch when a request is aborted after its permit is granted", async () => {
+    const provider = {
+      ...keyedProvider,
+      id: "abort-after-grant-provider-row",
+      modelId: "model-a",
+      maxConcurrentRequests: 1,
+    };
+    const model = buildProviderModel(provider);
+    let starts = 0;
+    const streams = controlledProviderStreams((startedModel, stream) => {
+      starts += 1;
+      finishControlledRequest(startedModel, stream);
+    });
+    configureProviderRequestLimit(provider.id, provider.maxConcurrentRequests);
+    const controller = new AbortController();
+    const request = limitProviderStreams(provider.id, streams).streamSimple(
+      model,
+      normalizeContext({
+        messages: [{ role: "user", content: "cancel before dispatch", timestamp: 1 }],
+      }),
+      { signal: controller.signal },
+    );
+
+    controller.abort();
+    expect((await request.result()).stopReason).toBe("aborted");
+    expect(starts).toBe(0);
+  });
+
+  it("keeps mixed-API provider requests in FIFO order", async () => {
+    const provider = {
+      ...keyedProvider,
+      id: "fifo-provider-row",
+      modelId: "fifo-a",
+      maxConcurrentRequests: 1,
+    };
+    const modelIds = ["fifo-a", "fifo-b", "fifo-c"];
+    const modelsById = modelIds.map((modelId) => buildProviderModel({ ...provider, modelId }));
+    const starts: string[] = [];
+    const controls = new Map<string, ControlledRequest>();
+    const signals = new Map(modelIds.map((modelId) => [modelId, signalOnStart()]));
+    const api: Partial<Record<Api, ProviderStreams>> = {
+      "openai-completions": controlledProviderStreams((model, stream) => {
+        starts.push(model.id);
+        controls.set(model.id, { modelId: model.id, stream });
+        signals.get(model.id)?.resolve();
+      }),
+    };
+    const registry = createAccountModels(provider, { models: modelsById, api });
+    const requests = modelsById.map((model) => startControlledRequest(registry, model));
+
+    await signals.get("fifo-a")!.promise;
+    finishControlledRequest(modelsById[0]!, controls.get("fifo-a")!.stream);
+    await signals.get("fifo-b")!.promise;
+    expect(starts).toEqual(["fifo-a", "fifo-b"]);
+    finishControlledRequest(modelsById[1]!, controls.get("fifo-b")!.stream);
+    await signals.get("fifo-c")!.promise;
+    expect(starts).toEqual(["fifo-a", "fifo-b", "fifo-c"]);
+    finishControlledRequest(modelsById[2]!, controls.get("fifo-c")!.stream);
+    await Promise.all(requests.map((request) => request.result()));
+  });
+
+
+  it("cancels queued requests and releases capacity after terminal errors", async () => {
+    const firstStarted = signalOnStart();
+    const queuedStarted = signalOnStart();
+    const failedStarted = signalOnStart();
+    const afterFailureStarted = signalOnStart();
+    const controls = new Map<string, ControlledRequest>();
+    const provider = {
+      ...keyedProvider,
+      id: "cancel-provider-row",
+      modelId: "model-a",
+      maxConcurrentRequests: 1,
+    };
+    const model = buildProviderModel(provider);
+    const models = createAccountModels(provider, {
+      models: [model],
+      api: controlledProviderStreams((startedModel, stream) => {
+        controls.set(startedModel.id, { modelId: startedModel.id, stream });
+        if (startedModel.id === "model-a") firstStarted.resolve();
+        else if (startedModel.id === "model-b") {
+          queuedStarted.resolve();
+          failedStarted.resolve();
+        } else afterFailureStarted.resolve();
+      }),
+    });
+    const failedModel = buildProviderModel({ ...provider, modelId: "model-b" });
+    const afterFailureModel = buildProviderModel({ ...provider, modelId: "model-c" });
+    const firstStream = startControlledRequest(models, model);
+    await firstStarted.promise;
+    const controller = new AbortController();
+    const queuedStream = models.streamSimple(failedModel, {
+      systemPrompt: "",
+      messages: [{ role: "user", content: "cancel me", timestamp: 2 }],
+      tools: [],
+    }, { signal: controller.signal });
+    controller.abort();
+    const cancelledBeforeDispatch = await Promise.race([
+      queuedStarted.promise.then(() => false),
+      queuedStream.result().then((message) => message.stopReason === "aborted"),
+    ]);
+    expect(cancelledBeforeDispatch).toBe(true);
+
+    finishControlledRequest(model, controls.get("model-a")!.stream);
+    await firstStream.result();
+
+    const failedStream = startControlledRequest(models, failedModel);
+    await failedStarted.promise;
+    finishControlledRequest(failedModel, controls.get("model-b")!.stream, "error");
+    expect((await failedStream.result()).stopReason).toBe("error");
+
+    const afterFailureStream = startControlledRequest(models, afterFailureModel);
+    await afterFailureStarted.promise;
+    finishControlledRequest(afterFailureModel, controls.get("model-c")!.stream);
+    expect((await afterFailureStream.result()).stopReason).toBe("stop");
+  });
+  it("applies newer provider limits to existing registries and ignores stale snapshots", async () => {
+    const starts: string[] = [];
+    const controls = new Map<string, ControlledRequest>();
+    const signals = new Map<string, ReturnType<typeof signalOnStart>>();
+    const makeAccount = (modelId: string, limit: number | undefined, updatedAt: string) => {
+      const provider = {
+        ...keyedProvider,
+        id: "live-limit-provider-row",
+        modelId,
+        maxConcurrentRequests: limit,
+        updatedAt,
+      };
+      const model = buildProviderModel(provider);
+      const models = createAccountModels(provider, {
+        models: [model],
+        api: controlledProviderStreams((startedModel, stream) => {
+          starts.push(startedModel.id);
+          controls.set(startedModel.id, { modelId: startedModel.id, stream });
+          signals.get(startedModel.id)?.resolve();
+        }),
+      });
+      signals.set(modelId, signalOnStart());
+      return { model, models };
+    };
+    const start = (account: ReturnType<typeof makeAccount>) =>
+      startControlledRequest(account.models, account.model);
+
+    const first = makeAccount("live-a", 2, "2026-01-01T00:00:00.000Z");
+    const second = makeAccount("live-b", 2, "2026-01-01T00:00:00.000Z");
+    const firstStream = start(first);
+    const secondStream = start(second);
+    await Promise.all([signals.get("live-a")!.promise, signals.get("live-b")!.promise]);
+
+    const lowered = makeAccount("live-c", 1, "2026-01-01T00:00:01.000Z");
+    const stale = makeAccount("live-d", 3, "2026-01-01T00:00:00.000Z");
+    const loweredStream = start(lowered);
+    const staleStream = start(stale);
+
+    finishControlledRequest(first.model, controls.get("live-a")!.stream);
+    await firstStream.result();
+    expect(starts).toEqual(["live-a", "live-b"]);
+
+    finishControlledRequest(second.model, controls.get("live-b")!.stream);
+    await signals.get("live-c")!.promise;
+    expect(starts).toEqual(["live-a", "live-b", "live-c"]);
+
+    const cleared = makeAccount("live-e", undefined, "2026-01-01T00:00:02.000Z");
+    const clearedStream = start(cleared);
+    await Promise.all([signals.get("live-d")!.promise, signals.get("live-e")!.promise]);
+    expect(starts).toEqual(["live-a", "live-b", "live-c", "live-d", "live-e"]);
+
+    for (const account of [lowered, stale, cleared]) {
+      finishControlledRequest(account.model, controls.get(account.model.id)!.stream);
+    }
+    await Promise.all([loweredStream.result(), staleStream.result(), clearedStream.result()]);
+  });
+
+  it("keeps concurrent requests uncapped when the provider setting is absent", async () => {
+    const firstStarted = signalOnStart();
+    const secondStarted = signalOnStart();
+    const controls = new Map<string, ControlledRequest>();
+    const provider = { ...keyedProvider, id: "unlimited-provider-row" };
+    const firstModel = buildProviderModel({ ...provider, modelId: "model-a" });
+    const secondModel = buildProviderModel({ ...provider, modelId: "model-b" });
+    const models = createAccountModels(provider, {
+      models: [firstModel, secondModel],
+      api: controlledProviderStreams((startedModel, stream) => {
+        controls.set(startedModel.id, { modelId: startedModel.id, stream });
+        if (startedModel.id === "model-a") firstStarted.resolve();
+        else secondStarted.resolve();
+      }),
+    });
+    const firstStream = startControlledRequest(models, firstModel);
+    const secondStream = startControlledRequest(models, secondModel);
+    await Promise.all([firstStarted.promise, secondStarted.promise]);
+    finishControlledRequest(firstModel, controls.get("model-a")!.stream);
+    finishControlledRequest(secondModel, controls.get("model-b")!.stream);
+    await Promise.all([firstStream.result(), secondStream.result()]);
+  });
+});
 describe("account-local Pi registries", () => {
   it("preserves native pricing tiers through a serialized model projection", () => {
     const native = builtinProviders().flatMap((provider) => provider.getModels())

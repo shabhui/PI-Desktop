@@ -20,28 +20,19 @@ async fn stop_terminates_the_command_the_runner_launched() {
     let nested_pid_file = dir.path().join("nested-pid.txt");
     let ps_path = |path: &std::path::Path| path.display().to_string().replace('\\', "/");
 
-    let nested_script = dir.path().join("nested.ps1");
-    std::fs::write(
-        &nested_script,
-        format!(
-            "[System.IO.File]::WriteAllText('{}', $PID); Start-Sleep -Seconds 120",
-            ps_path(&nested_pid_file)
-        ),
-    )
-    .unwrap();
-
-    let command_script = dir.path().join("command.ps1");
-    std::fs::write(
-        &command_script,
-        format!(
-            "[System.IO.File]::WriteAllText('{own}', $PID); \
-             Start-Process powershell -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','{nested}'; \
-             Start-Sleep -Seconds 120",
-            own = ps_path(&command_pid_file),
-            nested = ps_path(&nested_script),
-        ),
-    )
-    .unwrap();
+    // Inline commands preserve the normal execution policy and avoid making
+    // this process-lifetime test depend on permission to execute script files.
+    let nested_command = format!(
+        "[System.IO.File]::WriteAllText('{}', $PID); Start-Sleep -Seconds 120",
+        ps_path(&nested_pid_file)
+    );
+    let command_script = format!(
+        "[System.IO.File]::WriteAllText('{own}', $PID); \
+         Start-Process powershell -ArgumentList @('-NoProfile','-NonInteractive','-Command','{nested}') -WindowStyle Hidden; \
+         Start-Sleep -Seconds 120",
+        own = ps_path(&command_pid_file),
+        nested = nested_command.replace('\'', "''"),
+    );
 
     let state = tokio::sync::Mutex::new(crate::state::AppState::open(dir.path()).unwrap());
     let session_id = {
@@ -49,8 +40,8 @@ async fn stop_terminates_the_command_the_runner_launched() {
         new_session(&st)
     };
     let command = format!(
-        "powershell -NoProfile -ExecutionPolicy Bypass -File '{}'",
-        command_script.display()
+        "powershell -NoProfile -NonInteractive -Command '{}'",
+        command_script.replace('\'', "''")
     );
     let id = spawn_background_task_detached(
         &state,

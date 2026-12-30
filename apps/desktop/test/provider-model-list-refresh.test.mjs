@@ -156,4 +156,62 @@ test("refresh hides unlisted chat choices and preserves editable configured bind
   assert.deepEqual(ids(render(), "provider-models-row-id"), [
     "gpt-6-sol", "claude-sonnet-4-5", "gpt-6-astra", "new-model",
   ]);
+
+  await t.test("Magpie caps replace the catalog and stale manual values on refresh and reopen", async () => {
+    const { mkdtemp, mkdir, rm, writeFile } = await import("node:fs/promises");
+    const { join } = await import("node:path");
+    const { tmpdir } = await import("node:os");
+    const home = await mkdtemp(join(tmpdir(), "pi-model-limits-"));
+    const previous = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = home;
+    try {
+      await mkdir(join(home, "magpie"));
+      const ids = ["azurekiln/gpt-6.2-astra", "auto/gpt-6.2-astra", "any/gpt-6.2-astra", "group/back"];
+      const save = context => writeFile(join(home, "magpie/providers.json"), JSON.stringify({
+        providers: [{ id: "azurekiln", models: ["gpt-6.2-astra"], contexts: { "*": context } }],
+        groups: [{ id: "back", context, output: 32_000 }],
+      }));
+      await save(312_000);
+      Object.assign(row, { id: "magpie", name: "Magpie", baseUrl: "http://127.0.0.1:3425/agent/pi/v1",
+        models: ids.map(id => ({ ...bindingForCustomModel(id), contextWindow: 1_050_000, contextWindowSource: "user" })) });
+      cachedModels = [];
+      globalThis.fetch = async () => Response.json({ data: ids.map(id => ({ id, context_window: 1_050_000,
+        max_output_tokens: 32_000, native_endpoints: ["/v1/responses"] })) });
+      const check = (html, window) => {
+        const menu = composerModelsForProvider(row, discovery.models);
+        for (const id of ids) {
+          assert.equal(limitsFor(html, "provider-models-row-id", "provider-models-row-limits", id), `${formatTokenCount(window)} · 32K`, id);
+          assert.equal(menu.find(m => m.modelId === id).contextWindow, window);
+          assert.equal(resolveContextWindow(row.id, id, { [row.id]: discovery.models }, [row]), window);
+        }
+      };
+      check(await refresh(), 312_000);
+      assert.ok(persisted.every(m => m.contextWindow === 1_050_000));
+      cachedModels = cachedModels.map(({ modelId, displayName, reportedContextWindow }) => ({
+        modelId, displayName, reportedContextWindow, contextWindow: 1_050_000, discoveryState: "published", source: "user",
+      }));
+      await save(240_000);
+      discovery = { status: "ready", ...await handlers.get(IPC.invoke.providersListModels)({ providerId: row.id, source: "cache" }) };
+      for (const id of ids) {
+        const model = discovery.models.find(m => m.modelId === id);
+        assert.equal(model.contextWindow, 240_000);
+        assert.equal(model.limit.context, 240_000);
+      }
+      check(await refresh(), 240_000);
+      globalThis.fetch = async () => Response.json({ data: [
+        { id: "any/alias", magpie_prefers: "/v1beta/models" },
+        { id: "auto/alias", magpie_prefers: "/v1/chat/completions", input_modalities: ["text", "image", "video"] },
+        { id: "group/alias", magpie_prefers: "/v1beta/models", input_modalities: ["text"] },
+      ] });
+      await refresh();
+      const inputs = id => discovery.models.find(m => m.modelId === id).modalities.input;
+      assert.deepEqual(inputs("any/alias").sort(), ["audio", "image", "text", "video"]);
+      assert.deepEqual(inputs("auto/alias").sort(), ["image", "text"]);
+      assert.deepEqual(inputs("group/alias"), ["text"]);
+    } finally {
+      if (previous === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = previous;
+      await rm(home, { recursive: true, force: true });
+    }
+  });
 });

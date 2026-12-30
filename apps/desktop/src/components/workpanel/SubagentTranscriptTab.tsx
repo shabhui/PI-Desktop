@@ -1,4 +1,4 @@
-import { Fragment, useLayoutEffect, useMemo } from "react";
+import { Fragment, useLayoutEffect, useMemo, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 import type { SubagentLiveSummary } from "@pi-desktop/shared";
 import { AssistantTurnBody } from "../../features/chat/transcript/AssistantTurnBody";
@@ -10,6 +10,7 @@ import { useFollowScroll } from "../../hooks/use-follow-scroll";
 import { useTranscriptSearchFocus } from "../../hooks/use-transcript-search-focus";
 import { useTranscriptView } from "../../hooks/use-transcript-view";
 import { DisclosureAnchorContext } from "../../lib/disclosure-anchor-context";
+import { isRemoteSession, sessionAllows } from "../../lib/remote-session-safety";
 import { delegationIdForMessage } from "../../lib/subagent-panel";
 import { liveSubagentOutcome } from "../../lib/subagent-live";
 import {
@@ -17,14 +18,15 @@ import {
   type DelegationResult, type SubagentOutcome,
 } from "../../lib/subagent-topology";
 import { getAssistantTurnSummary } from "../../lib/transcript-summary";
-import { buildSubagentTranscript } from "../../lib/subagent-transcript";
+import { buildSubagentResumePrompt, buildSubagentTranscript } from "../../lib/subagent-transcript";
 import { TranscriptSearchContext } from "../../lib/transcript-search-context";
 import { SlotSessionProvider } from "../../plugins/renderer-slots/use-slots";
 import { useAppStore } from "../../stores/app-store";
 import { useLiveSubagentIndex } from "../../features/chat/subagents/live-subagents-store";
 import { IconArrowDown } from "../icons";
-import { TooltipButton } from "../ui";
+import { Button, Textarea, TooltipButton } from "../ui";
 
+/** Follow-ups resume a settled chain through its idle parent, not a second runtime. */
 export function SubagentTranscriptTab({ delegationId }: { delegationId: string }) {
   const sessionId = useAppStore((state) => state.activeSessionId);
   if (!sessionId) return null;
@@ -39,14 +41,21 @@ export function SubagentTranscriptTab({ delegationId }: { delegationId: string }
 
 function SubagentTranscriptSurface({ sessionId, delegationId }: { sessionId: string; delegationId: string }) {
   const { t } = useTranslation();
-  const { messages, focus } = useTranscriptView(sessionId);
+  const transcript = useTranscriptView(sessionId);
+  const { messages, focus } = transcript;
   const parentRunning = useAppStore((state) => state.runningSessions[sessionId] ?? false);
+  const parentSession = useAppStore((state) => state.sessions.find((session) => session.id === sessionId));
+  const sendPrompt = useAppStore((state) => state.sendPrompt);
+  const showToast = useAppStore((state) => state.showToast);
+  const [draft, setDraft] = useState("");
+  const [submitting, setSubmitting] = useState(false);
   const liveSubagents = useLiveSubagentIndex(sessionId);
   const transcriptResult = useMemo(
     () => buildSubagentTranscript(messages, delegationId),
     [messages, delegationId],
   );
-  const latest = transcriptResult?.turns.at(-1)?.call;
+  const latestTurn = transcriptResult?.turns.at(-1);
+  const latest = latestTurn?.call;
   const latestDelegationId = latest ? delegationIdForMessage(latest) : delegationId;
   const liveMatch = liveSubagents.get(latestDelegationId);
   const tools = useMemo(() => messages
@@ -60,41 +69,51 @@ function SubagentTranscriptSurface({ sessionId, delegationId }: { sessionId: str
     : statuses.get(delegationId) ?? (liveMatch && liveSubagentOutcome(liveMatch));
   const running = latestOutcome === "running" && (Boolean(liveMatch) || Boolean(latest && parentRunning));
   const stopId = running && (!latest || !delegationIsCreating(latest)) ? latestDelegationId : undefined;
+  const agentName = transcriptResult?.agentName ?? liveMatch?.agentName;
+  const liveRunning = liveMatch?.status === "running";
   const modelId = latest ? delegateModelId(latest) : "";
   const thinkingLevel = latest ? delegateThinkingLevel(latest) : undefined;
   const modelDetails = [
     modelId && `${t("chat.model")}: ${modelId}`,
     thinkingLevel && `${t("chat.reasoningLevel")}: ${thinkingLevel}`,
   ].filter(Boolean).join(" · ");
+  // A historical page may not contain the actual last run of this chain.
+  const canResume = Boolean(sessionId && agentName && !parentRunning && !transcript.hasMoreAfter &&
+    !isRemoteSession(parentSession ?? { id: sessionId }) && parentSession?.source !== "pi-native" &&
+    sessionAllows(parentSession, "canPrompt") && sessionAllows(parentSession, "canUseLocalTools") && (
+      latestTurn?.status === "completed" || latestTurn?.status === "failed" || latestTurn?.status === "timed_out"
+    ));
+  const placeholder = t(canResume ? "panel.subagentContinuePlaceholder" : "panel.subagentReadOnly");
+
+  async function submitFollowUp(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!canResume || !latestTurn || !agentName || submitting || !draft.trim()) return;
+    const prompt = buildSubagentResumePrompt(agentName, latestTurn.delegationId, draft);
+    setSubmitting(true);
+    try {
+      if (await sendPrompt(prompt, undefined, sessionId)) setDraft("");
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : String(error), { variant: "error" });
+    } finally {
+      setSubmitting(false);
+    }
+  }
   const {
-    scrollRef,
-    contentRef,
-    showJump,
-    handleScroll,
-    jumpToLatest,
-    scheduleFollowScroll,
-    releaseFollow,
-    disclosureAnchorNotifier,
+    scrollRef, contentRef, showJump, handleScroll, jumpToLatest, scheduleFollowScroll,
+    releaseFollow, disclosureAnchorNotifier,
   } = useFollowScroll();
 
-  // A search request is claimed only by the delegation that owns the hit.
   const searchMessage = useMemo(() => focus && transcriptResult?.turns
     .flatMap((turn) => turn.messages)
     .find((message) => message.id === focus.messageId), [focus, transcriptResult]);
   const searchTarget = searchMessage ? focus : null;
   useTranscriptSearchFocus({
-    target: searchTarget,
-    source: searchMessage?.content ?? "",
-    scrollRef,
-    contentRef,
-    contentVersion: transcriptResult,
-    onNavigate: releaseFollow,
+    target: searchTarget, source: searchMessage?.content ?? "", scrollRef, contentRef,
+    contentVersion: transcriptResult, onNavigate: releaseFollow,
   });
-
   useLayoutEffect(() => {
     if (!searchTarget) jumpToLatest();
   }, [jumpToLatest, searchTarget]);
-
   useLayoutEffect(() => {
     scheduleFollowScroll();
   }, [transcriptResult, liveSubagents, scheduleFollowScroll]);
@@ -102,17 +121,9 @@ function SubagentTranscriptSurface({ sessionId, delegationId }: { sessionId: str
   return (
     <TranscriptSearchContext.Provider value={searchTarget}>
       <DisclosureAnchorContext.Provider value={disclosureAnchorNotifier}>
-       <div className="subagent-transcript-tab" data-testid="subagent-transcript-tab">
-          <div
-            ref={scrollRef}
-            data-scroll-owner="follow"
-            className="subagent-transcript-scroll"
-            onScroll={handleScroll}
-            role="log"
-            aria-live="polite"
-            aria-label={t("panel.subagent")}
-            tabIndex={0}
-          >
+        <div className="subagent-transcript-tab" data-testid="subagent-transcript-tab">
+          <div ref={scrollRef} data-scroll-owner="follow" className="subagent-transcript-scroll"
+            onScroll={handleScroll} role="log" aria-live="polite" aria-label={t("panel.subagent")} tabIndex={0}>
             <div ref={contentRef} className="subagent-transcript-list">
               {transcriptResult ? transcriptResult.turns.map(({ call, task, reply }) => {
                 const id = delegationIdForMessage(call);
@@ -125,13 +136,11 @@ function SubagentTranscriptSurface({ sessionId, delegationId }: { sessionId: str
                 ));
                 return <Fragment key={reply.id}>
                   <div className="message-row user">
-                    <div className="message-col">
-                      <div className="message-bubble">
-                        <CollapsibleUserText messageId={call.id} dir="auto">
-                          {task || t("panel.subagentTaskEmpty")}
-                        </CollapsibleUserText>
-                      </div>
-                    </div>
+                    <div className="message-col"><div className="message-bubble">
+                      <CollapsibleUserText messageId={call.id} dir="auto">
+                        {task || t("panel.subagentTaskEmpty")}
+                      </CollapsibleUserText>
+                    </div></div>
                   </div>
                   {inReply && (result?.reportKind ?? live?.reportKind) === "partial" ? (
                     <strong className="subagent-partial-label">{t("chat.subagentPartialOutput")}</strong>
@@ -157,41 +166,28 @@ function SubagentTranscriptSurface({ sessionId, delegationId }: { sessionId: str
             </div>
           </div>
           {showJump ? (
-            <TooltipButton
-              type="button"
-              className="jump-latest-btn subagent-transcript-jump"
-              tooltip={t("chat.scrollToBottom")}
-              ariaLabel={t("chat.scrollToBottom")}
-              onClick={jumpToLatest}
-            >
+            <TooltipButton type="button" className="jump-latest-btn subagent-transcript-jump"
+              tooltip={t("chat.scrollToBottom")} ariaLabel={t("chat.scrollToBottom")} onClick={jumpToLatest}>
               <IconArrowDown size={14} />
             </TooltipButton>
           ) : null}
-          <footer className="subagent-transcript-composer">
-            <div className="composer-shell">
-              <div className="composer-input-wrap">
-                <div className="composer-input subagent-composer-notice">{t("panel.subagentReadOnly")}</div>
-              </div>
-              {modelDetails || stopId ? (
-                <div className="composer-toolbar subagent-composer-toolbar">
-                  {modelDetails ? (
-                    <span className="subagent-composer-model" title={modelDetails}>
-                      {modelId ? <span className="composer-model-thinking-model">{modelId}</span> : null}
-                      {thinkingLevel ? <span className="composer-model-thinking-level">{thinkingLevel}</span> : null}
-                    </span>
-                  ) : null}
-                  {stopId ? (
-                    <SubagentStopButton
-                      delegationId={stopId}
-                      name={transcriptResult?.agentName ?? liveMatch?.agentName}
-                      running
-                      compact
-                    />
-                  ) : null}
-                </div>
-              ) : null}
+          <form className="subagent-transcript-composer" onSubmit={submitFollowUp}>
+            <Textarea disabled={!canResume || submitting} rows={2} aria-label={placeholder}
+              placeholder={placeholder} value={canResume ? draft : ""} onChange={(event) => setDraft(event.target.value)} />
+            <div className="subagent-transcript-composer-controls">
+              {modelDetails ? <span className="subagent-composer-model" title={modelDetails}>
+                {modelId ? <span className="composer-model-thinking-model">{modelId}</span> : null}
+                {thinkingLevel ? <span className="composer-model-thinking-level">{thinkingLevel}</span> : null}
+              </span> : null}
+              {stopId ? <SubagentStopButton delegationId={stopId} name={agentName} running compact /> : null}
+              <SubagentStopButton running={(parentRunning || liveRunning) && messages.some((message) =>
+                message.toolName === "Task" && subagentOutcome(message, statuses) === "running"
+              )} />
+              {canResume ? <Button type="submit" variant="secondary" size="sm" disabled={submitting || !draft.trim()}>
+                {t("chat.send")}
+              </Button> : null}
             </div>
-          </footer>
+          </form>
         </div>
       </DisclosureAnchorContext.Provider>
     </TranscriptSearchContext.Provider>

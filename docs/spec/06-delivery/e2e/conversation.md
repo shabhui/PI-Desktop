@@ -258,6 +258,22 @@ directory discovery; scratch bytes are verified exactly in Main.
 `composer-directory-paste.test.mjs` verifies byte preservation and existing
 folder/mixed-selection behavior. No system clipboard contents are changed.
 
+The full `e2e-composer-paste.mjs` also pastes twenty PNG files through the
+real clipboard event, preload and scratch writer. Verify five ordered batches
+of four files, byte-for-byte persistence and one ordered set of twenty chips.
+Assert zero preview reads on insertion, one read for opening the tenth image
+and one additional read for Next. Preserve hover, focus,
+zoom, retry after read or decode failure, delayed-result isolation and
+session switching. The OS-openable media alias and original must share a
+file identity, whether the platform uses a hard link or a legacy symlink.
+
+`composer-directory-paste.test.mjs` covers the 16 MiB batch boundary, larger
+single-file transfers, byte-count mismatches, whole-selection limits, home
+draft retention across batches and stopping on the first failed transfer.
+`referenced-image-visibility.test.mjs` covers near-viewport loading, the
+no-observer fallback, bounded and shared reads, cancellation, retries and
+session isolation during transcript playback.
+
 ## E2E-COMPOSER-DIRECTORY-PASTE: Native folder cards and lazy context
 
 - **Preconditions**: Synthetic folders/files with spaces, Unicode and XML-significant names.
@@ -299,6 +315,17 @@ folder/mixed-selection behavior. No system clipboard contents are changed.
 - Build a second history whose unique image bytes alone exceed 64 MiB through
   individually legal appends. Exercise bounded ID operations and retained-image
   restoration, fork, missing anchors and duplicate operation retries.
+- Read the same data through action windows: confirm each response is below
+  2 MiB, all IDs and user text survive in order, and tool-image bytes are not
+  duplicated in previews. A bounded fork returns the newest 100 rows, and an
+  earlier page of the child still has the exact original tool image.
+- In that same image history start and cancel five consecutive turns. Retract
+  each pending prompt twice. Only the first attempt removes a row and the
+  retained count and image data stay unchanged after restart.
+- Send twenty copies of one large image. Check that the transport carries
+  ordered refs, not twenty base64 payloads, and that the sidecar reads the
+  blob once. Mutating it or substituting an outside path must fail. Exercise
+  image path fallbacks, line references and audio/video placement separately.
 - Unit/process gates also cover old-format files/outbox, corrupted references,
   failed conversion/drain, late callbacks and real sidecar restore errors.
 - The original Windows incident did not identify the failed RPC method; this
@@ -469,6 +496,22 @@ folder/mixed-selection behavior. No system clipboard contents are changed.
 - **Coverage:** `pnpm test:e2e:async-scheduling` covers the 40-batch path and
   Stop all. Runtime delegation tests, Desktop component tests and
   `subagent-handoff.test.mjs` cover failure, confirmation and handoff edges.
+
+## E2E-CHAT-fork-long-history
+
+- **Entry:** `node scripts/e2e-large-session.mjs` and the same command with
+  `--large`. Use the candidate Host and an isolated temporary profile.
+- **Steps:** Branch through the last completed response in a 38,410,744-byte
+  fixture and in a history over 620 MiB. Query an independent session while
+  the fork runs. Read the first original message and checkpoint from the child.
+- **Expected:** Independent metadata reads complete before publication. The
+  fixture response is under 8 MiB and has at most 100 rows, correct cursors,
+  new IDs, a remapped checkpoint and no retained tail. A lossless read still
+  has the complete first message and retained tail. Report timings rather
+  than treating a developer-machine time as a release threshold.
+- **Related:** `session-fork-running.test.mjs` covers deduplication and focus;
+  `bounded-history-mutations.test.mjs` covers targeted edits, retries and Stop;
+  Rust fork tests cover rejected stale copies and interrupted search indexing.
 
 ## E2E-CHAT-fork-completed-reply-while-running
 
@@ -3585,20 +3628,20 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   rows are untouched. Desktop journey
   remains Draft.
 
-## E2E-146: A turn that produces no visible text re-runs once
+## E2E-146: A turn without visible text keeps recovering until output or Stop
 
 - **Preconditions**: A project-bound Agent session uses a deterministic provider
   fixture that ends one turn with no tool call and no text — once with reasoning
-  content present, once with nothing at all; a second fixture run ends both the
-  first turn and the re-run that way.
+  content present, once with nothing at all. A second fixture returns several
+  consecutive silent replies before succeeding or being stopped.
 - **Steps**:
   1. Start an Agent turn with the reasoning-only fixture and watch the
      transcript while the runtime recovers.
   2. Inspect the transcript, session state, and terminal diagnostics afterwards.
   3. Repeat with the nothing-at-all fixture.
-  4. Repeat with the twice-silent fixture and inspect the terminal error message,
-     its details disclosure, and its action button.
-  5. Click the error's retry action.
+  4. Repeat with multiple silent attempts. Pause during backoff, resume, and
+     allow the provider to answer. Repeat with infinite provider retry off.
+  5. Stop a separate turn during backoff and send a new prompt.
   6. Reload the session and verify what stayed durable.
 - **Expected**:
   - The recovered turn keeps the same visible assistant message id, emits one
@@ -3606,20 +3649,19 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   - The empty assistant is removed from model context before the re-run, so the
     provider never receives two assistant messages in a row, and it is never
     appended to the durable transcript.
-  - The terminal diagnostics identify the empty-response recovery and the
-    re-run's outcome.
-  - The second silence emits one terminal retriable `EMPTY_MODEL_RESPONSE`
-    assistant error and lifecycle event; the message names both attempts, and
-    the retry action re-sends the last prompt.
+  - The first retry is immediate. Further silent attempts wait 1, 2, 4 and
+    then 8 seconds each, with no intervening error or terminal event.
+    Pause sends no requests. Stop cancels the wait and closes the turn once;
+    a subsequent prompt starts cleanly with its own retry schedule.
   - A turn whose text is empty because it requested tools is untouched, and so
     is an aborted or already-failed turn.
-  - Only one re-run happens per prompt, including after context-overflow
-    recovery within the same prompt.
+  - Recovery after a compaction or tool batch does not repeat tool effects.
 - **Specs linked**: `03-runtime/02-agent-runtime.md` §5e, §7,
   `03-runtime/08-error-codes.md` §3.2, `08-meta/decisions-log.md` (D193)
 - **Acceptance**: C (chat & stream), F (persistence), H (diagnostics), Quality
 - **Milestone**: M5
-- **Status**: Unit-covered (`runtime.test.ts`); full provider/UI journey Draft
+- **Status**: Covered by `runtime.test.ts`, `provider-recovery-flow.test.ts`
+  and the local SSE completion scenario; full desktop journey Draft.
 
 ## E2E-COMPOSER-local-file-references: Native file paste keeps paths and sizes
 
@@ -4045,6 +4087,20 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 - **Milestone**: M5.
 - **Status**: Automated by `node --test apps/desktop/test/compaction-summary-user-path.test.mjs`.
 
+## E2E-CHAT-compaction-focus: Remember summary priorities per conversation
+
+- Save a priority from the context inspector. Simulate a failed save, retry,
+  reopen, clear, and switch conversations while a read is pending. Confirm
+  the saved text never crosses into another conversation. The conversation
+  menu must also offer the editor before the first usage report.
+- Restart the Host and verify isolation from a branch. In a warm runtime,
+  trigger automatic compaction, update the focus and run `/compact`. Check
+  only the respective summary requests contain the priority text, not normal
+  chat requests. Deleting the conversation removes the setting.
+- Automated coverage: `apps/desktop/test/usage-cost-user-path.test.mjs`,
+  `scripts/e2e-context-usage-compaction.mjs`, `scripts/e2e-compaction-convergence.mjs`
+  and `cargo test -p host-core --locked session_compaction_focus`.
+
 ## E2E-164: Context compaction preserves the active task boundary
 
 - **Preconditions**: A provider fixture can complete multiple sequential tasks,
@@ -4269,7 +4325,12 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   `chat-ref-resolve.test.mjs`, `markdown-image-paths.test.mjs`,
   `tool-row-file-refs.test.mjs`); `scripts/e2e-file-ref-line-scroll.mjs`
   checks the Windows scratch link through the renderer with a fixture host;
-  full Windows filesystem journey Draft.
+  `scripts/e2e-native-workspace-files.mjs` renders sanitized Markdown links
+  and images for a local temp file named `output #1/100% 对照 [ok].png`,
+  including a file URL and mixed/extra Windows separators. The resulting
+  targets must agree, resolve to that exact file and return a PNG via the
+  contained Electron IPC reader using only the owning session's metadata.
+  A missing native session never falls back to the selected project.
 
 ## E2E-CHAT-file-ref-opens-the-surface-that-owns-it
 
@@ -4504,13 +4565,13 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
   sidecar, read its successful result, and complete the coordinator summary.
   2) Claim the completion by dispatch key; run the recipient against an empty SSE
   response. 3) Run another human request, copied completion framing, a ledger
-  task, and a ledger message against empty responses. 4) Keep a parent turn
+  task, and a ledger message against two empty replies then an answer. 4) Keep a parent turn
   open, settle two compatible worker deliveries, then end the parent turn and
   claim the queued reports. Dispose the recipient runtime and ask a follow-up.
 - **Expected**: The original result remains unchanged. The completion has one
   provider request, no error, one terminal lifecycle, completed ledger status,
-  and no acknowledgement callback. Each ordinary input still retries once and
-  ends with `EMPTY_MODEL_RESPONSE`, and no request the recipient sends after
+  and no acknowledgement callback. Each ordinary input recovers on the third
+  request with a single completed answer, and no request the recipient sends after
   the silent notice carries an empty assistant message. Unit coverage
   additionally rejects missing reply-to IDs/wrong targets, spends the exception
   on a tool batch, keeps it across a provider retry, revokes it once accepted
@@ -5698,8 +5759,10 @@ Build two actual runtimes with identical configuration and different scratch dir
   and a loopback provider.
 - The default fixture has 38,410,744 transcript bytes and 82 messages. Verify
   a complete unwindowed read and an independent append on the same connection.
-  The large fixture contains about 620 MiB. Traverse every physical page and
-  verify that its messages and bodies survive.
+  The large fixture contains about 620 MiB, above the JavaScript string
+  limit. Traverse it with the renderer's revision-pinned action reader. Check
+  IDs, full 1 MiB message bodies, recent Unicode text and continuous offsets.
+  Each reply including metadata must stay below 9 MiB for this fixture.
 - Open the tail and preceding page. Stop the Host and leave an interrupted
   checkpoint append in the compacted session and an interrupted message
   append in the uncheckpointed session. Restart the Host, append a prompt to

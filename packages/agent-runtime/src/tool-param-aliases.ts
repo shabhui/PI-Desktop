@@ -22,8 +22,8 @@ export const TOOL_PARAM_ALIASES: Record<string, Record<string, string>> = {
   Write: { ...PATH_ARG_ALIASES },
   Edit: { ...PATH_ARG_ALIASES },
   BrowserPreview: { ...PATH_ARG_ALIASES },
-  Glob: { query: "pattern" },
-  Grep: { query: "pattern" },
+  Glob: { query: "pattern", directory: "path", cwd: "path", search_path: "path" },
+  Grep: { query: "pattern", directory: "path", cwd: "path", search_path: "path", ...PATH_ARG_ALIASES },
 };
 
 /** Longest argument value quoted back in a diagnostic. */
@@ -87,7 +87,8 @@ export function requireAliasedParams(toolName: string, params: unknown): void {
   const aliases = TOOL_PARAM_ALIASES[toolName];
   if (!aliases || !isRecord(params)) return;
   for (const canonical of new Set(Object.values(aliases))) {
-    if (params[canonical] !== undefined) continue;
+    if ((canonical === "path" && (toolName === "Glob" || toolName === "Grep")) ||
+        params[canonical] !== undefined) continue;
     // A weaker model that keeps hitting this error gives up on the tool and
     // silently switches to Bash (issue #454). Naming the accepted spellings and
     // showing a minimal example lets the next call self-correct instead of the

@@ -53,6 +53,7 @@ const HOST_PROXY_ALLOWED = new Set([
   "tools.list",
   "session.get",
   "session.restoreContext",
+  "session.getCompactionFocus",
   "contextStrategy.read",
   "contextStrategy.validate",
   "contextStrategy.write",
@@ -400,31 +401,37 @@ export class AgentSidecar {
     else this.vendorAuthBindings.delete(id);
   }
 
+  /** Add a vendor account only after Main authorizes a delegated or switched model. */
   addVendorAuthBinding(sessionId: string, providerId: string, target?: { turnId: string; version: number }): boolean {
-    const bindings = this.vendorAuthBindings.get(sessionId) ?? new Set<string>();
-    if (target) this.modelBindingTargets.set(sessionId, target);
-    const added = !bindings.has(providerId);
-    bindings.add(providerId);
-    this.vendorAuthBindings.set(sessionId, bindings);
+    const id = sessionId.trim();
+    const provider = providerId.trim();
+    if (!id || !provider) return false;
+    const bindings = this.vendorAuthBindings.get(id) ?? new Set<string>();
+    if (target) this.modelBindingTargets.set(id, target);
+    const added = !bindings.has(provider);
+    bindings.add(provider);
+    this.vendorAuthBindings.set(id, bindings);
     return added;
   }
 
   stageVendorAuthBinding(sessionId: string, providerId: string, target: { turnId: string; version: number }): () => void {
     // A rejected selection must not fence ordinary releases for its predecessor.
-    const previous = this.modelBindingTargets.get(sessionId);
+    const id = sessionId.trim();
+    const provider = providerId.trim();
+    const previous = this.modelBindingTargets.get(id);
     const staged = { ...target };
-    const added = this.addVendorAuthBinding(sessionId, providerId, staged);
+    const added = this.addVendorAuthBinding(id, provider, staged);
     return () => {
-      const current = this.modelBindingTargets.get(sessionId);
+      const current = this.modelBindingTargets.get(id);
       if (current !== staged || current.settled) return;
-      if (previous) this.modelBindingTargets.set(sessionId, previous);
-      else this.modelBindingTargets.delete(sessionId);
-      if (added) this.removeVendorAuthBinding(sessionId, providerId);
+      if (previous) this.modelBindingTargets.set(id, previous);
+      else this.modelBindingTargets.delete(id);
+      if (added) this.removeVendorAuthBinding(id, provider);
     };
   }
 
   removeVendorAuthBinding(sessionId: string, providerId: string): void {
-    this.vendorAuthBindings.get(sessionId)?.delete(providerId);
+    this.vendorAuthBindings.get(sessionId.trim())?.delete(providerId.trim());
   }
 
   clearVendorAuthBindings(sessionId: string): void {
@@ -501,11 +508,11 @@ export class AgentSidecar {
   }
 
   private subagentModelResolver:
-    | ((key: string) => Promise<unknown>)
+    | ((key: string, sessionId: string) => Promise<unknown>)
     | null = null;
 
   setSubagentModelResolver(
-    resolver: (key: string) => Promise<unknown>,
+    resolver: (key: string, sessionId: string) => Promise<unknown>,
   ): void {
     this.subagentModelResolver = resolver;
   }
@@ -523,7 +530,7 @@ export class AgentSidecar {
         { code: -32602 },
       );
     }
-    return this.subagentModelResolver(key);
+    return this.subagentModelResolver(key, String(params.sessionId ?? "").trim());
   }
 
   private async onLine(line: string) {

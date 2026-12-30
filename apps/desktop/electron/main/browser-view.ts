@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import type { BrowserAction, BrowserState } from "@pi-desktop/shared";
 import { isAllowedHttpUrl, parseAllowedExternalUrl } from "./safe-open-external";
 import { BrowserBackingHost } from "./browser-backing-host";
+import { BROWSER_SCREENSHOT_DEADLINE_MS, withBrowserScreenshotDeadline } from "./browser-screenshot";
 
 /**
  * Work panel embedded preview browser (D100, ADR 0019).
@@ -214,8 +215,22 @@ export class BrowserPane {
   }
 
   /** Captures and pointer input share one page-local viewport owner. */
-  captureScreenshot<T>(capture: (wc: WebContents) => Promise<T>): Promise<T> {
-    return this.withStableViewport(capture);
+  captureScreenshot<T>(
+    capture: (wc: WebContents) => Promise<T>,
+    deadline = Date.now() + BROWSER_SCREENSHOT_DEADLINE_MS,
+  ): Promise<T> {
+    return this.withStableViewport(async (wc) => {
+      // Hidden, idle WebContentsViews stop producing compositor frames even
+      // with background throttling disabled. Keep frames flowing only while
+      // CDP captures; never show or focus the backing window.
+      const firstFrame = new Promise<void>((resolve) => wc.beginFrameSubscription(false, () => resolve()));
+      try {
+        await withBrowserScreenshotDeadline(() => firstFrame, deadline, "first compositor frame");
+        return await capture(wc);
+      } finally {
+        if (!wc.isDestroyed()) wc.endFrameSubscription();
+      }
+    });
   }
 
   withStableViewport<T>(operation: (wc: WebContents) => Promise<T>): Promise<T> {

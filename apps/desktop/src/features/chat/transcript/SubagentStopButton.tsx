@@ -22,17 +22,20 @@ export function SubagentStopButton({
   const paneSessionId = useSlotSessionId();
   const localToolsAllowed = useChatSessionCapability("canUseLocalTools");
   const sessionId = useAppStore(state => paneSessionId || state.activeSessionId);
-  const source = useAppStore(state => state.sessions.find(session => session.id === state.activeSessionId)?.source);
+  const source = useAppStore(state => state.sessions.find(session => session.id === sessionId)?.source);
   const busy = useStops(state => sessionId ? state.busy[sessionId] : undefined);
   const pending = useStops(state => sessionId ? state.pending[sessionId] : undefined);
   const stopping = delegationId ? pending?.includes(delegationId) : false;
   const stoppingRequest = busy && (!delegationId || !busy.ids || busy.ids.includes(delegationId));
   useEffect(() => {
     if (running || !sessionId || !delegationId || !stopping) return;
-    useStops.setState(state => ({ pending: {
-      ...state.pending,
-      [sessionId]: (state.pending[sessionId] ?? []).filter(id => id !== delegationId),
-    } }));
+    useStops.setState(state => {
+      const pending = { ...state.pending };
+      const remaining = (pending[sessionId] ?? []).filter(id => id !== delegationId);
+      if (remaining.length) pending[sessionId] = remaining;
+      else delete pending[sessionId];
+      return { pending };
+    });
   }, [running, sessionId, delegationId, stopping]);
   if (!running || !localToolsAllowed || !sessionId || source === "remote" || source === "pi-native") return null;
 

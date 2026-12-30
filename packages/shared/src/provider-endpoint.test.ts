@@ -8,6 +8,7 @@ import {
   discoveryStyleForApiStyle,
   inferEndpointProfile,
   isLocalEngineBaseUrl,
+  magpieGateway,
   matchEndpointOperation,
   parseEndpointInput,
 } from "./provider-endpoint.js";
@@ -22,6 +23,20 @@ const operationInputs: ReadonlyArray<[string, string]> = [
   ["https://api.foo.com/v1/responses", "https://api.foo.com/v1"],
   ["https://api.foo.com/v1/messages", "https://api.foo.com/v1"],
 ];
+
+describe("Magpie gateway routes", () => {
+  it("uses the agent catalog even when an operation URL was saved", () => {
+    for (const suffix of ["/v1/messages", "/v1/chat/completions/", "/v1/responses", "/v1beta/models"]) {
+      expect(magpieGateway("Magpie", `https://relay.example/p/agent/pi${suffix}`)).toEqual({
+        root: "https://relay.example/p", route: "https://relay.example/p/agent/pi",
+        modelsUrl: "https://relay.example/p/agent/pi/v1/models", local: false,
+      });
+    }
+    expect(magpieGateway("Relay", "https://relay.example/agent/pi/v1")).toBeUndefined();
+    expect(magpieGateway("Magpie", "https://relay.example/v1?token=fixture")).toBeUndefined();
+    expect(magpieGateway("Magpie", "https://relay.example/agent/messages/v1")?.route).toBe("https://relay.example/agent/messages");
+  });
+});
 
 describe("endpoint input parsing", () => {
   it("completes a bare host with https instead of guessing another origin", () => {

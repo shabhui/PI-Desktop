@@ -120,9 +120,53 @@ journeys cover successful reads, saves and directory browsing.
   File symbolic links run where the OS grants creation; otherwise record an
   explicit skip and retain hard-link coverage. This is dispatch/content evidence,
   not a production throughput or Electron UI measurement.
-- Run scripts/e2e-task-read-batches.mjs for both Task/read model orders. Task
-  returns its started notice; the later parent read waits for the writable
-  shared-workspace delegate to settle. Task-only fan-out remains available.
+- Run scripts/e2e-task-read-batches.mjs with Python available. Task returns
+  started; same-batch Read/Glob/Grep/codemode complete while its writable child
+  is gated. An explicit TaskWait joins the final output before the next Read.
+  The child executes real Python unittest RED/GREEN and py_compile via Bash.
+  Runtime tests exercise default 10 and configurable 1–64 delegate admission,
+  live changes without cancellation, and rejected missing required tools.
+  Host retains 8 global read/search slots and its existing bounded queue.
+- Run `node scripts/e2e-large-search.mjs` against the candidate Host. While
+  eight searches share an 8,192-entry tree, a direct Read must finish with
+  searches still queued. Check partial-result notices, subsequent Write and
+  drained counters. In a separate flat directory of 20,001 files, check a
+  direct literal lookup, identical results and offsets on concurrent retries
+  of the same page, all listing pages without omissions or duplicates, and
+  exactly one matching file across paged literal Grep calls. The Rust search
+  tests compare native enumeration with the rule-aware walker across sensitive
+  names, hidden entries, directories and patterns. Interrupt a seek before and
+  at its requested offset. A retry in the same session must resume at the first
+  unprocessed entry. After a partial page, resume with its `nextOffset`.
+  In `node scripts/e2e-parallel-read-batches.mjs`, verify that a content page
+  with `headLimit` set to one exposes `nextScanLine` to the model and the
+  next request resumes within that file without repeating the first hit.
+- Through the shared `HostProcess`, submit a 128-call mixed burst across eight
+  local sessions. Verify each write on disk and through Read. During a separate
+  64-search burst, issue an independent Read and Write. Verify control RPCs
+  remain responsive, both overload counters stay zero and the queue drains.
+- Run `scripts/e2e-multi-agent-read-fanout.mjs` against the same candidate Host.
+  Default mode uses ten real Runtime delegates for 20 waves of six file calls:
+  400 Read, 400 Glob, and 400 Grep results. `--64-delegates` runs 64 delegates
+  for three waves (384 calls of each kind, 1,152 total). All Host call IDs must
+  be distinct, reports must arrive through TaskWait, and active, queued, read,
+  and mutation counters must return to zero. This checks sustained fan-out
+  correctness, not a throughput or latency guarantee.
+- Rust `rpc::ingress::tests` drives the dispatcher used by `serve` with ten
+  producers and 60 queued executes. Batch abandon/close and abort must remain
+  reachable; every aborted result, cancellation registration, and budget entry
+  must drain. Separate cases fill all 80 tool ingress slots, check bounded
+  overflow/recovery in each domain, and drop execute while AppState is busy.
+  Another case fills the 32-active/64-total file-batch lane and verifies all 64
+  registrations drain while ordinary health remains admitted and control
+  capacity stays independent. `rpc::file_resolution::tests` gates blocking
+  metadata lookup to prove prompt cancellation without early worker-permit
+  release.
+- The settings user path opens Agent Behavior → Execution, changes the default
+  10 to valid bounds 1 and 64, saves on blur/Enter, and reopens with the saved
+  value. Invalid input must not persist; save failure restores the saved value
+  with a translated error. Sidecar tests lower/raise the limit while delegates
+  run, verify no cancellation/rebuild, and update during history restoration.
 - Rust file_batches/file_resources/tool_budget::file_tests cover actual native
   identities, cross-root aliases, unknown/missing targets, structural/register
   fences, independent resources, queue fairness and cancellation. Native RPC
@@ -132,13 +176,24 @@ journeys cover successful reads, saves and directory browsing.
   future and proves a conflicting write cannot acquire until that body finishes.
   Closing/abandoning metadata must not release running work. Snapshot/finalize
   and later rollback participate in the same Host file domain.
-- Independent identified writes with validated tickets may use two session
-  slots. Per-file native gates must observe both blocking bodies before either
-  is released, and retain the cancelled body's lease. Budget regressions cover
-  legacy/coordinated admission in both orders, conservative waiter draining,
-  reversed source order, global limits and cancellation after reservation.
-  Runtime E2E must preserve distinct snapshots and rollback for both writes;
-  this is correctness evidence, not a wall-clock throughput claim.
+- `rpc::file_batches::tests::cancelled_grep_reaps_child_and_unblocks_real_file_mutations`
+  starts an rg-shaped child behind a TCP gate, cancels through typed `tools.abort`
+  and transport-future drop, both with open stdout and after confirmed stdout
+  EOF. It verifies process exit (and Unix reaping), plus real tag-anchored Edit
+  and independent-path Write calls. Both must finish without a
+  Host restart and leave no active or queued permits. The fixture releases its
+  gate on failure; it never uses a live profile or an external provider.
+- Identified local writes with validated tickets may use up to four session
+  mutation slots and four global mutation slots. The real `spawn_blocking` gate
+  observes all four bodies before releasing any and verifies that a cancelled
+  call retains its lease. Budget regressions cover conservative/coordinated
+  admission in both orders, waiter draining, reversed source order, global
+  limits and cancellation after reservation.
+- `scripts/e2e-parallel-read-batches.mjs` exercises four same-session Writes
+  through Runtime and an isolated real Host, checks distinct review snapshots
+  and rollback, and retains alias-order coverage. This validates the end-to-end
+  contract, not body overlap; the Rust gate establishes overlap. No wall-clock
+  throughput claim is implied.
 - Runtime/pi integration tests cover parent/delegate registration, preparation
   order, validation/mode failures, Stop and model result order. Protocol adapter
   tests cover sealing, cleanup, remote/legacy fallback and equal provider IDs in
@@ -909,7 +964,7 @@ journeys cover successful reads, saves and directory browsing.
 ## E2E-BROWSER-capture-resize: Capture preserves live placement and restores the latest viewport
 
 - **Preconditions**: Isolated Electron profile and a local responsive page taller
-  than the visible browser viewport. No provider account is needed.
+  than the visible browser viewport. A local vision fixture records the screenshot-to-model request; no provider account is needed.
 - **Steps**: Start a full-page screenshot for pages taller than 2048px and verify
   proportional scaling to at most 1280×2048 output pixels. On a real Electron
   guest at device scale factor 2, test viewport and full-page capture at 80% and
@@ -924,6 +979,8 @@ journeys cover successful reads, saves and directory browsing.
   fullscreen so the panel moves or changes size. Also queue overlapping
   captures, switch resource tabs, hide and restore a captured page, fail a
   capture, close a tab with a queued capture, and recreate a destroyed guest.
+  Finally, invoke the bundled Browser screenshot tool during a vision-fixture
+  turn and inspect its result and the next provider request.
 - **Expected**: Full-page and viewport Browser captures are proportionally
   bounded to 1280×2048 actual encoded pixels independent of the page-reported
   device pixel ratio or page zoom; a viewport capture that already fits keeps
@@ -937,6 +994,11 @@ journeys cover successful reads, saves and directory browsing.
   queued capture to another page. A destroyed guest leaves no orphan native
   view when it is recreated or disposed. No screenshot is repeated to repair
   layout.
+- **Screenshot pixels**: The Browser tool returns the captured image as image
+  content with the Host-provided MIME type and pixel data. The following vision
+  request contains an image block; a file path or text-only description is not a
+  substitute. The renderer's duplicate display string does not repeat base64
+  bytes.
 - **Image failure recovery**: If a full-page image cannot be normalized, the tool
   result keeps its screenshot path/text and replaces the image with an omission
   message; the failed image is absent from later model requests.
@@ -944,11 +1006,13 @@ journeys cover successful reads, saves and directory browsing.
   30 seconds, it fails with `TIMEOUT`, detaches the stalled CDP session, and
   releases the page queue; the next capture reattaches and can run.
 - **Status**: Native Electron capture/resize and pending window-transition
-  placement path automated by
-  `node scripts/e2e-browser-capture-resize.mjs` (artifacts retained). The
-  production Host/Pane/CDP service paths for failure, queueing, tab closure,
-  guest recreation, and relocated-panel clipping are covered by
-  `apps/desktop/test/browser-capture-resize.test.mjs`.
+  placement path are automated by `scripts/e2e-browser-capture-resize.mjs`.
+  `apps/desktop/test/browser-capture-resize.test.mjs` covers production
+  Host/Pane/CDP service paths; `browser-plugin-image.test.mjs` verifies the
+  bundled Browser tool returns host pixels. `sidecar-browser-image.test.mjs`
+  runs that bundled tool through the real Agent Runtime sidecar to a loopback
+  OpenAI-compatible provider and asserts the next request contains the captured
+  bytes as an `image_url` data URL. No paid provider or live plugin instance is used.
 
 ## E2E-BROWSER-session-preview-race: Session switching does not expose a stale preview
 
@@ -1357,29 +1421,32 @@ journeys cover successful reads, saves and directory browsing.
   sidecar scenario runs through `pnpm test:e2e:hosted-search`. The broader full
   provider/UI journey remains Draft.
 
-## E2E-093: Mutating tools serialize and recover from stale edit context
+## E2E-093: Four independent writes preserve file-conflict ordering
 
-- **Preconditions**: A project-bound Agent session has a writable workspace;
-  the provider fixture can emit two same-session `Write`/`Edit` calls in one
-  tool batch; a second edit can be given a stale `tag`; a Bash command can
-  return a non-zero exit code with diagnostics.
+- **Preconditions**: A project-bound Agent session has a writable local
+  workspace; the provider fixture can emit four independent `Write` calls to
+  existing files in one batch, same-file aliases, a stale `Edit` tag, and a
+  Bash command that exits non-zero with diagnostics.
 - **Steps**:
-  1. Start a task that emits two mutations for the same session while also
-     emitting independent read/search calls.
-  2. Inspect the key tool result and transcript while the first mutation runs.
-  3. Force the second `Edit` to carry a `tag` that no longer hashes the file,
-     with anchors that recovery cannot remap, then allow the agent to re-read
-     the file and retry from the current contents.
-  4. Run a Bash command that exits non-zero and inspect its tool result and
-     inline state.
-  5. Repeat with an `ops` payload whose ranges overlap.
-  6. If the task uses a dedicated worktree outside the advertised workspace,
+  1. Emit four writes to distinct files alongside independent read/search calls.
+  2. Verify all four tool results and review snapshots, then roll them back and
+     check that every original file is restored.
+  3. Submit a read and write through different names for the same file in both
+     source orders; verify returned contents follow source order and no partial
+     or interleaved mutation appears.
+  4. Force an `Edit` to carry a stale `tag` with anchors recovery cannot remap,
+     then allow the agent to re-read and retry against current contents.
+  5. Run a Bash command that exits non-zero and inspect its result and inline state.
+  6. Repeat with an `ops` payload whose ranges overlap.
+  7. If the task uses a dedicated worktree outside the advertised workspace,
      verify its guarded Bash edit and resulting `git diff`.
 - **Expected**:
-  - Read/search calls may overlap. A session may execute two independent
-    identified local writes with validated batch tickets; conservative writes
-    remain exclusive within the session. Queued mutations consume no global
-    mutation capacity while waiting; total running writes stay bounded by two.
+  - Up to four identified local writes with validated batch tickets may run in
+    one session; unidentified or uncoordinated mutations remain single-flight.
+    Global writes stay bounded at four. Same-file aliases remain mutually
+    exclusive, and queued mutations consume no global capacity while waiting.
+  - The four writes succeed with distinct review snapshots; rolling them back
+    restores every original file. The Host budget drains after the batch.
   - The stale-tag edit fails without changing the file and returns
     `EDIT_TAG_MISMATCH` carrying the live tag and current content at the
     anchors; the overlapping-range payload fails with `EDIT_RANGE_INVALID`
@@ -2256,11 +2323,15 @@ journeys cover successful reads, saves and directory browsing.
   4. Prompt a turn that starts three delegates and then calls `TaskWait` with
      `mode: "any"`, `minCompleted: 1`; confirm it returns as soon as the first
      settles and that the still-running delegates keep running.
-  5. Start one delegate in an otherwise idle session and end the parent turn.
-     Confirm the delegate is still running when the next turn starts.
-  6. Start 63 more `Task` calls in that session and hold all 64 delegates open.
-     Confirm the 65th call returns a tool error naming the 64-delegate cap.
-     Stop one delegate with `TaskStop` and confirm a new `Task` can start.
+  5. Let the parent finish its model response without TaskWait/TaskStop; confirm
+     running delegates continue, remain discoverable through TaskList and can
+     be explicitly stopped. User Stop/Dispose still aborts owned delegates.
+  6. At the default limit, start ten Tasks and attempt an eleventh; confirm a
+     tool error naming the limit and that TaskStop frees a slot. Change the
+     setting to 16, start more work, then lower it to 2; existing work continues
+     and only later starts are blocked until capacity is available.
+     Set the limit to 64 and hold 64 delegates open across turns. Confirm the
+     65th call fails and stopping a delegate frees a slot.
   7. Reload the session; confirm the delegation card, its nodes, and the
      `TaskWait` rows persist and re-render collapsed, and that `TaskWait`
      re-reads a settled delegation's report by id without re-running it.
@@ -2292,13 +2363,12 @@ journeys cover successful reads, saves and directory browsing.
   leaves no `running` delegation. User Stop/Dispose abort the parent wait as
   well as delegates, and cancelled sessions do not remain `AGENT_BUSY` solely
   because a child is still settling. `TaskList`/`TaskStop` drive the lifecycle;
-  a `TaskStop` result and a finished turn never leave a live “Subagent working”
-  card; builtin `fixer` inherits the selected session permission mode, so
-  `auto` also covers explicit external paths without a duplicate authorization
-  prompt while `ask` and `accept-edits` retain their approval boundaries; a
-  global definition's declared scope is dropped; the per-session running cap
-  of 64 is enforced across turns; reloaded transcripts keep
-  their delegation topology.
+  a settled TaskStop result never leaves its stopped node marked working.
+  Builtin fixer inherits the selected session permission mode: auto allows
+  authorized external paths, while ask and accept-edits preserve approval
+  boundaries. The configured per-session limit (default 10, range 1–64) is
+  enforced without cancelling running delegates on a settings update.
+  Global definitions drop any declared scope. Reloaded transcripts preserve delegation topology.
 - **Specs linked**: `03-runtime/02-agent-runtime.md` §5f/§5f.1/§7.1,
   `03-runtime/03-tools-and-permissions.md` §10.2,
   `08-meta/decisions-log.md` (D242 amends D231), ADR 0089 and ADR 0100

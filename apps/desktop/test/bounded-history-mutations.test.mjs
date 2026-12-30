@@ -5,7 +5,7 @@ import test from "node:test";
 import ts from "typescript";
 import { register } from "node:module";
 import { ErrorCodes } from "../../../packages/shared/src/errors.ts";
-import { IPC, IPC_WHITELIST } from "../../../packages/shared/src/protocol.ts";
+import { IPC, IPC_WHITELIST, MAX_SESSION_COMPACTION_FOCUS } from "../../../packages/shared/src/protocol.ts";
 register(new URL("./helpers/ts-import-hooks.mjs", import.meta.url));
 const transcript = await import("../src/lib/session-transcript.ts");
 const continuationSource = await import("../src/lib/continuation-source.ts");
@@ -15,6 +15,7 @@ const transcriptDisplayMode = await import("../src/lib/transcript-display-mode.t
 const archiveSettings = await import("../src/lib/session-auto-archive.ts");
 const permissions = await import("../src/lib/pending-permissions.ts");
 const smartStop = await import("../src/lib/composer-smart-stop.ts");
+const transcriptAction = await import("../src/stores/runtime/transcript-action.ts");
 function load(relative, imports, globals = {}) {
   const source = fs.readFileSync(new URL(relative, import.meta.url), "utf8");
   const { outputText } = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } });
@@ -42,7 +43,7 @@ function harness(overrides = {}) {
     "../../lib/composer-smart-stop": smartStop, "../../lib/pending-permissions": permissions,
     "../../lib/session-transcript": transcript, "../../lib/workspace-review": {},
     "../../lib/continuation-source": continuationSource,
-    "../../lib/context-usage": { settleStoppedAssistantMetrics: (message) => message }, "../runtime/transcript-action": {},
+    "../../lib/context-usage": { settleStoppedAssistantMetrics: (message) => message }, "../runtime/transcript-action": transcriptAction,
   });
   const actions = createTranscriptSlice({ get: () => state, set: (update) => { state = { ...state, ...(typeof update === "function" ? update(state) : update) }; }, runtime, flushPendingSessionConfiguration: async () => {} });
   return { actions, calls, runtime, state: () => state, update: (next) => { state = { ...state, ...next }; } };
@@ -73,7 +74,7 @@ for (const outcome of ["success", "exception", "reply_started"]) {
   });
 }
 const { registerSessionIpc } = load("../electron/main/ipc/session-ipc.ts", {
-  electron: { shell: {} }, "node:fs": fs, "node:path": path, "@pi-desktop/shared": { ErrorCodes, IPC }, "../importers": {}, "../services/session-collaboration": {}, "../bootstrap/remote-hosts.js": {}, "../services/session-search": {}, "../experts/expert-launch": { validateSessionBaseModeSwitch: async () => undefined },
+  electron: { shell: {} }, "node:fs": fs, "node:path": path, "@pi-desktop/shared": { ErrorCodes, IPC, MAX_SESSION_COMPACTION_FOCUS }, "../importers": {}, "../services/session-collaboration": {}, "../bootstrap/remote-hosts.js": {}, "../services/session-search": {}, "../experts/expert-launch": { validateSessionBaseModeSwitch: async () => undefined },
 });
 function ipcHarness(pending = false, result = { ok: true }) {
   const handlers = new Map(); const events = [];
@@ -86,6 +87,30 @@ function ipcHarness(pending = false, result = { ok: true }) {
   });
   return { events, invoke: (channel, input) => { assert.equal(typeof handlers.get(IPC.invoke[channel]), "function"); return handlers.get(IPC.invoke[channel])(input); } };
 }
+test("compaction focus IPC validates local scope and never rewrites or loads the transcript", async () => {
+  const harness = ipcHarness(false, { focus: "Keep the constraints" });
+  const save = "sessionSetCompactionFocus";
+  const read = "sessionGetCompactionFocus";
+  for (const channel of [save, read]) {
+    assert.ok(IPC_WHITELIST.has(IPC.invoke[channel]));
+    for (const sessionId of ["", "remote:one", "native-pi:two", 5]) {
+      await assert.rejects(harness.invoke(channel, { sessionId, focus: "test" }));
+    }
+  }
+  for (const focus of [null, 42, "bad\0data", "x".repeat(2001)]) {
+    await assert.rejects(harness.invoke(save, { sessionId: "one", focus }));
+  }
+  assert.deepEqual(harness.events, []);
+  assert.equal((await harness.invoke(save, { sessionId: "one", focus: " Keep the constraints ", extra: 1 })).focus, "Keep the constraints");
+  await harness.invoke(read, { sessionId: "one", focus: "never write on read" });
+  await harness.invoke(save, { sessionId: "one", focus: " " });
+  assert.deepEqual(harness.events, [
+    ["session.setCompactionFocus", { sessionId: "one", focus: "Keep the constraints" }],
+    ["session.getCompactionFocus", { sessionId: "one" }],
+    ["session.setCompactionFocus", { sessionId: "one", focus: "" }],
+  ]);
+});
+
 for (const [channel, method, input] of [
   ["sessionDeleteMessage", "session.deleteMessage", { sessionId: "s", messageId: "u1" }],
   ["sessionRetractPendingPrompt", "session.retractPendingPrompt", { sessionId: "s", userMessageId: "u2", turnId: "turn" }],
@@ -113,12 +138,13 @@ test("failed optimistic delete preserves unrelated callbacks received while awai
 });
 
 
-test("smart stop refuses a different pending user projected during its reload", async () => {
+test("smart stop refuses a different pending user projected during cancellation", async () => {
   const messages = previous.slice(0, 4);
   const submitted = { messageCountBeforeSend: 3, draft: { text: "second", fileReferences: [] } };
   let h;
-  h = harness({ state: { messages, isRunning: true }, runtime: {
-    loadFullSessionMessages: async () => { const next = [...messages, row("u3", "user")]; h.update({ messages: next }); return next; },
+  h = harness({ state: { messages, isRunning: true }, api: {
+    abort: async () => h.update({ messages: [...messages, row("u3", "user")] }),
+  }, runtime: {
     submittedComposerDrafts: new Map([["s", submitted]]),
   } });
   await h.actions.abort();
@@ -127,6 +153,104 @@ test("smart stop refuses a different pending user projected during its reload", 
   assert.equal(h.state().isRunning, true, "the old abort cannot stop the newer user turn");
   assert.equal(h.state().composerPrefill, undefined);
   assert.equal(await submitted.abortResolution, false);
+});
+
+test("repeated Stop shares one cancellation, retracts by id and keeps the visible history window", async () => {
+  const messages = previous.slice(2, 4);
+  const history = { messageStart: 8000, messageEnd: 8001, hasMoreBefore: true, contentLimited: true };
+  const submitted = { messageCountBeforeSend: 1, draft: { text: "second", fileReferences: [] } };
+  const gate = deferred();
+  let cancelled = 0;
+  let saved;
+  const scenario = harness({ state: { messages, isRunning: true, sessionHistory: { s: history }, retainedTranscripts: { s: messages } }, runtime: {
+    submittedComposerDrafts: new Map([["s", submitted]]),
+    loadFullSessionMessages: async () => assert.fail("Stop must not read the entire conversation"),
+    cacheSessionTranscript: (_session, rows, window) => { saved = { rows, window }; },
+  }, api: { abort: async () => { cancelled++; await gate.promise; } } });
+  const stops = Array.from({ length: 8 }, () => scenario.actions.abort());
+  gate.resolve();
+  await Promise.all(stops);
+  assert.equal(cancelled, 1);
+  assert.deepEqual(scenario.calls, [["retract", { sessionId: "s", userMessageId: "u2" }]]);
+  assert.deepEqual(saved.rows, [messages[0]]);
+  assert.deepEqual(saved.window, history);
+  assert.deepEqual(scenario.state().sessionHistory.s, history);
+  assert.deepEqual(scenario.state().retainedTranscripts.s, saved.rows);
+  assert.equal(scenario.state().isRunning, false);
+  assert.equal(scenario.state().composerPrefill.text, "second");
+});
+
+test("editing and retrying visible rows read one original prompt and leave the bounded cache alone", async () => {
+  const history = { messageStart: 10002, messageEnd: 10004, hasMoreBefore: true, contentLimited: true };
+  const messages = [row("u2", "user"), row("a2", "assistant")];
+  const original = { ...messages[0], content: "complete original content", command: "/original" };
+  const reads = [];
+  const scenario = harness({ state: { messages, sessionHistory: { s: history } }, runtime: {
+    loadFullSessionMessages: async () => assert.fail("do not hydrate old rows for one prompt"),
+    cacheSessionTranscript: () => assert.fail("do not replace the visible cache"),
+  }, api: { getSession: async (id, options) => {
+    assert.equal(id, "s");
+    reads.push(options);
+    return { session: { id, messages: [original] } };
+  } } });
+  const sent = [];
+  scenario.update({ editUserMessage: async (...args) => sent.push(args) });
+  assert.equal(await scenario.actions.prepareUserMessageEdit("u2"), original);
+  await scenario.actions.retryAssistantMessage("a2");
+  assert.deepEqual(sent, [["u2", "complete original content", undefined]]);
+  assert.deepEqual(reads.map(({ messageAround, messageLimit }) => [messageAround, messageLimit]), [["u2", 1], ["u2", 1]]);
+  assert.equal(scenario.state().messages, messages);
+  assert.equal(scenario.state().sessionHistory.s, history);
+});
+
+test("a one-row edit read cannot survive navigation, cancellation or a newer turn", async () => {
+  for (const change of ["navigate", "abort", "turn", "edit"]) {
+    const controller = new AbortController();
+    const gate = deferred();
+    const scenario = harness({ state: { sessionHistory: { s: { messageStart: 812, hasMoreBefore: true } } }, runtime: {
+      loadFullSessionMessages: async () => assert.fail("do not hydrate the transcript"),
+    }, api: { getSession: () => gate.promise } });
+    const pending = scenario.actions.prepareUserMessageEdit("u2", controller.signal);
+    if (change === "navigate") scenario.update({ activeSessionId: "other" });
+    if (change === "abort") controller.abort();
+    if (change === "turn") scenario.update({ isRunning: true });
+    if (change === "edit") scenario.update({ messages: [row("replacement", "user")] });
+    gate.resolve({ session: { id: "s", messages: [row("u2", "user")] } });
+    assert.equal(await pending, null);
+  }
+});
+
+test("Stop after reload restores the full targeted prompt without paging through older rows", async () => {
+  const scenario = harness({ state: { messages: previous.slice(2, 4), isRunning: true,
+    sessionHistory: { s: { messageStart: 800, hasMoreBefore: true, contentLimited: true } } }, runtime: {
+    loadFullSessionMessages: async () => assert.fail("do not rehydrate history for one pending row"),
+  }, api: { getSession: async (id, options) => {
+    assert.equal(id, "s");
+    assert.equal(options.messageAround, "u2");
+    assert.equal(options.messageLimit, 1);
+    return { session: { messages: [{ ...row("u2", "user"), command: "original command" }] } };
+  } } });
+  await scenario.actions.abort();
+  assert.equal(scenario.state().composerPrefill.text, "original command");
+  assert.equal(scenario.state().sessionHistory.s.messageStart, 800);
+});
+
+test("late retraction cannot replace a newer prompt or release its Stop control", async () => {
+  const older = { messageCountBeforeSend: 3, draft: { text: "second", fileReferences: [] } };
+  const newer = { messageCountBeforeSend: 3, draft: { text: "third", fileReferences: [] } };
+  const newerMessages = [...previous.slice(0, 3), row("u3", "user")];
+  const scenario = harness({ state: { messages: previous.slice(0, 4), isRunning: true }, runtime: {
+    submittedComposerDrafts: new Map([["s", older]]),
+  }, api: { retractPendingSessionPrompt: async () => {
+    scenario.runtime.submittedComposerDrafts.set("s", newer);
+    scenario.update({ messages: newerMessages, runningSessions: { s: true } });
+    return { retracted: true, removedCount: 1 };
+  } } });
+  await scenario.actions.abort();
+  assert.equal(scenario.runtime.submittedComposerDrafts.get("s"), newer);
+  assert.equal(scenario.state().messages, newerMessages);
+  assert.equal(scenario.state().isRunning, true);
+  assert.equal(scenario.state().composerPrefill, undefined);
 });
 
 test("refused conditional retraction rolls back its fence so late old-turn callbacks survive", async () => {

@@ -1,3 +1,5 @@
+import { DEFAULT_STREAM_IDLE_SECONDS, isStreamIdleTimeoutSeconds } from "./model-request-settings.js";
+
 export const DEFAULT_RPC_TIMEOUT_MS = 130_000;
 export const DEFAULT_COMMAND_TIMEOUT_MS = 60_000;
 export const COMMAND_RPC_BUFFER_MS = 10_000;
@@ -24,7 +26,7 @@ export const DESKTOP_TOOL_DISPATCH_TIMEOUT_MS = 150_000;
  * nothing for this long is ended as a retriable failure instead of leaving the
  * caller hung on a connection the provider never closes.
  */
-export const STREAM_IDLE_TIMEOUT_MS = 180_000;
+export const STREAM_IDLE_TIMEOUT_MS = DEFAULT_STREAM_IDLE_SECONDS * 1_000;
 /**
  * Retries the summary request may claim after its first failure. Mirrors
  * `COMPACTION_SUMMARY_MAX_RETRIES` in
@@ -50,10 +52,12 @@ export const COMPACTION_SUMMARY_RETRY_BUDGET_MS = 14_000;
  * per-method: a wider global default would also hide a genuinely lost reply on
  * every other call.
  */
-export const AGENT_COMPACT_RPC_TIMEOUT_MS =
-  (1 + COMPACTION_SUMMARY_MAX_RETRIES) * STREAM_IDLE_TIMEOUT_MS +
-  COMPACTION_SUMMARY_RETRY_BUDGET_MS +
-  COMMAND_RPC_BUFFER_MS;
+function compactRpcDeadline(idleMs: number): number {
+  return (1 + COMPACTION_SUMMARY_MAX_RETRIES) * idleMs +
+    COMPACTION_SUMMARY_RETRY_BUDGET_MS + COMMAND_RPC_BUFFER_MS;
+}
+
+export const AGENT_COMPACT_RPC_TIMEOUT_MS = compactRpcDeadline(STREAM_IDLE_TIMEOUT_MS);
 
 /**
  * `worktree.delegate.create` / `.settle` (ADR 0329) checkpoint and merge in a
@@ -91,9 +95,14 @@ export function isRpcTimeoutError(error: unknown): boolean {
  */
 export function rpcTimeoutMs(
   method: string,
-  _params: unknown,
+  params: unknown,
 ): number | undefined {
-  if (method === "agent.compact") return AGENT_COMPACT_RPC_TIMEOUT_MS;
+  if (method === "agent.compact") {
+    const seconds = (params as { streamIdleTimeoutSeconds?: unknown } | null)?.streamIdleTimeoutSeconds;
+    if (!isStreamIdleTimeoutSeconds(seconds)) return AGENT_COMPACT_RPC_TIMEOUT_MS;
+    if (seconds === 0) return undefined;
+    return compactRpcDeadline(Math.max(STREAM_IDLE_TIMEOUT_MS, seconds * 1_000));
+  }
   if (method === "worktree.delegate.create" || method === "worktree.delegate.settle") {
     return WORKTREE_DELEGATE_RPC_TIMEOUT_MS;
   }

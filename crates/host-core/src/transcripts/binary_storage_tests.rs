@@ -396,3 +396,57 @@ fn rust_rejects_unknown_nested_mirror_part_fields_like_typescript() {
     let error = binary_storage::decode(encoded).unwrap_err();
     assert!(binary_storage::is_error(&error), "{error}");
 }
+
+#[test]
+fn display_reads_limit_image_expansion_and_keep_canonical_reads_lossless() {
+    let image_data = "A".repeat(4 * 1024 * 1024);
+    let image = json!({
+        "type": "image",
+        "data": image_data,
+        "mimeType": "image/png",
+    });
+    let content = json!([image.clone()]);
+    let result = json!({
+        "content": content.clone(),
+        "details": { "content": content },
+    });
+    let record = MessageRecord {
+        id: "large-screenshot".into(),
+        role: "tool".into(),
+        tool_name: Some("Snapshot".into()),
+        is_error: false,
+        blocks: json!([{
+            "type": "tool_call",
+            "callId": "screenshot-call",
+            "result": result.clone(),
+            "text": serde_json::to_string(&result).unwrap(),
+        }]),
+        meta: None,
+        created_at: "2026-11-24T19:00:00Z".into(),
+    };
+    let encoded = binary_storage::encode(serde_json::to_value(&record).unwrap()).unwrap();
+    let line = encoded.to_string();
+
+    let display = binary_storage::read_for_display::<MessageRecord>(&line, 128).unwrap();
+    let result = &display.blocks[0]["result"];
+    assert_eq!(result["content"][0]["data"].as_str().unwrap().len(), 128);
+    assert_eq!(
+        result["details"]["content"][0]["data"]
+            .as_str()
+            .unwrap()
+            .len(),
+        128,
+    );
+    let mirror: Value = serde_json::from_str(display.blocks[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(mirror["content"][0]["data"].as_str().unwrap().len(), 128);
+    assert_eq!(
+        mirror["details"]["content"][0]["data"]
+            .as_str()
+            .unwrap()
+            .len(),
+        128
+    );
+
+    let canonical = binary_storage::read::<MessageRecord>(&line).unwrap();
+    assert_eq!(canonical.blocks, record.blocks);
+}

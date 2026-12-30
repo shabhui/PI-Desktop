@@ -1,6 +1,9 @@
 export * from "./host-client.js";
 export * from "./custom-system-prompt.js";
 export * from "./model-capabilities.js";
+export { supportsNativeAudio, supportsNativeVideo } from "./provider-binding.js";
+export { invalidateMagpieCatalog, magpieCapacityResolver, modelConfigWithMagpieLimits } from "./magpie-sync.js";
+export { toolEventForEmission } from "./tool-media-projection.js";
 export * from "./mode-prompts.js";
 export {
   builtinModeDefinition,

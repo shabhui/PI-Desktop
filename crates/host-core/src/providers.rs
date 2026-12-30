@@ -14,6 +14,7 @@ pub(crate) use crate::secrets::{
 mod catalog;
 mod context_percent;
 mod credentials;
+mod magpie;
 mod model;
 mod order;
 mod repository;
@@ -41,12 +42,13 @@ pub(crate) use catalog::{
     DEFAULT_MAX_TOKENS, PROVIDER_SELECT,
 };
 pub(crate) use credentials::{
-    build_provider_config_json, config_headers, config_oauth_account_label,
-    config_reasoning_override, config_value, config_with_headers, config_with_limit,
-    config_with_oauth_account_label, config_with_reasoning_override,
+    build_provider_config_json, config_headers, config_limit_concurrent_requests,
+    config_oauth_account_label, config_reasoning_override, config_value, config_with_headers,
+    config_with_limit, config_with_oauth_account_label, config_with_reasoning_override,
     config_with_thinking_levels_override, ensure_config_object, limit_temperature_value,
-    limit_u32_value, limits_object, merge_provider_config_overrides, retain_storable_headers,
-    upsert_secret_meta, LimitOverrides,
+    limit_u32_value, limits_object, merge_provider_config_overrides,
+    provider_concurrency_limit_value, retain_storable_headers, upsert_secret_meta,
+    validate_provider_concurrency_limit, LimitOverrides, MAX_PROVIDER_CONCURRENT_REQUESTS,
 };
 pub(crate) use validation::{
     config_limit_f64, config_limit_u32, fold_fullwidth, header_value_fault,

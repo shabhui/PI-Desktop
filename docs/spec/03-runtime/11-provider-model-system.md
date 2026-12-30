@@ -45,6 +45,87 @@ Settings / UI
       └─ Rust-owned provider cache
 ```
 
+## 3.1 Per-provider chat request concurrency
+
+Each provider row may set an optional `maxConcurrentRequests` limit from 1 to
+256 in Settings. The account row is the capacity owner: its selected models,
+chat sessions, and delegated requests share one FIFO queue inside the agent
+sidecar. Two rows for the same vendor remain independent. An unset limit keeps
+the existing unlimited behavior.
+
+The runtime holds a slot only while a provider chat stream is active, not while
+the agent is using tools or waiting for a delegate. Lowering a limit lets
+active streams finish and queues new calls; clearing it releases queued calls.
+Cancellation while waiting does not send a provider request. Settings changes
+update the live sidecar after Host persistence, while the next launch carries
+the stored setting as its initial snapshot. This is per-sidecar process, not a
+global or cross-host request limit. Image generation, classifiers, model
+discovery, and Electron-main one-shot requests are not covered.
+
+Magpie chat requests also follow the gateway key and issuer concurrency values
+reported by `/v1/magpie/limit`. A directly addressed provider or pinned account
+can have its own queue. PI uses Magpie's reported account lanes and, for local
+installations with the standard configuration directory, the saved numeric
+provider and account limits. Multiple eligible accounts use their combined
+capacity, bounded by the provider's simultaneous account setting when present.
+Routing groups and unknown accounts are scheduled by the gateway. These limits
+are checked on demand, with a short cache, alongside any lower ceiling set in PI.
+Status requests carry the same sanitized routing headers as discovery. Their
+snapshots and direct-provider lanes are isolated by header scope, including
+account pins, while the issuer/key queue remains shared across those pins.
+
+Settings recognizes Magpie's own `magpie` provider ID even after a rename,
+loopback port 3425 and custom services with the word Magpie in their name.
+Choose models on one connection. Refreshing the list shows the advertised
+format and enables protocol-specific controls per model. A saved format,
+including a legacy synchronous adapter, does not override a Magpie model.
+Standalone Hajimi services and ordinary custom providers retain their settings.
+
+Connection tests and catalog refresh use the gateway's `/v1/models` on the
+selected agent route. Launches, model switches, delegates and standalone chat
+completions match the full model ID. The runtime shares a catalog for ten
+seconds per gateway key, route and normalized request headers. A display
+label (`magpie_label`) is optional for protocol and token metadata.
+
+Concurrent lookups share an in-flight list. On a transport failure, 408,
+429 or server error, only an exact route from a successful list less than
+60 seconds old is eligible for reuse. Failures do not extend that window.
+A successful replacement list, an access denial or explicit invalidation
+discards previous routes. Neither raw key values nor pins identify queues.
+If the status endpoints temporarily fail, concurrency gates may use the last
+successful limits for the exact same credentials and routing headers for up
+to 60 seconds. The key, lanes and accounts each age from their own last
+successful response. A retry does not renew this allowance. A failed lookup
+for another pin cannot release an active shared key queue: the newest valid
+key report for the gateway governs it. A denial or a successful empty account
+list clears the old routes, and local limits are read again.
+Desktop and headless launches resolve the route ceiling before applying a
+saved context percentage once, including for pinned and opted-in delegates.
+The window published to the context inspector is the unscaled ceiling.
+
+- Prefer the supported operation in `magpie_prefers`, then the first supported
+  entry in `native_endpoints`, then a supported `api_types` value. Use only
+  Chat Completions, Responses, Messages and Gemini on the configured origin
+  and agent prefix. Model names and upstream URLs never select the destination.
+- Accept positive integer `context_window`, `context_length`, `max_input_tokens`,
+  `inputTokenLimit` or `contextWindow`, in that order. Output uses
+  `max_output_tokens`, `max_tokens`, `outputTokenLimit` or `maxTokens`.
+- Local Magpie contexts are ceilings, even without a display label. Resolve
+  `contexts[model]` before `contexts["*"]` in the routed provider. For `auto/`
+  and `any/`, use the lowest configured cap among matching model routes. For
+  `group/`, use the group's `context` and `output`; without a group window,
+  consider its named members' configured windows. Never borrow their API.
+- Take the smaller of each applicable ceiling and the gateway report. Use
+  these limits ahead of models.dev and saved bindings in Settings, the
+  Composer, context inspection, output sizing and pre-request compaction.
+  A cached catalog's enriched value is not an endpoint report. Reapply local
+  limits on cache reads and invalidate the matching runtime catalog on refresh.
+- When native endpoints are absent, a single configured protocol on a labelled
+  direct route can supply the API. Otherwise use the gateway's Chat Completions
+  translation. Missing fields retain their independent fallbacks. Local direct
+  and group caps remain available when discovery fails. This resolution does
+  not rewrite saved bindings or credentials.
+
 ## 4. Provider types
 
 | type | description | examples |
@@ -413,8 +494,10 @@ session `/fast` switch request OpenAI's priority service tier
 (`service_tier: "priority"`) for this model. Model settings enable the checkbox
 only for Responses wires: `openai_codex_responses` (ChatGPT subscription; the
 tier spends plan limits faster) and `responses` (billed per token at the tier's
-higher price; a relay may ignore or rebill the field). The launcher sends
-`fastMode: true` to the sidecar only when the session switch is on and the
+higher price; a relay may ignore or rebill the field). For Magpie the checkbox,
+`/fast` and Composer indicator require a Responses declaration for the selected
+model in the current catalog. The launcher sends `fastMode: true` to the
+sidecar only when the session switch is on and the
 stored binding allows it; the runtime adds the field to main-turn requests whose
 resolved wire is `openai-codex-responses` or `openai-responses`. Subagents,
 compaction, and one-shot requests keep the default tier. A trusted extension
@@ -424,18 +507,23 @@ session's stored binding.
 
 `ModelBinding.availableForSubagents` (boolean, default false): opt-in flag that
 makes the model available for AI-driven subagent delegation. When enabled, the
-model appears in the delegation catalog injected into the parent agent's system
-prompt. The parent agent can then select it via the Task tool's `model`
-parameter. Resolving a model for a definition pin does not imply this opt-in.
-The launch payload carries the permitted override keys separately as
+model appears in the credential-free delegation catalog injected into the parent
+agent's system prompt. It can be selected through `Task.model` and, when it is the
+first runnable opted-in binding in Settings order, is the default for definitions
+without a model pin. Resolving a model for a definition pin does not imply this
+opt-in. The launch payload carries permitted keys separately as
 `subagentModelKeys`; definition-only bindings remain available solely through
-normal pin resolution, including when `Task.model` repeats that definition's
-own pin key. On-demand matching uses unique provider id/vendor/name lookup and
-must not overwrite a pin with another account's credentials. If vendor/model aliases collide across accounts, the
-opted-in account uses its exact provider ID as the override key. Selection priority remains Task.model → definition pin
-→ session model (D278; ADR subagent-model-opt-in). The opt-in governs every entry point that lets the AI pick a model
-for delegated work, not only `Task.model`: a `session/collaboration/spawn` `modelKey` naming a model without it is
-refused with `PERMISSION_DENIED`, while omitting the key, or naming the default model's own key, still inherits.
+normal pin resolution, including when `Task.model` repeats that definition's own
+pin key. On-demand matching uses unique provider id/vendor/name lookup and must
+not overwrite a pin with another account's credentials. If vendor/model aliases
+collide across accounts, the opted-in account uses its exact provider ID as the
+override key. `Task` selection priority is a non-session `Task.model` → definition
+pin → first runnable opted-in model → session model. An exact session-model echo is
+treated as omission and keeps the definition pin or opted-in default. The opt-in
+governs every entry point that lets the AI pick a model for delegated work, not
+only `Task.model`: a `session/collaboration/spawn` `modelKey` naming a model
+without it is refused with `PERMISSION_DENIED`, while omitting that key still
+inherits the session model.
 
 ## 8. Secrets
 
@@ -640,6 +728,16 @@ type ModelDescriptor = {
 - show capability badges (tools/vision/reasoning)
 - allow “refresh models”
 - allow custom model id entry
+
+For a non-OAuth Magpie gateway, the picker groups full wire IDs by their
+first path segment. The exact prefixes `auto/`, `any/` and `group/` share a
+separate **Routing groups** section; IDs without a supplier are ungrouped.
+This is a presentation rule, not a new routing decision. Keep the original
+ID and casing for selection, transport and persistence. Never merge models
+by leaf name. The configured chat list indexes discovery by the same full-ID
+key as the existing comparison, keeping the first metadata record, excluding
+unlisted IDs and preserving configured order and overrides. Discovery alone
+never enables a chat model.
 
 ### Empty/error states
 - no provider configured

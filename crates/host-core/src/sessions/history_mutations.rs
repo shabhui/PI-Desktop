@@ -177,15 +177,105 @@ fn substantive_reply(message: &UiMessage) -> bool {
         || message.hosted_search.is_some()
 }
 
-/// Retract exactly the named last pending prompt after its turn has stopped.
-/// Durable attribution and checkpoints are checked before any history is changed.
-pub fn retract_pending_prompt(
+pub(crate) async fn retract_after_stop(
+    state: &tokio::sync::Mutex<crate::state::AppState>,
+    session_id: &str,
+    user_message_id: &str,
+    turn_id: Option<&str>,
+) -> Result<RetractPendingPromptResult> {
+    let (mut plan, revision, data_dir) = {
+        let current = state.lock().await;
+        let db = &current.db;
+        let plan = truncate::plan_suffix(
+            db,
+            session_id,
+            transcripts::cut::CutAt::PendingPrompt(user_message_id),
+        )?;
+        let Some(plan) = plan else {
+            return finish_retraction(db, session_id, user_message_id, turn_id, None, None);
+        };
+        let revision = if plan.large_prefix() && !running_turn(db, session_id)? {
+            session_layout(db, session_id)?
+                .verified_window_revision()
+                .ok()
+        } else {
+            None
+        };
+        let Some(revision) = revision else {
+            return finish_retraction(db, session_id, user_message_id, turn_id, Some(plan), None);
+        };
+        (plan, revision, db.data_dir().to_owned())
+    };
+    let owner = session_id.to_owned();
+    let prepared = tokio::task::spawn_blocking(move || -> Result<_> {
+        plan.stage(&data_dir, &owner)?;
+        Ok(plan)
+    })
+    .await??;
+    let current = state.lock().await;
+    finish_retraction(
+        &current.db,
+        session_id,
+        user_message_id,
+        turn_id,
+        Some(prepared),
+        Some(&revision),
+    )
+}
+
+#[cfg(test)]
+fn retract_pending_prompt(
     db: &Database,
     session_id: &str,
     user_message_id: &str,
     turn_id: Option<&str>,
 ) -> Result<RetractPendingPromptResult> {
-    let messages = canonical_messages(db, session_id)?;
+    let plan = truncate::plan_suffix(
+        db,
+        session_id,
+        transcripts::cut::CutAt::PendingPrompt(user_message_id),
+    )?;
+    finish_retraction(db, session_id, user_message_id, turn_id, plan, None)
+}
+
+/// Retract exactly the named last pending prompt after its turn has stopped.
+/// Durable attribution and checkpoints are checked before any history is changed.
+fn finish_retraction(
+    db: &Database,
+    session_id: &str,
+    user_message_id: &str,
+    turn_id: Option<&str>,
+    mut plan: Option<transcripts::cut::SuffixCut>,
+    expected_revision: Option<&str>,
+) -> Result<RetractPendingPromptResult> {
+    if let (Some(revision), Some(prepared)) = (expected_revision, &plan) {
+        if !session_exists(db, session_id)?
+            || session_layout(db, session_id)?
+                .verified_window_revision()
+                .ok()
+                .as_deref()
+                != Some(revision)
+            || !truncate::index_mirrors(db, session_id, &prepared.ids, prepared.kept)?
+        {
+            return Ok(not_retracted("turn_mismatch"));
+        }
+    }
+    let messages = match &mut plan {
+        Some(cut) => std::mem::take(&mut cut.pending)
+            .into_iter()
+            .map(record_to_ui)
+            .collect(),
+        None if session_exists(db, session_id)?
+            && !transcripts::restore::contains_message(
+                db.data_dir(),
+                session_id,
+                user_message_id,
+            )? =>
+        {
+            return Ok(not_retracted("message_not_found"));
+        }
+        None => canonical_messages(db, session_id)?,
+    };
     let Some(start) = messages
         .iter()
         .position(|message| message.id == user_message_id)
@@ -246,7 +336,11 @@ pub fn retract_pending_prompt(
             return Ok(not_retracted("reply_started"));
         }
     }
-    rewrite_transcript(db, session_id, &messages[..start])?;
+    if let Some(plan) = plan {
+        truncate::commit_suffix(db, session_id, plan)?;
+    } else {
+        rewrite_transcript(db, session_id, &messages[..start])?;
+    }
     if inflight.is_some() {
         transcripts::remove_inflight(db.data_dir(), session_id)?;
     }

@@ -59,6 +59,8 @@ describe("builtin subagent documents", () => {
     expect(mutating[0]?.permission ?? "inherit").toBe("inherit");
     const explorer = definitions.find((definition) => definition.name === "explorer")!;
     expect(explorer.tools).toEqual(["Read", "Glob", "Grep", "Bash"]);
+    expect(explorer.prompt).toContain("small number of targeted searches in parallel");
+    expect(explorer.prompt).toContain("bounded Read windows");
     expect(subagentCanMutate(explorer)).toBe(true);
     expect("maxTurns" in explorer).toBe(false);
     expect(explorer.idleTimeoutSeconds).toBe(

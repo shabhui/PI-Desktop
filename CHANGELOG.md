@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Branching a long conversation prepares the copy in the background, returns
+  a paged view and fills in large search indexes after the branch opens.
+  Repeated Stop and branch requests no longer duplicate work. Stopping an
+  unanswered message restores the draft without loading the entire chat.
+- Right-click a conversation or open its context inspector to set a
+  **Compaction focus**. Built-in summaries use it on subsequent manual and
+  automatic compactions of that conversation only.
+- Local file links and image previews in chat now handle mixed Windows
+  separators, spaced names and local file URLs consistently.
+- Browse Magpie models in a dedicated picker by supplier or routing group.
+  Model searches and the service editor no longer paint the whole catalog
+  when it opens.
 - With an empty composer, Alt+Enter (Option+Enter on macOS) sends the first
   ordinary queued message, even right after Enter while it is still saving.
   During context compaction, priority messages wait for the checkpoint to finish.
@@ -10,11 +22,26 @@
 - The composer keeps the caret in view: drafts past the seven-line cap now
   scroll instead of clipping, and the cursor never lands outside the visible
   input area (#3231).
+
+- Choose a thinking level for context summaries independently of chat. Set
+  the model idle timeout in seconds, or turn the idle timer off. Repeated
+  empty replies now wait and retry in one turn until output or Stop.
+- Magpie keeps the exact model route during short outages, separates pinned
+  account status and applies context percentages consistently to delegates.
+- The composer batches pasted and dropped files and reads image previews on
+  hover or selection instead of loading the entire draft. Local Markdown
+  images load near the viewport, with at most four reads in flight.
+  Large image batches use verified file references between
+  Desktop and the agent. Long conversation actions and forks no longer request
+  one giant JSON reply; the stored transcript retains the original images.
+- Scheduled tasks can run in a selected existing chat when it becomes idle,
+  without triggering themselves or changing their normal schedule.
+
 - Fixed plugin agent runs stopping on correctable tool errors, losing track of
   queued follow-ups, or reporting a settled answer as cancelled during save.
   Runs now report sanitized failures and bound retries for safe model requests.
 
-- Each session can now run up to 64 subagents at once, up from 10.
+- Each session can now run up to 64 subagents at once (configurable, default 10).
 - Configure skills, MCP servers and plugins separately for a custom
   subagent. Search and select sources across pages without changing builtins.
 - Paste a conversation link or send a standalone conversation UUID in the

@@ -13,6 +13,7 @@ import { useTranslation } from "react-i18next";
 import {
   NAMED_ENDPOINT_PRESETS,
   OPENCODE_GO_API_STYLE,
+  magpieGateway,
   normalizeApiStyle,
   type PluginProviderCatalogMeta,
   type CatalogApiStyle,
@@ -24,6 +25,7 @@ import { api } from "../../lib/api";
 import { useAppStore } from "../../stores/app-store";
 import { pairsToRecord, recordToPairs } from "../extensions/KeyValueRows";
 import { OverlayBackdrop, Button, Field, HelpIcon, Input, portalOverlay } from "../ui";
+import { ProviderConcurrencyLimitField } from "./ProviderConcurrencyLimitField";
 import { ProviderHeadersEditor } from "./ProviderHeadersEditor";
 import { useProviderModels } from "./useProviderModels";
 import { ModelSelectionPanes, useModelSelection } from "./ModelSelectionPanes";
@@ -54,6 +56,10 @@ import {
   resolveEndpointDraft,
 } from "./provider-endpoint-guidance";
 import { ProviderEndpointGuidance } from "./ProviderEndpointGuidance";
+import {
+  parseProviderConcurrencyLimit,
+  providerConcurrencyLimitUpdate,
+} from "./provider-concurrency-setting";
 
 function serviceIdFor(provider?: ProviderPublic | null): string {
   if (!provider) return "";
@@ -135,6 +141,9 @@ export function ProviderSetupDialog({
     initialDraft?.apiStyle ?? normalizeApiStyle(provider?.apiStyle),
   );
   const [headerPairs, setHeaderPairs] = useState(() => recordToPairs(provider?.headers));
+  const [concurrencyLimit, setConcurrencyLimit] = useState(() =>
+    String(initialDraft?.maxConcurrentRequests ?? provider?.maxConcurrentRequests ?? ""),
+  );
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [models, setModels] = useState<ModelBinding[]>(initialDraft?.models ?? provider?.models ?? []);
   const [saving, setSaving] = useState(false);
@@ -202,7 +211,10 @@ export function ProviderSetupDialog({
   const baseUrlIssue = getBaseUrlIssue(resolvedBaseUrl);
   const baseUrlError =
     baseUrlTouched && baseUrlIssue ? t("settings.baseUrlInvalid") : undefined;
-  const requiresApiStyleChoice = custom && needsCustomApiStyleChoice(apiStyle, provider?.apiStyle);
+  const gateway = custom && !pluginCatalogSetup
+    ? magpieGateway(resolvedName, normalizeBaseUrlInput(resolvedBaseUrl, resolvedApiStyle), provider?.id)
+    : undefined;
+  const requiresApiStyleChoice = custom && !gateway && needsCustomApiStyleChoice(apiStyle, provider?.apiStyle);
   const accountOnlyApiStyle = isAccountOnlyApiStyle(apiStyle);
   const requestBaseUrl = normalizeBaseUrlInput(resolvedBaseUrl, resolvedApiStyle);
   // Named add-path waits for a key so picking a vendor does not 401-probe.
@@ -214,22 +226,33 @@ export function ProviderSetupDialog({
     !baseUrlIssue &&
     (custom || Boolean(apiKey.trim()) || Boolean(provider));
   const headers = pairsToRecord(headerPairs);
+  const concurrencyLimitParse = parseProviderConcurrencyLimit(concurrencyLimit);
+  const concurrencyLimitToSave = providerConcurrencyLimitUpdate(
+    concurrencyLimit,
+    provider?.maxConcurrentRequests,
+  );
+  // Relay discovery is explicit. Opening a saved Magpie profile should
+  // display its saved bindings without pulling the relay's entire catalog.
+  const magpie = Boolean(gateway) || resolvedApiStyle === "hajimi_gemini" ||
+    /(?:^|[.\/])apikey[.]casa(?:[:\/]|$)/i.test(resolvedBaseUrl) ||
+    /(?:^|\b)magpie(?:$|\b)/i.test(resolvedName);
   const discovery = useProviderModels(
     discoveryActive,
     {
-      baseUrl: requestBaseUrl,
+      baseUrl: gateway ? `${gateway.route}/v1` : requestBaseUrl,
       apiKey: custom ? apiKey.trim() : apiKey,
-      apiStyle: resolvedApiStyle,
+      apiStyle: gateway ? "chat_completions" : resolvedApiStyle,
       headers,
     },
     custom && clearSavedApiKey ? null : provider,
+    { autoRefresh: !magpie },
   );
   // The probe's own answer is reported once as a toast instead of a status row
   // under the key, which held a line of the dialog open for as long as it stood.
   useProbeFeedback(discovery, named);
   const recommended = useRecommendedModelSelection({
     // A copy keeps the models it was copied with.
-    enabled: !provider && !initialDraft?.models?.length,
+    enabled: !magpie && !provider && !initialDraft,
     serviceKey: `${service}|${requestBaseUrl}|${resolvedApiStyle}`,
     discovery,
     setModels,
@@ -255,7 +278,7 @@ export function ProviderSetupDialog({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || saving) return;
+      if (event.defaultPrevented || event.key !== "Escape" || saving) return;
       if (advancedOpen) {
         setAdvancedOpen(false);
         return;
@@ -361,7 +384,8 @@ export function ProviderSetupDialog({
       !providerName ||
       !providerBaseUrl ||
       getBaseUrlIssue(providerBaseUrl) ||
-      models.length === 0
+      models.length === 0 ||
+      !concurrencyLimitParse.valid
     ) {
       setBaseUrlTouched(true);
       return;
@@ -388,10 +412,13 @@ export function ProviderSetupDialog({
           // no longer that preset, but its catalog identity is still its own.
           vendorKey: namedPreset?.vendorKey ?? provider?.vendorKey ?? "custom",
           baseUrl: providerBaseUrl,
-          defaultModelId: persisted[0]?.id,
+          defaultModelId: persisted.find(model => model.id === provider.defaultModelId)?.id ?? persisted[0]?.id,
           models: persisted,
           apiStyle: resolvedApiStyle,
           headers,
+          ...(concurrencyLimitToSave !== undefined
+            ? { maxConcurrentRequests: concurrencyLimitToSave }
+            : {}),
           ...(custom && noApiKeyRequired !== (provider.authKind === "none")
             ? { authKind: noApiKeyRequired ? "none" : "api_key_and_base_url" }
             : {}),
@@ -411,6 +438,9 @@ export function ProviderSetupDialog({
           ...(noApiKeyRequired ? {} : { secretValue: secretValue || undefined }),
           apiStyle: resolvedApiStyle,
           headers,
+          ...(concurrencyLimitToSave !== undefined
+            ? { maxConcurrentRequests: concurrencyLimitToSave }
+            : {}),
         });
         await onSaved(result.provider, persisted, imageModelIdsToSave);
       }
@@ -440,7 +470,8 @@ export function ProviderSetupDialog({
     !!resolvedName.trim() &&
     !!resolvedBaseUrl.trim() &&
     !baseUrlIssue &&
-    models.length > 0;
+    models.length > 0 &&
+    concurrencyLimitParse.valid;
 
   const formView = (
     <>
@@ -487,7 +518,7 @@ export function ProviderSetupDialog({
 
       <div className="provider-setup-body">
 
-        <ProviderEndpointGuidance
+        {!gateway && <ProviderEndpointGuidance
           baseUrl={resolvedBaseUrl}
           apiStyle={resolvedApiStyle}
           disabled={saving}
@@ -499,7 +530,7 @@ export function ProviderSetupDialog({
             setBaseUrl(suggestion.baseUrl);
             setApiStyle(suggestion.apiStyle);
           }}
-        />
+        />}
 
         <div className="provider-setup-credentials">
           <ProviderConnectionFields
@@ -535,7 +566,8 @@ export function ProviderSetupDialog({
               setApiStyleTouched(true);
               setApiStyle(value);
             }}
-            apiStyleNote={endpointFormatNote}
+            magpieManaged={Boolean(gateway)}
+            apiStyleNote={gateway ? undefined : endpointFormatNote}
             accountOnlyApiStyle={accountOnlyApiStyle}
             requiresApiStyleChoice={requiresApiStyleChoice}
           />
@@ -549,6 +581,8 @@ export function ProviderSetupDialog({
           busy={saving}
           onReload={discovery.reload}
           apiStyle={resolvedApiStyle}
+          magpieManaged={Boolean(gateway)}
+          magpieName={gateway ? resolvedName : undefined}
           imageModelIds={imageModelDraft ?? imageModelIds}
           onImageModelChange={updateImageModelDraft}
           lookupContext={{
@@ -666,6 +700,11 @@ export function ProviderSetupDialog({
                     />
                   </Field>
                 ) : null}
+                <ProviderConcurrencyLimitField
+                  value={concurrencyLimit}
+                  disabled={saving}
+                  onChange={setConcurrencyLimit}
+                />
                 <ProviderHeadersEditor pairs={headerPairs} onChange={setHeaderPairs} />
               </div>
             </div>

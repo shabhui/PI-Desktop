@@ -760,6 +760,11 @@ test("editor and task detail render target session selection, auto fallback, and
       task: { ...TASK_A, sessionMode: "reuse", targetSessionId: "sess-1" },
     });
     assert.match(targetedHtml, /Target session[\s\S]*?Working chat/);
+    const onStop = await render(server, "/src/features/scheduled/ScheduledTaskDetail.tsx", "ScheduledTaskDetail", {
+      ...detailBase,
+      task: { ...TASK_A, cadence: "manual", sessionMode: "reuse", targetSessionId: "sess-1", runOnSessionStop: true },
+    });
+    assert.match(onStop, /When the conversation stops/);
 
     const missingHtml = await render(server, "/src/features/scheduled/ScheduledTaskDetail.tsx", "ScheduledTaskDetail", {
       ...detailBase,
@@ -783,6 +788,7 @@ test("editor and task detail render target session selection, auto fallback, and
       cancel() {},
     });
     assert.doesNotMatch(editorPerRun, /Target session/);
+    assert.doesNotMatch(editorPerRun, /Run when this conversation stops/);
 
     const editorReuse = await render(server, "/src/features/scheduled/ScheduledEditor.tsx", "ScheduledEditor", {
       task: { ...TASK_A, sessionMode: "reuse", targetSessionId: "sess-1" },
@@ -795,5 +801,11 @@ test("editor and task detail render target session selection, auto fallback, and
     });
     assert.match(editorReuse, /Target session/);
     assert.match(editorReuse, /Working chat/);
+    assert.match(editorReuse, /Run when this conversation stops/);
+    const missingEditor = await render(server, "/src/features/scheduled/ScheduledEditor.tsx", "ScheduledEditor", {
+      task: { ...TASK_A, sessionMode: "reuse", targetSessionId: "missing", runOnSessionStop: true },
+      projects: [], sessions, currentWorkspacePath: "/Users/dev/project", busy: false, save: async () => {}, cancel() {},
+    });
+    assert.match(missingEditor, /type="submit"[^>]*disabled/);
   });
 });

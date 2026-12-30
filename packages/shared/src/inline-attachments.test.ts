@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   formatPromptPathText,
+  geminiAudioMimeType,
   locateInlinePromptPaths,
   splitInlineContent,
 } from "./inline-attachments.js";
@@ -10,6 +11,23 @@ const image = (path: string, extra: { inlinePath?: string } = {}) => ({
   name: path.split("/").at(-1) ?? path,
   path,
   ...extra,
+});
+
+describe("Gemini audio MIME types", () => {
+  it.each([
+    [undefined, "TRACK.MP3", "audio/mpeg"],
+    ["application/octet-stream", "sound.m4a", "audio/mp4"],
+    ["audio/x-wav", "sample", "audio/wav"],
+    ["audio/ogg; codecs=opus", "voice.ogg", "audio/ogg"],
+    ["audio/x-flac", "speech.flac", "audio/flac"],
+    ["audio/x-aiff", "clip.aif", "audio/aiff"],
+    ["audio/aac", "clip.aac", "audio/aac"],
+    ["text/plain", "notes.mp3", undefined],
+    ["video/webm", "sample.webm", undefined],
+    ["audio/unknown", "sample.wav", undefined],
+  ])("resolves %s and %s", (mime, name, expected) => {
+    expect(geminiAudioMimeType(mime, name)).toBe(expected);
+  });
 });
 
 describe("inline prompt attachment placement", () => {

@@ -99,10 +99,7 @@ export function createImageGenerationTool(options: {
     if (!within(realRoot, realDir))
       return failure("INVALID_ARGUMENT", "Invalid image output directory.");
     signal.throwIfAborted();
-    const { session } = await host.call<{ session?: { projectPath?: string } }>("session.get", {
-      id: sessionId,
-      messageLimit: 1,
-    });
+    const { session } = await host.call<{ session?: { projectPath?: string } }>("session.getMetadata", { id: sessionId });
     if (!session) return failure("SESSION_NOT_FOUND", "The image session no longer exists.");
     const operations: ImageOperationMetadata[] = [];
     const results = await generateImageBatch({

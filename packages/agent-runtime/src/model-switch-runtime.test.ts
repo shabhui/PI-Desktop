@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentEventEnvelope, ContextCompactionRecord, PlanExecution, UiMessage } from "@pi-desktop/shared";
 import { DesktopAgentRuntime, type RuntimeProviderConfig } from "./runtime.js";
+import { genericModelConfig } from "./model-capabilities.js";
 import { restoreSessionHistory } from "./session-history-restore.js";
 
 function barrier() {
@@ -53,6 +54,7 @@ function fixture(options: {
   const bindingTargets: unknown[] = [];
   let tools = 0;
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    if (!init?.body && String(input).includes("/v1/magpie/")) return Response.json({});
     const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
     requests.push({ body, headers: new Headers(init?.headers), url: String(input) });
     if (options.onRequest) return options.onRequest(body, init?.signal);
@@ -107,6 +109,28 @@ function fixture(options: {
 afterEach(() => vi.restoreAllMocks());
 
 describe("active task model selection", () => {
+  it("publishes only the resolved Magpie window for the active route, including a hot switch", async () => {
+    const target = (modelId: string, contextWindow: number): RuntimeProviderConfig => ({
+      ...provider(modelId), id: "magpie", updatedAt: "v2", apiStyle: "chat_completions",
+      magpieWindow: { providerId: "magpie", modelId, providerUpdatedAt: "v2", contextWindow, observedAt: 2 },
+      modelConfig: { ...genericModelConfig(modelId, "https://fixture.invalid/v1"), contextWindow,
+        limit: { context: contextWindow, input: contextWindow, output: 8192 }, magpieTransport: { modelId, apiStyle: "chat_completions" } },
+    });
+    const first = target("group/back", 312000), second = target("auto/back", 256000);
+    const f = fixture({ initial: first });
+    try {
+      const running = f.prompt();
+      expect(await Promise.race([f.entered.promise.then(() => true), running.then(() => false)]),
+        JSON.stringify(f.events.filter(e => e.event.type === "error").map(e => e.event))).toBe(true);
+      f.select(second.modelId, 1, second);
+      f.release.resolve(); await running;
+      expect(f.requests.map(request => request.body.model)).toEqual([first.modelId, second.modelId]);
+      const statuses = f.events.flatMap(({ event }) => event.type === "status" ? [event.status] : []);
+      expect(statuses.find(s => s.modelId === first.modelId)?.magpieWindow).toEqual(first.magpieWindow);
+      expect(statuses.find(s => s.modelSwitch?.state === "applied")?.magpieWindow).toEqual(second.magpieWindow);
+      expect(JSON.stringify(statuses)).not.toContain("key-group/back");
+    } finally { f.release.resolve(); await f.runtime.dispose(); }
+  });
   it("keeps one tool result and durable turn, attributing real A and B replies and usage", async () => {
     const f = fixture();
     try {
@@ -303,6 +327,12 @@ describe("active task model selection", () => {
       await summary.promise; f.select("B"); f.select("C", 2); release.resolve(); await running;
       expect(f.requests.map(request => request.body.model)).toEqual(["A", "C"]);
       expect(f.checkpoints[0]).toMatchObject({ modelId: "A", details: { retainedTailMode: entry === "approved" ? "active_turn" : "completed_turn" } });
+      if (entry === "approved") {
+        // The durable record carries serialized messages; the approved plan must
+        // stay the last retained user instruction so restore keeps it.
+        const tail = f.checkpoints[0]?.retainedTail as Array<{ content?: string }> | undefined;
+        expect(tail?.at(-1)?.content).toContain(approved.plan);
+      }
       expect(JSON.stringify(f.requests[1].body)).toContain(entry === "approved" ? approved.plan : "Read notes and finish");
     } finally { release.resolve(); await f.runtime.dispose(); }
   });

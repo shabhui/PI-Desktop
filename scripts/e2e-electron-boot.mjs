@@ -10,7 +10,7 @@
  * (target/debug or target/release, or PI_DESKTOP_HOST_BIN) are required.
  */
 import { spawn } from "node:child_process";
-import { rmSync, existsSync, readFileSync } from "node:fs";
+import { rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
   createTempDataDir,
@@ -55,7 +55,9 @@ for (const preloadPath of packagedExecutable ? [] : [
 const dataDir = createTempDataDir("pi-desktop-boot-");
 const env = { ...process.env };
 delete env.ELECTRON_RUN_AS_NODE;
-const child = spawn(executable, packagedExecutable ? [] : ["."], {
+const args = [`--user-data-dir=${join(dataDir, "chromium")}`];
+if (!packagedExecutable) args.push(".");
+const child = spawn(executable, args, {
   cwd: appDir,
   env: {
     ...env,
@@ -81,6 +83,9 @@ const timeout = setTimeout(() => {
 
 function cleanup(code) {
   clearTimeout(timeout);
+  if (process.env.PI_DESKTOP_BOOT_LOG) {
+    writeFileSync(process.env.PI_DESKTOP_BOOT_LOG, out, { flag: "wx" });
+  }
   try {
     rmSync(dataDir, { recursive: true, force: true });
   } catch {}

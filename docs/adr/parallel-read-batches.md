@@ -19,8 +19,9 @@ checks, children only mutate their own prompt, prepared argument identity keeps 
 on the same normalized parameters, and direct calls keep preflight, without forking pi or
 adding another executor. Read/Glob/Grep remain parallel candidates, and a supported local
 Host lets Write/Edit join while legacy and remote Hosts keep sequential writes; Task-only
-fan-out is preserved, Task mixed with any file tool keeps the batch sequential, and reads
-or searches after a writable Task wait for that delegate. Eligible parallel file calls
+fan-out is preserved and Task mixed with any file tool keeps tool-call order.
+Task returns started without a delegate-lifetime barrier; explicit TaskWait joins
+final output before dependent reads. Eligible parallel file calls
 register in source order, seal before dispatch, and carry Host tickets, with the Host
 owning actual identity, conflicts, capacity, and execution lease lifetime, while outer
 executor cleanup covers argument failures, mode denials, cancellation, and calls that
@@ -31,8 +32,12 @@ never reach the Host.
 - Independent known-file reads and writes may overlap while aliases keep source order, and
   uncertain paths, namespace changes, and searches coordinate through the Host file
   domain.
-- Per-session write capacity remains one, results enter the model in source order, and
-  Task and Bash semantics and permissions are unchanged.
+- Validated independent writes may use two session slots; legacy/conservative
+  writes retain single-write admission. Results remain in source order, and
+  Bash semantics and permission boundaries are unchanged.
+- Independent parent reads no longer wait for a whole writable delegate, avoiding
+  a lifecycle dependency unrelated to the actual file resource. Callers use
+  TaskWait when they need the delegate's completed artifact.
 - Legacy PathMutex behavior remains only on the legacy path.
 
 ## Alternatives

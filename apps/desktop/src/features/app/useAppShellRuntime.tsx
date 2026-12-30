@@ -792,6 +792,7 @@ export function useAppShellRuntime() {
         if (status.restarted) {
           showToast(t("status.restored"), { variant: "success" });
           void useAppStore.getState().refreshPlanCheckpoints();
+          void useAppStore.getState().reconcileAgentRuntime();
         }
       } else {
         setBackendDown({
@@ -800,8 +801,9 @@ export function useAppShellRuntime() {
           message: status.message,
           schema: status.schema,
         });
-        // A dead sidecar cannot finish the turn; unstick the composer.
-        useAppStore.setState({ isRunning: false });
+        // Preserve ownership while disconnected. Only a confirmed idle status
+        // or a terminal turn event may clear a busy (including paused) turn.
+        void useAppStore.getState().reconcileAgentRuntime();
       }
     });
     const offNotificationChanged = api.onNotificationChanged((notification) => {

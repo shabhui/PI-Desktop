@@ -200,13 +200,25 @@ export type SessionModelConfiguration = {
   thinkingLevel?: SessionThinkingLevel;
 };
 
+/** Transient capacity of one resolved route, never a provider credential or a saved pin. */
+export type MagpieWindow = {
+  providerId: string;
+  modelId: string;
+  providerUpdatedAt?: string;
+  contextWindow: number;
+  observedAt: number;
+};
+
 export type AgentStatus = {
   sessionId: string;
   isRunning: boolean;
   activeSubagentCount?: number;
   currentTurnId?: string;
+  /** Same-turn cooperative pause; the busy turn and its id remain owned. */
+  pauseState?: "pausing" | "paused";
   modelId?: string;
   modelSwitch?: ModelSwitchStatus;
+  magpieWindow?: MagpieWindow;
   pendingToolConfirmations: number;
   planningState?: PlanningState;
   pendingPlanId?: string;

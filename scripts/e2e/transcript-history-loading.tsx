@@ -263,9 +263,13 @@ async function prepareSettledLayout(kind: "late" | "balanced" | "paragraph") {
   const below = rows.at(-1)!;
   below.style.paddingBottom = "120px";
   for (let n = 0; n < 8; n++) await frame();
-  const paragraphs = [...el.querySelectorAll<HTMLElement>(`[data-message-id="${current.at(-3)!.id}"] .prose-chat p`)];
+  const paragraphSelector = `[data-message-id="${current.at(-3)!.id}"] .prose-chat p`;
+  // Deferred Markdown chunks can finish after an arbitrary eight frames.
+  // Wait for the fixture's actual body before selecting its reading anchor.
+  if (kind === "paragraph") await until(() => el.querySelectorAll(paragraphSelector).length === 40,
+    "long-answer paragraphs did not mount");
+  const paragraphs = [...el.querySelectorAll<HTMLElement>(paragraphSelector)];
   const paragraph = kind === "paragraph" ? paragraphs[20] : undefined;
-  if (kind === "paragraph" && !paragraph) throw new Error("Long-answer paragraph missing");
   el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -120 }));
   el.scrollTo({ top: paragraph ? el.scrollTop + paragraph.getBoundingClientRect().top - el.getBoundingClientRect().top - 120 : el.scrollHeight / 2,
     behavior: "instant" });

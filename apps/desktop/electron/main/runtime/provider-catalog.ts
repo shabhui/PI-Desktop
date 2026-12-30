@@ -3,8 +3,12 @@ import {
   SESSION_THINKING_LEVELS,
   defaultCommandShellForPlatform,
   isCommandShellId,
+  isSubagentConcurrencyLimit,
+  normalizeSubagentConcurrencyLimit,
   isValidProviderRetryRules,
   normalizeProviderRetryRules,
+  normalizeModelRequestSettings,
+  validateModelRequestSettings,
   normalizeSidebarModulePreferences,
   sidebarModulesWriteError,
   validateNetworkProxy,
@@ -53,6 +57,8 @@ export type RuntimeProvider = {
   hasOauth?: boolean;
   oauthAccountLabel?: string;
   headers?: Record<string, string>;
+  maxConcurrentRequests?: number;
+  updatedAt?: string;
   enabled?: boolean;
   supportsVision?: boolean;
 };
@@ -133,6 +139,7 @@ export function createProviderCatalogRuntime({
     provider: RuntimeProvider,
     modelId: string,
     catalogModelConfig?: ModelConfig,
+    options?: { deferContextPercent?: boolean },
   ) => {
     modelsDevCatalog.configureAccount(provider);
     const modelConfig = modelsDevCatalog.modelConfigFor({
@@ -142,10 +149,9 @@ export function createProviderCatalogRuntime({
     const resolvedLimits = storedModel
       ? resolveBindingLimits(modelConfig, storedModel)
       : { catalogConfig: modelConfig, binding: storedModel };
-    const effectiveModelConfig = modelConfigWithContextPercent(
-      modelConfigWithBinding(resolvedLimits.catalogConfig, resolvedLimits.binding),
-      storedModel?.contextWindowPercent,
-    );
+    const bound = modelConfigWithBinding(resolvedLimits.catalogConfig, resolvedLimits.binding);
+    const effectiveModelConfig = options?.deferContextPercent
+      ? bound : modelConfigWithContextPercent(bound, storedModel?.contextWindowPercent);
     return {
       modelConfig: effectiveModelConfig,
       capabilities: capabilitiesFromModelConfig(effectiveModelConfig),
@@ -219,8 +225,12 @@ export function createProviderCatalogRuntime({
       ...withoutRetiredSettings(value),
       backgroundJobContinuationEnabled: (value as T & { backgroundJobContinuationEnabled?: unknown }).backgroundJobContinuationEnabled !== false,
       providerRetryRules: normalizeProviderRetryRules(value.providerRetryRules),
+      ...normalizeModelRequestSettings(value),
       infiniteProviderRetry: (value as T & { infiniteProviderRetry?: unknown })
         .infiniteProviderRetry === true,
+      maxSubagentConcurrency: normalizeSubagentConcurrencyLimit(
+        (value as T & { maxSubagentConcurrency?: unknown }).maxSubagentConcurrency,
+      ),
       keepAwakeWhileRunning: (value as T & { keepAwakeWhileRunning?: unknown })
         .keepAwakeWhileRunning === true,
       jevEnabled: (value as T & { jevEnabled?: unknown }).jevEnabled === true,
@@ -253,10 +263,12 @@ export function createProviderCatalogRuntime({
       return settings;
     }
     rejectRetiredSettings(settings);
+    validateModelRequestSettings(settings);
     const value = settings as T & {
       defaultCommandShell?: unknown;
       providerRetryRules?: unknown;
       infiniteProviderRetry?: unknown;
+      maxSubagentConcurrency?: unknown;
       backgroundJobContinuationEnabled?: unknown;
       keepAwakeWhileRunning?: unknown;
       jevEnabled?: unknown;
@@ -306,6 +318,11 @@ export function createProviderCatalogRuntime({
       typeof value.infiniteProviderRetry !== "boolean"
     ) {
       throw Object.assign(new Error("infiniteProviderRetry is invalid"), {
+        errorCode: ErrorCodes.INVALID_PARAMS,
+      });
+    }
+    if (Object.hasOwn(value, "maxSubagentConcurrency") && !isSubagentConcurrencyLimit(value.maxSubagentConcurrency)) {
+      throw Object.assign(new Error("maxSubagentConcurrency must be an integer from 1 to 64"), {
         errorCode: ErrorCodes.INVALID_PARAMS,
       });
     }
@@ -478,15 +495,44 @@ export function createProviderCatalogRuntime({
     return { providers, defaults };
   };
 
-  const enrichSession = <T extends RuntimeSession>(
-    session: T,
+  const resolveSessionCapabilityTarget = (
+    session: RuntimeSession,
     providers: readonly RuntimeProvider[],
     defaults?: SessionCapabilityDefaults,
-  ): T & ThinkingCapabilities & { supportsVision: boolean } => {
+  ): { provider: RuntimeProvider; modelId: string } | null => {
+    const pinnedProvider = session.providerId
+      ? providers.find((item) => item.id === session.providerId)
+      : undefined;
+    if (session.providerId && (!pinnedProvider || pinnedProvider.enabled === false)) return null;
+    const provider =
+      pinnedProvider ||
+      (defaults?.defaultProviderId
+        ? providers.find((item) => item.id === defaults.defaultProviderId)
+        : undefined);
+    if (!provider) return null;
+    const pinnedModelId =
+      pinnedProvider && session.modelId ? session.modelId : undefined;
+    const inheritedModelId =
+      provider.id === defaults?.defaultProviderId
+        ? defaults.defaultModelId
+        : undefined;
+    const modelId =
+      pinnedModelId ||
+      inheritedModelId ||
+      provider.models?.[0]?.id ||
+      provider.defaultModelId;
+    if (!modelId) return null;
+    return { provider, modelId };
+  };
+
+  const sessionCapabilities = (
+    session: RuntimeSession,
+    providers: readonly RuntimeProvider[],
+    defaults?: SessionCapabilityDefaults,
+  ): ThinkingCapabilities & { supportsVision: boolean } => {
     const target = resolveSessionCapabilityTarget(session, providers, defaults);
     if (!target) {
       return {
-        ...session,
         supportsReasoning: false,
         supportsVision: false,
         supportedThinkingLevels: ["off"],
@@ -502,10 +548,36 @@ export function createProviderCatalogRuntime({
       bindingForModel(provider, modelId),
     );
     return {
-      ...session,
       ...capabilitiesFromModelConfig(modelConfig),
       supportsVision: visionFromModelConfig(modelConfig),
     };
+  };
+
+  const enrichSession = <T extends RuntimeSession>(
+    session: T,
+    providers: readonly RuntimeProvider[],
+    defaults?: SessionCapabilityDefaults,
+  ): T & ThinkingCapabilities & { supportsVision: boolean } => ({
+    ...session,
+    ...sessionCapabilities(session, providers, defaults),
+  });
+
+  const enrichSessions = <T extends RuntimeSession>(
+    sessions: readonly T[],
+    providers: readonly RuntimeProvider[],
+    defaults?: SessionCapabilityDefaults,
+  ): Array<T & ThinkingCapabilities & { supportsVision: boolean }> => {
+    // A refresh owns its snapshot. Never retain capabilities across provider edits.
+    const capabilities = new Map<string, ReturnType<typeof sessionCapabilities>>();
+    return sessions.map((session) => {
+      const key = JSON.stringify([session.providerId, session.modelId]);
+      let value = capabilities.get(key);
+      if (!value) {
+        value = sessionCapabilities(session, providers, defaults);
+        capabilities.set(key, value);
+      }
+      return { ...session, ...value, supportedThinkingLevels: [...value.supportedThinkingLevels] };
+    });
   };
 
   return {
@@ -520,5 +592,6 @@ export function createProviderCatalogRuntime({
     enrichProviderList,
     sessionCapabilityContext,
     enrichSession,
+    enrichSessions,
   };
 }

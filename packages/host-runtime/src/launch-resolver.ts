@@ -9,6 +9,8 @@ import {
   isActiveInProject,
   isCommandShellCatalog,
   normalizeMode,
+  normalizeSubagentConcurrencyLimit,
+  normalizeModelRequestSettings,
   normalizeProviderRetryRules,
   resolveBindingLimits,
   trustedExtensionAgentKeyFromProviderId,
@@ -22,11 +24,13 @@ import {
 import {
   capabilitiesFromModelConfig,
   clampThinkingLevel,
+  createLaunchSecretLookup,
   genericModelConfig,
   loadInstructionChain,
   loadSubagentDefinitions,
   modelConfigWithBinding,
   modelConfigWithContextPercent,
+  modelConfigWithMagpieLimits,
   optionalProviderHeaders,
   resolveSubagentProviders,
   visionFromModelConfig,
@@ -51,6 +55,8 @@ export type HostProviderRecord = {
   hasSecret?: boolean;
   hasOauth?: boolean;
   headers?: Record<string, string>;
+  maxConcurrentRequests?: number;
+  updatedAt?: string;
   enabled?: boolean;
 };
 
@@ -201,18 +207,22 @@ export function createHeadlessLaunchResolver(options: HeadlessLaunchResolverOpti
     return provider.models?.find((binding) => binding.id.trim().toLowerCase() === modelId.trim().toLowerCase());
   }
 
-  function effectiveModelConfig(provider: HostProviderRecord, modelId: string, baseUrl: string | undefined) {
+  function boundModelConfig(provider: HostProviderRecord, modelId: string) {
     const storedModel = bindingForModel(provider, modelId);
-    const resolvedLimits = resolveBindingLimits(catalogModelConfig(provider, modelId, baseUrl), storedModel);
-    const modelConfig = modelConfigWithContextPercent(
-      modelConfigWithBinding(resolvedLimits.catalogConfig, resolvedLimits.binding), storedModel?.contextWindowPercent,
-    );
-    return { modelConfig, capabilities: capabilitiesFromModelConfig(modelConfig), storedModel };
+    const resolvedLimits = resolveBindingLimits(catalogModelConfig(provider, modelId, provider.baseUrl), storedModel);
+    const bound = modelConfigWithBinding(resolvedLimits.catalogConfig, resolvedLimits.binding);
+    return { bound, storedModel };
   }
 
-  async function getSecret(providerId: string): Promise<string | undefined> {
-    const secret = await requireHost().call<{ value?: string }>("providers.getSecret", { id: providerId });
-    return secret?.value;
+  async function effectiveModelConfig(provider: HostProviderRecord, modelId: string, apiKey?: string) {
+    const { bound, storedModel } = boundModelConfig(provider, modelId);
+    const observedAt = Date.now();
+    const ceiling = await modelConfigWithMagpieLimits({ ...provider, apiKey }, modelId, bound, storedModel);
+    const modelConfig = modelConfigWithContextPercent(ceiling, storedModel?.contextWindowPercent);
+    const magpieWindow = ceiling !== bound ? {
+      providerId: provider.id, modelId, contextWindow: ceiling.contextWindow, providerUpdatedAt: provider.updatedAt, observedAt,
+    } : undefined;
+    return { modelConfig, capabilities: capabilitiesFromModelConfig(modelConfig), storedModel, magpieWindow };
   }
 
   /** The provider and model a session's next turn runs; plugin agents cannot run here. */
@@ -252,7 +262,8 @@ export function createHeadlessLaunchResolver(options: HeadlessLaunchResolverOpti
     ]);
     const { provider, modelId } = selectModel(providers, session, settings);
     if (!provider || !modelId) return null;
-    const { capabilities, storedModel } = effectiveModelConfig(provider, modelId, provider.baseUrl);
+    const { bound, storedModel } = boundModelConfig(provider, modelId);
+    const capabilities = capabilitiesFromModelConfig(bound);
     return {
       providerId: provider.id, modelId, supportsReasoning: capabilities.supportsReasoning,
       supportedThinkingLevels: capabilities.supportedThinkingLevels, defaultThinkingLevel: storedModel?.defaultThinkingLevel,
@@ -285,13 +296,18 @@ export function createHeadlessLaunchResolver(options: HeadlessLaunchResolverOpti
         ErrorCodes.MODEL_NOT_CONFIGURED,
       );
     }
+    const getSecret = createLaunchSecretLookup(async id =>
+      (await host.call<{ value?: string }>("providers.getSecret", { id }))?.value);
     const secretValue = provider.authKind === "none" ? undefined : await getSecret(provider.id);
     if (!secretValue && provider.authKind !== "none") {
       throw launchError("Provider API key missing", ErrorCodes.PROVIDER_SECRET_MISSING);
     }
     if (!modelId) throw launchError("No model selected for provider", ErrorCodes.MODEL_NOT_CONFIGURED);
 
-    const { modelConfig, capabilities, storedModel } = effectiveModelConfig(provider, modelId, provider.baseUrl);
+    const parentModel = await effectiveModelConfig(provider, modelId, secretValue);
+    const { modelConfig, capabilities, storedModel, magpieWindow } = parentModel;
+    const delegateModel = (row: HostProviderRecord, id: string, apiKey?: string) =>
+      row.id === provider.id && id === modelId ? parentModel : effectiveModelConfig(row, id, apiKey);
     const thinkingLevel = clampThinkingLevel(
       capabilities,
       normalizeThinkingLevel(
@@ -359,7 +375,8 @@ export function createHeadlessLaunchResolver(options: HeadlessLaunchResolverOpti
       getSecret,
       resolveModel: async (pinned, pinnedModelId) => {
         const row = providers.providers.find((candidate) => candidate.id === pinned.id);
-        const resolved = effectiveModelConfig(row ?? { ...pinned, models: [] }, pinnedModelId, pinned.baseUrl);
+        const apiKey = pinned.authKind === "none" ? undefined : await getSecret(pinned.id);
+        const resolved = await delegateModel(row ?? pinned, pinnedModelId, apiKey);
         return { modelConfig: resolved.modelConfig, capabilities: resolved.capabilities };
       },
     });
@@ -386,7 +403,7 @@ export function createHeadlessLaunchResolver(options: HeadlessLaunchResolverOpti
           }
           if (!apiKey) continue;
         }
-        const effective = effectiveModelConfig(row, binding.id, row.baseUrl);
+        const effective = await delegateModel(row, binding.id, apiKey);
         subagentBindings.providers[key] = {
           id: row.id,
           name: row.name,
@@ -396,7 +413,12 @@ export function createHeadlessLaunchResolver(options: HeadlessLaunchResolverOpti
           apiKey,
           ...(row.authKind ? { authKind: row.authKind } : {}),
           ...(row.apiStyle ? { apiStyle: row.apiStyle } : {}),
+          ...(effective.modelConfig.magpieTransport ? { apiStyle: effective.modelConfig.magpieTransport.apiStyle } : {}),
           ...optionalProviderHeaders(row.headers),
+          ...(row.maxConcurrentRequests !== undefined
+            ? { maxConcurrentRequests: row.maxConcurrentRequests }
+            : {}),
+          ...(row.updatedAt ? { updatedAt: row.updatedAt } : {}),
           supportsReasoning: effective.capabilities.supportsReasoning,
           supportedThinkingLevels: [...effective.capabilities.supportedThinkingLevels],
           modelConfig: effective.modelConfig,
@@ -421,7 +443,9 @@ export function createHeadlessLaunchResolver(options: HeadlessLaunchResolverOpti
         ...(overrides.turnId ? { turnId: overrides.turnId } : {}),
         thinkingLevel,
         providerRetryRules: normalizeProviderRetryRules(settings.providerRetryRules),
+        ...normalizeModelRequestSettings(settings),
         infiniteProviderRetry: settings.infiniteProviderRetry === true,
+        maxSubagentConcurrency: normalizeSubagentConcurrencyLimit(settings.maxSubagentConcurrency),
         contextStrategy,
         commandShell,
         scratchDir: join(dataDir, "scratch", sessionId),
@@ -437,8 +461,13 @@ export function createHeadlessLaunchResolver(options: HeadlessLaunchResolverOpti
           modelId,
           apiKey: secretValue || "",
           authKind: provider.authKind,
-          apiStyle: provider.apiStyle,
+          apiStyle: modelConfig.magpieTransport?.apiStyle ?? provider.apiStyle,
+          ...(magpieWindow ? { magpieWindow } : {}),
           ...optionalProviderHeaders(provider.headers),
+          ...(provider.maxConcurrentRequests !== undefined
+            ? { maxConcurrentRequests: provider.maxConcurrentRequests }
+            : {}),
+          ...(provider.updatedAt ? { updatedAt: provider.updatedAt } : {}),
           supportsReasoning: capabilities.supportsReasoning,
           supportsVision: visionFromModelConfig(modelConfig),
           supportedThinkingLevels: [...capabilities.supportedThinkingLevels],

@@ -6,6 +6,8 @@ import {
 } from "./assistant-turns";
 import { isDelegationStartTool } from "./tool-display";
 import { delegationIdForMessage } from "./subagent-panel";
+import { toolResultPayload } from "./tool-presentation";
+import { collectDelegationStatuses } from "./subagent-topology";
 
 /** One exchange of the delegation chain, keyed by its original Task call. */
 export type SubagentTranscriptTurn = {
@@ -13,6 +15,9 @@ export type SubagentTranscriptTurn = {
   call: UiMessage;
   messages: UiMessage[];
   reply: AssistantTurnEntry;
+  toolCallId: string;
+  delegationId: string;
+  status?: string;
 };
 
 /**
@@ -24,6 +29,15 @@ export type SubagentTranscript = {
   agentName?: string;
   turns: SubagentTranscriptTurn[];
 };
+
+/** Ask the parent to resume the persisted child chain through its Task API. */
+export function buildSubagentResumePrompt(agentName: string, delegationId: string, task: string): string {
+  return [
+    `Continue the existing ${agentName} subagent delegation.`,
+    `Use Task with resume: ${JSON.stringify(delegationId)} to continue its persisted history; do not start a new delegation.`,
+    `Task: ${task.trim()}`,
+  ].join("\n");
+}
 
 export function delegateTaskDescription(call: UiMessage): string {
   const args = call.toolArgs;
@@ -145,6 +159,10 @@ export function buildSubagentTranscript(
     .find(Boolean);
   const agentName = runAgentName || requestedName;
 
+  // A stopped parent does not prove that a persisted child has completed.
+  const statuses = collectDelegationStatuses(messages
+    .filter((message) => message.role === "tool")
+    .map((message) => ({ kind: "tool" as const, message })));
   const byCall = new Map<string, UiMessage[]>();
   for (const message of messages) {
     const owner = message.parentToolCallId;
@@ -158,7 +176,14 @@ export function buildSubagentTranscript(
     const callId = call.toolCallId;
     if (!callId || !chain.has(callId)) continue;
     const owned = byCall.get(callId) ?? [];
-    turns.push({ task: delegateTaskDescription(call), call, messages: owned, reply: buildDelegationReply(callId, owned) });
+    const id = delegationIdForMessage(call);
+    const details = toolResultPayload(call);
+    const status = statuses.get(id) ?? (details && typeof details === "object" && !Array.isArray(details)
+      ? (details as { status?: unknown }).status
+      : undefined);
+    turns.push({ task: delegateTaskDescription(call), call, messages: owned,
+      reply: buildDelegationReply(callId, owned), toolCallId: callId, delegationId: id,
+      ...(typeof status === "string" ? { status } : {}) });
   }
 
   return {

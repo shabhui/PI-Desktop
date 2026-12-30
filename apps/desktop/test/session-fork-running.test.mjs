@@ -51,7 +51,7 @@ function harness(t, options = {}) {
   });
   return {
     slice, runtime, cache, forks, get: access.get, set: access.set,
-    complete: () => resolve({ session: { id: "child", title: "Branch", mode: "agent", messages: [{ ...old, id: "child-old" }] } }),
+    complete: (detail = {}) => resolve({ session: { id: "child", title: "Branch", mode: "agent", messages: [{ ...old, id: "child-old" }], ...detail } }),
     reject,
   };
 }
@@ -83,6 +83,39 @@ test("reply fork activates an independent child without hydrating or stopping it
   assert.equal(h.get().retainedTranscripts.parent[1].status, "streaming");
   assert.deepEqual(h.get().messages.map(m => m.id), ["child-old"]);
   assert.deepEqual(h.get().sessions.map(s => s.id), ["child", "parent"]);
+});
+
+test("bounded fork retains its physical cursors without retaining the detail in sidebar state", async (t) => {
+  const scenario = harness(t);
+  const action = scenario.slice.forkAssistantMessage("old");
+  const checkpoint = { id: "snapshot", summary: "preserve", throughMessageId: "child-old", tokensBefore: 100, createdAt: "2026-01-01" };
+  scenario.complete({
+    messageStart: 890, messageEnd: 891, hasMoreBefore: true, hasMoreAfter: false,
+    compaction: checkpoint, compactions: [checkpoint], planHistory: [],
+  });
+  await action;
+  const state = scenario.get();
+  assert.deepEqual(state.sessionHistory.child, { messageStart: 890, messageEnd: 891, hasMoreBefore: true, contentLimited: true });
+  assert.equal(state.sessionCompactions.child[0].summary, "preserve");
+  for (const key of ["messages", "compaction", "compactions", "planHistory", "messageStart", "messageEnd"]) {
+    assert.ok(!(key in state.sessions[0]), key);
+  }
+});
+
+test("rapid clicks on one reply request one snapshot and activate it once", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const scenario = harness(t);
+  const progress = [];
+  scenario.set({ showToast: (message) => progress.push(message) });
+  const clicks = Array.from({ length: 6 }, () => scenario.slice.forkAssistantMessage("old"));
+  assert.equal(scenario.forks.length, 1);
+  assert.equal(progress.length, 0);
+  t.mock.timers.tick(1000);
+  assert.equal(progress.length, 1);
+  scenario.complete();
+  await Promise.all(clicks);
+  assert.equal(scenario.get().activeSessionId, "child");
+  assert.equal(scenario.get().navStack.length, 2);
 });
 
 test("a fork that finishes after navigation lists the child without stealing the view", async (t) => {

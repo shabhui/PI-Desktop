@@ -43,7 +43,7 @@ export function registerSessionModelIpc(deps: SessionModelIpcDependencies): void
       const host = deps.getHost(); const sidecar = deps.getSidecar();
       if (!host) throw new Error("host unavailable");
       const [{ session }, settings] = await Promise.all([
-        host.call<{ session: SessionSummary | null }>("session.get", { id, messageLimit: 1 }),
+        host.call<{ session: SessionSummary | null }>("session.getMetadata", { id }),
         host.call<AppSettings>("settings.get"),
       ]);
       if (!session) throw new Error("Session not found");
@@ -109,6 +109,7 @@ export function registerSessionModelIpc(deps: SessionModelIpcDependencies): void
         await deps.getSidecar()?.call("agent.invalidateCacheWarming", { sessionId: id }).catch(() => undefined);
       }
       return { session: deps.enrichSession(saved.session, target.providers.providers, settings),
+        ...(target.binding.magpieWindow ? { magpieWindow: target.binding.magpieWindow } : {}),
         ...(modelSwitch ? { modelSwitch } : {}) };
     } finally { release(); }
   });

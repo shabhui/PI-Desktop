@@ -9,9 +9,12 @@ import {
   compactionSummaryInputLimit,
   compactionSummaryRequestOutputCeiling,
   compactionSummaryReserveTokens,
+  estimatePromptTextTokens,
   estimateSummaryPromptTokens,
   planSummaryChunks,
   reduceSummaryInput,
+  summaryFocusPrompt,
+  type CompactionFocus,
 } from "./compaction-summary-input.js";
 import type { CompactResult, CompactionPreparation, FileOperations, Result } from "./pi-runtime-types.js";
 
@@ -39,16 +42,19 @@ export function summaryPromptLimit(
   window: SummaryWindow,
   modelMaxTokens: number | undefined,
   budget: SummaryRequestBudget,
+  focus?: CompactionFocus,
 ): number {
   const input = { ...window, ...(modelMaxTokens !== undefined ? { modelMaxTokens } : {}) };
-  return compactionSummaryInputLimit({
+  const effort = budget.compactionThinkingLevel ?? "auto";
+  const available = compactionSummaryInputLimit({
     ...input,
     outputCeiling: compactionSummaryRequestOutputCeiling({
       ...input,
       summaryCap: budget.limits.summaryCap,
-      reasoningReserve: COMPACTION_SUMMARY_REASONING_RESERVE_TOKENS.low,
+      reasoningReserve: effort === "off" ? 0 : COMPACTION_SUMMARY_REASONING_RESERVE_TOKENS[effort === "auto" ? "low" : effort],
     }),
   });
+  return Math.max(0, available - estimatePromptTextTokens(summaryFocusPrompt(focus)));
 }
 
 export function planCompactionSummary<T extends CompactionPreparation>(
@@ -56,8 +62,9 @@ export function planCompactionSummary<T extends CompactionPreparation>(
   window: SummaryWindow,
   modelMaxTokens: number | undefined,
   budget: SummaryRequestBudget,
+  focus?: CompactionFocus,
 ): SummaryPlan<T> {
-  const limit = summaryPromptLimit(window, modelMaxTokens, budget);
+  const limit = summaryPromptLimit(window, modelMaxTokens, budget, focus);
   const fits = (input: CompactionPreparation) => estimateSummaryPromptTokens(input) < limit;
   if (fits(preparation)) return { kind: "single", input: preparation };
   const reduced = reduceSummaryInput(preparation);

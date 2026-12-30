@@ -44,7 +44,7 @@ async function scenario(mode) {
     let raw = "";
     for await (const chunk of request) raw += chunk;
     const body = JSON.parse(raw);
-    const summary = JSON.stringify(body.input).includes("structured context checkpoint summary");
+    const summary = JSON.stringify(body.input).includes("structured context checkpoint");
     requests.push(body);
     timeline.push(summary ? "summary" : "turn");
     const serial = requests.length;
@@ -66,7 +66,14 @@ async function scenario(mode) {
   });
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
   const baseHost = fixtureHost();
+  const focus = `SESSION_KEEP_${mode}`;
+  let focusReads = 0;
   const host = (method, params) => {
+    if (method === "session.getCompactionFocus") {
+      assert.deepEqual(params, { sessionId: `context-${mode}` });
+      focusReads++;
+      return { focus };
+    }
     if (method === "session.appendCompaction") {
       timeline.push("checkpoint");
       checkpoints.push(params.compaction);
@@ -102,12 +109,16 @@ async function scenario(mode) {
     await sidecar.prompt(params, "Continue the task.");
     if (mode !== "normal-usage" && mode !== "catalog-window") {
       assert.deepEqual(timeline, ["turn", "summary", "checkpoint", "turn"]);
+      assert.equal(focusReads, 1);
+      assert.ok(JSON.stringify(requests[1].input).includes(focus));
+      assert.ok(!JSON.stringify([requests[0], requests[2], checkpoints]).includes(focus));
       assert.equal(checkpoints.length, 1);
       assert.equal(checkpoints[0].summary, "Fixture checkpoint summary.");
       assert.ok(JSON.stringify(requests[2].input).includes("Fixture checkpoint summary."));
       assert.ok(sidecar.events.some(({ event }) => event.type === "compaction_end" && event.ok));
     } else {
       assert.deepEqual(timeline, ["turn", "turn"]);
+      assert.equal(focusReads, 0);
       assert.equal(checkpoints.length, 0);
     }
     assert.ok(JSON.stringify(requests.at(-1).input).includes("Continue the task."));

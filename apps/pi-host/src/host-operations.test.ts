@@ -20,8 +20,10 @@ function fakeHost(calls: Array<{ method: string; params: unknown }>, projectPath
       switch (method) {
         case "session.list":
           return { sessions: [...sessions.values()] } as T;
-        case "session.get":
+        case "session.getMetadata":
           return { session: sessions.get(String(params.id)) ?? null } as T;
+        case "session.fork":
+          return { session: { ...sessions.get(String(params.sessionId)), id: "branch", messages: [{ content: "only in detail" }] } } as T;
         case "session.create": {
           const created = { id: "s2", title: params.title ?? "New", mode: params.mode ?? "agent", permissionMode: "ask", projectPath: params.projectPath };
           sessions.set("s2", created);
@@ -49,6 +51,21 @@ function fakeHost(calls: Array<{ method: string; params: unknown }>, projectPath
 }
 
 describe("pi-host operations over host-core", () => {
+  it("returns a branch summary without a second history request", async () => {
+    const calls: Array<{ method: string; params: unknown }> = [];
+    const operations = createHostOperations({
+      getHost: () => fakeHost(calls, "/project"),
+      runtime: { compact: async () => ({ accepted: true }), isBusy: () => false },
+    });
+    const child = await operations.sessions.fork("s1", { throughMessageId: "anchor" });
+    expect(child).toMatchObject({ id: "branch", projectId: "7" });
+    expect(child).not.toHaveProperty("messages");
+    expect(calls).toEqual([
+      { method: "session.fork", params: { sessionId: "s1", throughMessageId: "anchor", displayWindow: true } },
+      { method: "projects.list", params: {} },
+    ]);
+  });
+
   it("maps sessions, creates under a project id, and refuses configuration while busy", async () => {
     const root = await realpath(await mkdtemp(join(tmpdir(), "pi-host-ops-")));
     dirs.push(root);

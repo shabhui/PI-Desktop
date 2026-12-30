@@ -43,6 +43,7 @@ export type ProviderConnectionFieldsProps = {
   commitBaseUrl: () => void;
   baseUrlError?: string;
   apiStyle: CatalogApiStyle;
+  magpieManaged?: boolean;
   onApiStyleChange: (value: CatalogApiStyle) => void;
   /** What the endpoint itself said about the format, when it said anything. */
   apiStyleNote?: string;
@@ -73,6 +74,7 @@ export function ProviderConnectionFields({
   commitBaseUrl,
   baseUrlError,
   apiStyle,
+  magpieManaged,
   onApiStyleChange,
   apiStyleNote,
   accountOnlyApiStyle,
@@ -202,11 +204,13 @@ export function ProviderConnectionFields({
             </div>
             <Field
               label={t("settings.apiStyle")}
-              hint={apiStyleNote ?? (accountOnlyApiStyle ? t(requiresApiStyleChoice
+              hint={apiStyleNote ?? (!magpieManaged && accountOnlyApiStyle ? t(requiresApiStyleChoice
                 ? "settings.apiStyleChooseCustom"
                 : "settings.apiStyleLegacyAccount") : undefined)}
             >
-              <SettingsMenuSelect
+              {magpieManaged ? (
+                <Input readOnly value={`Magpie · ${t("extensions.subagents.maxTokensDefault")}`} />
+              ) : <SettingsMenuSelect
                 fullWidth
                 label={t("settings.apiStyle")}
                 value={apiStyle}
@@ -225,7 +229,7 @@ export function ProviderConnectionFields({
                     label: t(API_STYLE_LABEL_KEYS[style]),
                   })),
                 ]}
-              />
+              />}
             </Field>
           </div>
         </>

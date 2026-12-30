@@ -10,6 +10,45 @@
  */
 import { formatFileInsert } from "./composer-trigger.js";
 
+/** Audio and video share the native Gemini request budget, before base64 encoding. */
+export const MAX_INLINE_MEDIA_BYTES = 8 * 1024 * 1024;
+export const MAX_INLINE_VIDEO_BYTES = MAX_INLINE_MEDIA_BYTES;
+
+const videoTypes = new Set([
+  "video/mp4", "video/mpeg", "video/mpg", "video/mov", "video/avi",
+  "video/x-flv", "video/webm", "video/wmv", "video/3gpp",
+]);
+const videoAliases = new Map([
+  ["video/quicktime", "video/mov"], ["video/x-msvideo", "video/avi"], ["video/x-ms-wmv", "video/wmv"],
+]);
+
+export function geminiVideoMimeType(mimeType?: string): string | undefined {
+  const type = mimeType?.split(";", 1)[0]?.trim().toLowerCase();
+  if (!type) return undefined;
+  return videoTypes.has(type) ? type : videoAliases.get(type);
+}
+
+const audioExtensions = new Map([
+  ["wav", "audio/wav"], ["mp3", "audio/mpeg"], ["m4a", "audio/mp4"],
+  ["aac", "audio/aac"], ["flac", "audio/flac"], ["ogg", "audio/ogg"],
+  ["oga", "audio/ogg"], ["aiff", "audio/aiff"], ["aif", "audio/aiff"],
+]);
+const audioTypes = new Map([...audioExtensions.values()].map(type => [type, type] as const));
+for (const [alias, type] of [
+  ["audio/x-wav", "audio/wav"], ["audio/wave", "audio/wav"], ["audio/vnd.wave", "audio/wav"],
+  ["audio/mp3", "audio/mpeg"], ["audio/x-mp3", "audio/mpeg"], ["audio/x-m4a", "audio/mp4"],
+  ["audio/m4a", "audio/mp4"], ["audio/x-aac", "audio/aac"], ["audio/x-flac", "audio/flac"],
+  ["audio/x-aiff", "audio/aiff"], ["audio/webm", "audio/webm"],
+] as const) audioTypes.set(alias, type);
+
+/** Use the filename only if the operating system supplied no specific type. */
+export function geminiAudioMimeType(mimeType?: string, name?: string): string | undefined {
+  const type = mimeType?.split(";", 1)[0]?.trim().toLowerCase();
+  if (type && type !== "application/octet-stream") return audioTypes.get(type);
+  const extension = name?.match(/\.([a-z0-9]+)$/i)?.[1]?.toLowerCase();
+  return extension ? audioExtensions.get(extension) : undefined;
+}
+
 /** The attachment field placement reads. Both durable and prompt shapes qualify. */
 export type InlinePlacedAttachment = { readonly inlinePath?: string };
 

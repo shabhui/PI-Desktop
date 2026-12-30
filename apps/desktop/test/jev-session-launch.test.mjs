@@ -51,7 +51,7 @@ test("session launch resolves Jev credentials only for opted-in Agent and PTC mo
     const host = {
       isAvailable: () => true,
       async call(method, input) {
-        if (method === "session.get") return { session: { mode: "ptc" } };
+        if (method === "session.getMetadata") return { session: { mode: "ptc" } };
         if (method === "modes.get") {
           assert.deepEqual(input, { sessionId: "session-fixture", includePtcSnapshot: true });
           return { run: null, ptcSnapshot };

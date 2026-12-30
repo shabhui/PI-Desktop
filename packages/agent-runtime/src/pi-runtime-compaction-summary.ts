@@ -13,7 +13,7 @@ import type {
   Usage,
 } from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { addSummaryUsage } from "./compaction-summary-input.js";
+import { addSummaryUsage, type CompactionFocus, summaryFocusPrompt } from "./compaction-summary-input.js";
 import {
   estimateSummaryTokens,
   rejectSummaryText,
@@ -22,6 +22,7 @@ import {
   summaryThinkingLevel,
   type SummaryRejection,
   type SummaryRequestBudget,
+  type SummaryThinking,
 } from "./compaction-summary-budget.js";
 import {
   checkpointFileLists,
@@ -76,6 +77,7 @@ function handoffRules(target: number): string {
   return `Write a handoff, not a log:
 - Record outcomes and the current state, not the sequence of attempts. Completed work is one line per result.
 - Keep every user constraint and preference that still applies, and every unfinished task.
+- Record the agreed plan as an ordered checklist with completed and pending steps, approval state, and unresolved user requests.
 - Preserve exact file paths, function names, commands, and error messages the next step needs.
 - Drop resolved errors, answered questions, abandoned approaches, superseded plans, and raw tool output.
 - Do not list the files read or modified; the host appends that list itself.
@@ -134,7 +136,7 @@ function correctionNote(kind: SummaryRejection, target: number): string {
 
 type SummaryRequestOptions = {
   previousSummary?: string;
-  customInstructions?: string;
+  focus?: CompactionFocus;
   errorLabel?: string;
   thinkingLevel?: RuntimeThinkingLevel;
   signal?: AbortSignal;
@@ -154,7 +156,7 @@ async function sendSummaryRequest(
   promptText: string,
   model: Model<Api>,
   maxTokens: number,
-  reasoning: "minimal" | "low" | undefined,
+  reasoning: SummaryThinking | undefined,
   options: SummaryRequestOptions,
   models: Models,
 ): Promise<Result<SummaryResponse>> {
@@ -241,14 +243,16 @@ async function requestSummary(
   models: Models,
 ): Promise<Result<{ text: string; usage: Usage }>> {
   let plan = summaryRequestPlan(
-    model, summaryThinkingLevel(model, options.thinkingLevel), bodyCap, budget.limits.legacyOutput,
+    model,
+    summaryThinkingLevel(model, options.thinkingLevel, budget.compactionThinkingLevel),
+    bodyCap,
+    budget.limits.legacyOutput,
+    budget.supportedThinkingLevels,
   );
   const { target } = summaryBodyBudget({ ...budget.limits, summaryCap: plan.bodyCap }, 0);
   const previousSummary = options.previousSummary;
   const prompt = options.prompt ?? (previousSummary ? updateSummaryPrompt : newSummaryPrompt);
-  const instructions = (requested: number) => options.customInstructions
-    ? `${prompt(requested)}\n\nAdditional focus: ${options.customInstructions}`
-    : prompt(requested);
+  const instructions = (requested: number) => prompt(requested) + summaryFocusPrompt(options.focus);
   const conversation = serializeConversation(convertToLlm(messages));
   let head = `<conversation>\n${conversation}\n</conversation>\n\n`;
   if (previousSummary) {
@@ -306,7 +310,7 @@ export async function generateSummaryWithUsage(
   signal: AbortSignal | undefined,
 ): Promise<Result<{ text: string; usage: Usage }>> {
   return requestSummary(currentMessages, model, budget, budget.limits.summaryCap, {
-    ...(customInstructions ? { customInstructions } : {}),
+    ...(customInstructions ? { focus: { model: customInstructions } } : {}),
     ...(previousSummary ? { previousSummary } : {}),
     ...(thinkingLevel ? { thinkingLevel } : {}),
     ...(retry ? { retry } : {}),
@@ -322,7 +326,7 @@ export async function compact(
   models: Models,
   model: Model<Api>,
   budget: SummaryRequestBudget,
-  customInstructions: string | undefined,
+  focus: CompactionFocus | undefined,
   thinkingLevel: RuntimeThinkingLevel | undefined,
   retry: RetryPolicy | undefined,
   callbacks: RetryCallbacks | undefined,
@@ -332,6 +336,7 @@ export async function compact(
   const appendix = formatFileAppendix(lists, preparation.recentFileOps, budget.limits.fileCap);
   const { bodyCap } = summaryBodyBudget(budget.limits, estimateSummaryTokens(appendix));
   const shared = {
+    ...(focus ? { focus } : {}),
     ...(thinkingLevel ? { thinkingLevel } : {}),
     ...(retry ? { retry } : {}),
     ...(callbacks ? { callbacks } : {}),
@@ -339,7 +344,6 @@ export async function compact(
   };
   const history = {
     ...(preparation.previousSummary ? { previousSummary: preparation.previousSummary } : {}),
-    ...(customInstructions ? { customInstructions } : {}),
     ...shared,
   };
   let summary: string;

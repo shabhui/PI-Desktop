@@ -10150,6 +10150,9 @@
               }
             ]
           },
+          "runOnSessionStop": {
+            "type": "boolean"
+          },
           "providerId": {
             "anyOf": [
               {
@@ -10258,6 +10261,9 @@
                 "type": "null"
               }
             ]
+          },
+          "runOnSessionStop": {
+            "type": "boolean"
           },
           "providerId": {
             "anyOf": [

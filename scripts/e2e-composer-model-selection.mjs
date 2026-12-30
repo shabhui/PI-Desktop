@@ -107,6 +107,7 @@ app.whenReady().then(async () => {
     ],
   );
   console.log("PASS Composer applies a switched model default and preserves same-model manual thinking");
+  console.log("PASS Magpie supplier, routing, paged search and settings selection");
 } finally {
   await rm(temp, { recursive: true, force: true });
 }

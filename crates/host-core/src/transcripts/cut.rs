@@ -12,6 +12,7 @@ use super::*;
 #[derive(Clone, Copy)]
 pub(crate) enum CutAt<'a> {
     Message(&'a str),
+    PendingPrompt(&'a str),
     Count(usize),
 }
 
@@ -19,9 +20,46 @@ pub(crate) struct SuffixCut {
     /// Every message id in canonical order; the first `kept` survive.
     pub ids: Vec<String>,
     pub kept: usize,
+    pub pending: Vec<MessageRecord>,
+    prefix: TranscriptLayout,
+    staged: Option<tempfile::TempDir>,
     end: u64,
     /// Checkpoints stored behind the cut whose anchors are in front of it.
     checkpoints: Vec<CompactionRecord>,
+}
+
+impl SuffixCut {
+    pub(crate) fn large_prefix(&self) -> bool {
+        self.end >= 4 * 1024 * 1024
+    }
+
+    pub(crate) fn stage(&mut self, data_dir: &Path, session_id: &str) -> Result<()> {
+        let path = transcript_path(data_dir, session_id)?;
+        let stage = tempfile::Builder::new()
+            .prefix(".cut-")
+            .tempdir_in(base_dir(data_dir))?;
+        let tmp = stage.path().join("prefix");
+        fs::copy(&path, &tmp).with_context(|| format!("copy {}", path.display()))?;
+        {
+            let mut file = OpenOptions::new().write(true).open(&tmp)?;
+            file.set_len(self.end)?;
+            anyhow::ensure!(
+                ends_with_newline(&tmp)?,
+                "transcript cut is not on a line boundary"
+            );
+            file.seek(SeekFrom::End(0))?;
+            for record in &self.checkpoints {
+                let line = tagged("compaction", record)?;
+                self.prefix.compaction_offsets.push(self.prefix.file_len);
+                file.write_all(line.as_bytes())?;
+                file.write_all(b"\n")?;
+                self.prefix.file_len += line.len() as u64 + 1;
+            }
+            file.sync_data()?;
+        }
+        self.staged = Some(stage);
+        Ok(())
+    }
 }
 
 impl CompactionRecord {
@@ -63,7 +101,10 @@ pub(crate) fn plan(
     }
     layout::with_layout_recovery(data_dir, session_id, |layout| {
         // A review state amends an earlier line, which only a rewrite can fold.
-        if layout.message_offsets.is_empty() || !layout.tool_review_state_offsets.is_empty() {
+        if layout.message_offsets.is_empty()
+            || (!matches!(at, CutAt::PendingPrompt(_))
+                && !layout.tool_review_state_offsets.is_empty())
+        {
             return Ok(None);
         }
         // Each id with its first line, which orders it, and its last, which
@@ -84,7 +125,7 @@ pub(crate) fn plan(
         }
         let kept = match at {
             CutAt::Count(count) => count.min(rows.len()),
-            CutAt::Message(id) => match by_id.get(id) {
+            CutAt::Message(id) | CutAt::PendingPrompt(id) => match by_id.get(id) {
                 Some(&row) => row,
                 None => return Ok(None),
             },
@@ -94,6 +135,13 @@ pub(crate) fn plan(
             return Ok(None);
         }
         let end = *layout.message_offsets.get(cut).unwrap_or(&layout.file_len);
+        if layout
+            .tool_review_state_offsets
+            .last()
+            .is_some_and(|&offset| offset >= end)
+        {
+            return Ok(None);
+        }
 
         let reader = File::open(&path)?;
         check_generation(&reader, &path, layout)?;
@@ -101,7 +149,18 @@ pub(crate) fn plan(
             reader,
             bytes_read: 0,
         };
-        if let Some(row) = rows.get(kept) {
+        let mut pending = Vec::new();
+        if matches!(at, CutAt::PendingPrompt(_)) {
+            if rows.len() - kept > 16 {
+                return Ok(None);
+            }
+            for row in &rows[kept..] {
+                let Some(record) = readable(read.message(layout, row.2))? else {
+                    return Ok(None);
+                };
+                pending.push(record);
+            }
+        } else if let Some(row) = rows.get(kept) {
             let editable = readable(read.message(layout, row.2))?.is_some_and(|record| {
                 record
                     .meta
@@ -124,9 +183,30 @@ pub(crate) fn plan(
                 _ => {}
             }
         }
+        let mut prefix = TranscriptLayout::default();
+        prefix
+            .message_offsets
+            .extend_from_slice(&layout.message_offsets[..cut]);
+        prefix
+            .message_ids
+            .extend_from_slice(&layout.message_ids[..cut]);
+        prefix.compaction_offsets.extend(
+            layout
+                .compaction_offsets
+                .iter()
+                .copied()
+                .take_while(|&offset| offset < end),
+        );
+        prefix
+            .tool_review_state_offsets
+            .clone_from(&layout.tool_review_state_offsets);
+        prefix.file_len = end;
         Ok(Some(SuffixCut {
             ids: rows.iter().map(|row| row.0.to_owned()).collect(),
             kept,
+            pending,
+            prefix,
+            staged: None,
             end,
             checkpoints,
         }))
@@ -138,37 +218,18 @@ pub(crate) fn plan(
 /// The live file is never shortened in place: readers outside the Host state
 /// lock keep the generation they opened, and a crash leaves one whole file.
 /// `fs::copy` shares blocks where the filesystem supports it.
-pub(crate) fn commit(data_dir: &Path, session_id: &str, cut: &SuffixCut) -> Result<()> {
+pub(crate) fn commit(data_dir: &Path, session_id: &str, mut cut: SuffixCut) -> Result<()> {
     let path = transcript_path(data_dir, session_id)?;
-    let tmp = path.with_extension("jsonl.tmp");
-    match fs::remove_file(&tmp) {
-        // A leftover file would turn the clone into a byte copy.
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            return Err(error).with_context(|| format!("remove {}", tmp.display()));
-        }
-        _ => {}
+    if cut.staged.is_none() {
+        cut.stage(data_dir, session_id)?;
     }
-    fs::copy(&path, &tmp).with_context(|| format!("copy {}", path.display()))?;
-    {
-        let mut file = OpenOptions::new().write(true).open(&tmp)?;
-        file.set_len(cut.end)?;
-        anyhow::ensure!(
-            ends_with_newline(&tmp)?,
-            "transcript cut is not on a line boundary"
-        );
-        file.seek(SeekFrom::End(0))?;
-        for record in &cut.checkpoints {
-            file.write_all(format!("{}\n", tagged("compaction", record)?).as_bytes())?;
-        }
-        file.sync_data()?;
-    }
-    swap_into_place(&tmp, &path)?;
+    let stage = cut.staged.as_ref().context("missing prepared transcript")?;
+    swap_into_place(&stage.path().join("prefix"), &path)?;
     layout::invalidate(data_dir, session_id);
     binary_integrity::invalidate(&path);
     // `plan` verified the prefix and `tagged` encoded the rest. Losing this
     // proof only costs the next append a scan, so it cannot fail the cut.
-    let proof = File::open(&path).map_err(anyhow::Error::from);
-    if let Err(error) = proof.and_then(|file| binary_integrity::appended(&path, file)) {
+    if let Err(error) = layout::install_written_layout(data_dir, session_id, cut.prefix) {
         tracing::warn!(%error, "could not carry the storage proof across a cut");
     }
     Ok(())

@@ -571,8 +571,15 @@ CREATE TABLE kv (
 | `app` | the settings blob (`settings.get/set`), `currentProjectId`. Optional `networkProxy` (`mode`/`url`/`bypass`) is a JSON field in that blob: `url`/`bypass` survive a switch to System or Direct and are applied only in Custom mode (issue #1541); no schema version bump (D340) |
 | `ui` | non-critical UI state the renderer asks the host to keep |
 | `cache` | model-refresh stamps, recent model refs (spec 13 §3) |
+| `host.fork-search.v1` | Host-only resumable search work: child ID → exclusive initial message count. No text, paths, secrets or parent IDs. |
+| `host.compaction-focus.v1` | Optional local summary priorities, keyed by session ID. Blank saves remove the row. Not inherited by a branch. |
 | `plugin:<id>` | per-plugin settings; uninstall = `DELETE WHERE ns = ?` |
 | `projectMemory` | durable user-authored context keyed by canonical project path; structured values contain `format: "entries-v1"`, visual `entries`, derived `content`, and `updatedAt` |
+
+The Host installs a connection-local SQLite delete trigger for these two
+session-owned namespaces. Removing a session (including project removal and
+purge) clears its local state in the deleting transaction. A rollback retains
+both. This does not change the on-disk schema or settings synchronization.
 
 The app settings JSON optionally stores `showThinking` (boolean) for transcript
 reasoning visibility. It is a portable application preference and synchronizes
@@ -609,6 +616,19 @@ plugin's private data directory; the host settings schema does not change.
 
 New config domains (e.g. MCP servers) start as a namespace; they graduate to
 tables only when they need relations or indexes.
+
+Large forks retain every canonical message in JSONL. The transaction that
+inserts the child and its ordered message rows also records any deferred text
+indexing. Only this derived search column may initially be null for nonempty
+text. Host startup and successful publication schedule the same serial worker.
+It rereads missing non-tool rows of the initial prefix from the child, confirms
+the file generation and updates only a still-empty matching ID/sequence with
+no turn. Transactions yield after 128 rows or 96 KiB of text, admitting at
+least one whole record. Completion removes the marker atomically; deletion
+or a restart with no work left also clears it. A failed batch is retryable
+without reindexing completed text. No migration or schema change is needed;
+older Hosts ignore this namespace and may not find unindexed contents until
+a supporting Host resumes the job. Reads and model reconstruction use JSONL.
 
 #### Renderer review display preference
 
@@ -1573,6 +1593,10 @@ The existing JSON extension stores `schedule: {hour, minute, weekday}`,
 one, so a schedule that keeps the field keeps its value), `nextRunAt` (epoch
 milliseconds), `workspacePath`, `sessionMode` (`perRun` or `reuse`, absent
 means `perRun`), and optional `targetSessionId` for desktop automations.
+An optional `runOnSessionStop: true` adds a trigger for the explicit target
+of a `reuse` task. Absent or false is off. Saving it requires a reusable user
+conversation in the same project and mode. This flag is independent of
+`schedule` and `nextRunAt`, including for tasks without a clock.
 Optional `weekdays` stores 1–7 unique integers in 0–6, overriding legacy
 `weekday` for weekly schedules. Missing `weekdays` preserves the single-day
 behavior. Invalid or empty selections are rejected before mutation. No table
@@ -1616,7 +1640,9 @@ A saved custom `ptc` snapshot or open legacy `ptc` run cannot serve as built-in
 PTC. If reuse fails, open a fresh conversation without reconfiguring the old
 one or searching older runs for a match. In `perRun` mode, `targetSessionId` is
 ignored. Workspace-scoped callers that cannot override `workspacePath` cannot
-point `targetSessionId` at a session outside their workspace.
+point `targetSessionId` at a session outside their workspace. The fallback
+applies to Run now and clock dispatch only. A stop event that no longer
+matches its exact target starts nothing.
 A scheduled or unattended run whose mode is a contract mode (Plan or Goal) is
 explicitly rejected before provider work, `.pi/<kind>/*.md` creation, approval,
 or queue insertion with `PLAN_REQUIRES_INTERACTIVE_SESSION` — one shared code
@@ -1800,7 +1826,9 @@ The renderer never needs the whole JSONL file to open a session. Its
 `session.get` request may specify a zero-based exclusive `messageBefore`, a
 positive `messageLimit`, and a positive `contentLimit`. Host-core returns only
 that message window and applies the content cap only to the derived `UiMessage`
-projection. The full transcript remains lossless on disk and the sidecar's
+projection. For binary-backed image results, the selected JSONL row is capped
+before large base64 payloads and their JSON display mirrors are materialized as
+duplicate copies. The full transcript remains lossless on disk and the sidecar's
 uncapped `session.get` path is unchanged for model context and edits,
 and other host-owned mutations. The renderer opens with the newest window and
 requests older windows on demand; the response's `messageStart` and
@@ -2137,7 +2165,7 @@ destructive migration or a second settings store.
 | new per-response metadata | `meta` key in the message line | no |
 | new transcript line kind | new JSONL `type` (readers skip unknown) | no |
 | new config domain (MCP servers, memories) | `kv` namespace | no |
-| new provider/task knob | `config_json` key | no |
+| provider chat concurrency | `config_json.limits.maxConcurrentRequests` | no |
 | new model capability | value in `capabilities_json` | no |
 | new queryable/filterable field | promoted column | yes (additive) |
 | new entity with relations (knowledge base, connectors) | new table | yes |

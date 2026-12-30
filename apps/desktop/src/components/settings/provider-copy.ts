@@ -6,6 +6,7 @@ export type ProviderCopyDraft = {
   baseUrl: string;
   apiStyle: CatalogApiStyle;
   models: ModelBinding[];
+  maxConcurrentRequests?: number;
 };
 
 export function copyProviderConfiguration(provider: ProviderPublic, name: string): ProviderCopyDraft {
@@ -24,6 +25,7 @@ export function copyProviderConfiguration(provider: ProviderPublic, name: string
       ? normalizeApiStyle(provider.apiStyle)
       : matchNamedPreset({ vendorKey: provider.vendorKey, baseUrl: provider.baseUrl, apiStyle: provider.apiStyle })?.apiStyle
         ?? normalizeApiStyle(provider.apiStyle),
+    maxConcurrentRequests: provider.maxConcurrentRequests,
     // Explicit fields also keep unknown nested metadata out of the draft.
     models: provider.models.map((model) => ({
       id: model.id,
@@ -47,6 +49,7 @@ export function copyProviderConfiguration(provider: ProviderPublic, name: string
         ? { supportsReasoningEffort: model.supportsReasoningEffort } : {}),
       ...(model.supportsImages !== undefined ? { supportsImages: model.supportsImages } : {}),
       ...(model.supportsDocuments !== undefined ? { supportsDocuments: model.supportsDocuments } : {}),
+      ...(model.supportsVideo !== undefined ? { supportsVideo: model.supportsVideo } : {}),
       ...(model.availableForSubagents !== undefined ? { availableForSubagents: model.availableForSubagents } : {}),
       ...(model.nativeWebSearch !== undefined ? { nativeWebSearch: model.nativeWebSearch } : {}),
       ...(model.fastModeAllowed !== undefined ? { fastModeAllowed: model.fastModeAllowed } : {}),

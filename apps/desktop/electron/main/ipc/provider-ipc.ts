@@ -1,8 +1,12 @@
+import { invalidateMagpieCatalog, magpieCapacityResolver, subagentProviderPart } from "@pi-desktop/agent-runtime";
 import {
   IPC,
   ErrorCodes,
   JEV_API_KEY_SECRET_REF,
   inferEndpointProfile,
+  magpieGateway,
+  magpieInputModalities,
+  type MagpieMedia,
   normalizeApiStyle,
   type ModelBinding,
   type ModelInfo,
@@ -55,9 +59,22 @@ type RuntimeProvider = {
   hasOauth?: boolean;
   oauthAccountLabel?: string;
   headers?: Record<string, string>;
+  maxConcurrentRequests?: number;
+  updatedAt?: string;
   enabled?: boolean;
   supportsVision?: boolean;
 };
+
+function subagentModelKeys(providers: readonly RuntimeProvider[]): string[] {
+  const enabled = providers.filter((provider) => provider.enabled);
+  const eligible = enabled.filter((provider) =>
+    provider.authKind === "none" || provider.hasSecret || provider.hasOauth,
+  );
+  return eligible.flatMap((provider) =>
+    (provider.models ?? []).filter((model) => model.availableForSubagents)
+      .map((model) => `${subagentProviderPart(provider, enabled)}/${model.id}`),
+  );
+}
 
 export type ProviderIpcDependencies = {
   registrar: IpcRegistrar;
@@ -84,6 +101,12 @@ export type ProviderIpcDependencies = {
   bindingForModel: (provider: Pick<RuntimeProvider, "models">, modelId: string) => ModelBinding | undefined;
   onProviderInvalidated?: (providerId: string) => Promise<void> | void;
   invalidateCacheWarming?: () => Promise<void>;
+  onSubagentModelCatalog?: (keys: string[]) => Promise<void> | void;
+  onProviderConcurrencyLimitChanged?: (provider: {
+    id: string;
+    maxConcurrentRequests?: number;
+    updatedAt?: string;
+  }) => Promise<void> | void;
 };
 
 /** Register provider catalog, model discovery, OAuth and secret channels. */
@@ -99,6 +122,8 @@ export function registerProviderIpc({
   bindingForModel,
   onProviderInvalidated,
   invalidateCacheWarming,
+  onSubagentModelCatalog,
+  onProviderConcurrencyLimitChanged,
 }: ProviderIpcDependencies): void {
   let host: HostProcess | null = null;
   const handle = (channel: string, fn: (...args: any[]) => Promise<any>) => {
@@ -107,8 +132,15 @@ export function registerProviderIpc({
       return fn(...args);
     });
   };
+  let catalogRead = 0;
   handle(IPC.invoke.providersList, async () => {
-    return enrichProviderList({ providers: await listRuntimeProviders() });
+    const read = ++catalogRead;
+    const providers = await listRuntimeProviders();
+    if (read === catalogRead && onSubagentModelCatalog) {
+      // This is an advisory list; every dispatch is still authorized in Main.
+      await onSubagentModelCatalog(subagentModelKeys(providers));
+    }
+    return enrichProviderList({ providers });
   });
   handle(IPC.invoke.providersReorder, async (input: ProviderReorderInput) => {
     if (!host) throw new Error("host unavailable");
@@ -217,6 +249,18 @@ export function registerProviderIpc({
       "providers.update",
       input,
     );
+    if (result.provider) {
+      try {
+        await onProviderConcurrencyLimitChanged?.(result.provider);
+      } catch (error) {
+        logger.app("session", "warn", "provider concurrency limit runtime refresh failed", {
+          data: {
+            providerId: result.provider.id,
+            error: error instanceof Error ? error.message : String(error),
+          },
+        });
+      }
+    }
     if (providerId) await onProviderInvalidated?.(providerId);
     await modelsDevCatalog.ensureLoaded();
     return result.provider
@@ -255,6 +299,7 @@ export function registerProviderIpc({
     if (!local.ok) return { ...local, network: "skipped" };
     const detail = await host.call<{
       provider?: {
+        name?: string;
         baseUrl?: string;
         authKind?: string;
         apiStyle?: string;
@@ -276,7 +321,8 @@ export function registerProviderIpc({
         };
       }
     }
-    const baseUrl = detail.provider?.baseUrl;
+    const gateway = magpieGateway(detail.provider?.name ?? "", detail.provider?.baseUrl, id);
+    const baseUrl = gateway ? `${gateway.route}/v1` : detail.provider?.baseUrl;
     if (!baseUrl) return { ...local, network: "skipped" };
     const secret = await host.call<{ value?: string }>("providers.getSecret", { id });
     const controller = new AbortController();
@@ -293,13 +339,13 @@ export function registerProviderIpc({
       */
       const profile = inferEndpointProfile({
         baseUrl,
-        apiStyle: normalizeApiStyle(detail.provider?.apiStyle),
+        apiStyle: gateway ? "chat_completions" : normalizeApiStyle(detail.provider?.apiStyle),
         explicitApiStyle: true,
       });
       const probe = await probeProviderEndpoint({
         baseUrl: profile?.effectiveBaseUrl ?? baseUrl,
         apiKey: secret.value,
-        apiStyle: detail.provider?.apiStyle,
+        apiStyle: profile?.apiStyle ?? detail.provider?.apiStyle,
         discoveryStyle: profile?.discoveryStyle,
         headers: detail.provider?.headers,
         signal: controller.signal,
@@ -392,6 +438,8 @@ export function registerProviderIpc({
       if (provider) modelsDevCatalog.configureAccount(provider);
       const baseUrl = (req.baseUrl ?? provider?.baseUrl ?? "").trim();
       const apiStyle = req.apiStyle ?? provider?.apiStyle ?? "chat_completions";
+      const gateway = provider?.authKind !== OAUTH_AUTH_KIND
+        ? magpieGateway(provider?.name ?? "", baseUrl, provider?.id) : undefined;
       /*
         Static endpoint resolution, the same layer the settings dialog uses:
         which URL this row will really address, which wire style the evidence
@@ -399,10 +447,10 @@ export function registerProviderIpc({
         takes part in it.
       */
       const profile = inferEndpointProfile({
-        baseUrl,
+        baseUrl: gateway ? `${gateway.route}/v1` : baseUrl,
         // A persisted style this release does not know is read the way the rest
         // of the row is read: as Chat Completions.
-        apiStyle: normalizeApiStyle(apiStyle),
+        apiStyle: gateway ? "chat_completions" : normalizeApiStyle(apiStyle),
         explicitApiStyle: true,
         providerKey: provider?.vendorKey,
       });
@@ -433,15 +481,20 @@ export function registerProviderIpc({
       } else {
         await modelsDevCatalog.ensureLoaded();
       }
-      type CachedModel = Pick<ModelInfo, "modelId" | "displayName"> & Partial<ModelInfo>;
-      const usesSavedDiscoveryEndpoint = provider
-        && baseUrl.replace(/\/+$/, "") === (provider.baseUrl ?? "").trim().replace(/\/+$/, "")
-        && apiStyle === (provider.apiStyle ?? "chat_completions");
+      type CachedModel = Pick<ModelInfo, "modelId" | "displayName"> & Partial<ModelInfo> & { reportedContextWindow?: number };
+      const requestBaseUrl = baseUrl.replace(/\/+$/, "");
+      const savedBaseUrl = (provider?.baseUrl ?? "").trim().replace(/\/+$/, "");
+      const usesSavedDiscoveryEndpoint = provider && (gateway
+        ? gateway.modelsUrl === magpieGateway(provider.name, savedBaseUrl, provider.id)?.modelsUrl
+        : requestBaseUrl === savedBaseUrl && apiStyle === (provider.apiStyle ?? "chat_completions"));
       const cachedModels = provider && (req.source === "cache" || usesSavedDiscoveryEndpoint)
         ? (await host.call<{ models: CachedModel[] }>("providers.listModels", {
             providerId: provider.id,
           })).models ?? []
         : [];
+      const listedIds = new Set(cachedModels.filter(m => m.discoveryState === "published").map(m => m.modelId));
+      const observedAt = Date.now();
+      const capacity = gateway ? await magpieCapacityResolver(gateway.local, listedIds) : undefined;
       let discoveryStates = new Map(cachedModels.map((model) => [
         model.modelId.trim().toLowerCase(), model.discoveryState,
       ]));
@@ -453,6 +506,9 @@ export function registerProviderIpc({
           input?: readonly ("text" | "image")[];
           contextWindow?: number;
           maxTokens?: number;
+          reportedContextWindow?: number;
+          magpieApiStyle?: ModelInfo["magpieApiStyle"];
+          magpieMedia?: MagpieMedia;
           source?: "bundled" | "discovered" | "user";
           discoveryState?: ModelInfo["discoveryState"];
         },
@@ -477,7 +533,7 @@ export function registerProviderIpc({
         });
         const modelConfig = catalogModelConfig;
         const operationMetadata = modelsDevCatalog.settingsMetadataFor?.({ providerId: provider?.id, vendorKey: catalogVendorKey, baseUrl: catalogBaseUrl, modelId: model.modelId });
-        const info = modelsDevModel
+        const info: ModelInfo = modelsDevModel
           ? modelInfoFromModelsDev(modelsDevModel, provider?.id ?? "")
           : operationMetadata ?? {
               modelId: model.modelId,
@@ -498,8 +554,31 @@ export function registerProviderIpc({
               supportedThinkingLevels: [...(catalogModelConfig.supportedThinkingLevels ?? [])],
               source: model.source ?? ("discovered" as const),
             };
+        // Host cache rows also carry a catalog-enriched window. Only the original
+        // endpoint report is evidence when recomputing a local Magpie cap.
+        const reported = model.discoveryState === "published"
+          ? req.source === "cache" ? model.reportedContextWindow : model.contextWindow
+          : undefined;
+        const published = operationMetadata?.modalities ?? catalogModelConfig.modalities ?? { input: ["text"] as const, output: ["text"] as const };
+        const modalities = gateway && model.magpieMedia
+          ? { ...published, input: magpieInputModalities(published.input, model.magpieMedia) }
+          : published;
+        const route = capacity?.(model.modelId, {
+          contextWindow: reported,
+          maxTokens: model.discoveryState === "published" ? model.maxTokens : undefined,
+        });
         return {
           ...info,
+          ...(model.magpieApiStyle ? { magpieApiStyle: model.magpieApiStyle } : {}),
+          ...(route?.contextWindow ? { magpieContextWindow: route.contextWindow,
+            ...(req.source === "cache" ? {} : { magpieWindowObservedAt: observedAt }) } : {}),
+          ...(route?.contextWindow || route?.maxTokens ? { limit: {
+            ...info.limit,
+            ...(route.contextWindow ? { context: route.contextWindow } : {}),
+            ...(route.contextWindow ? { input: catalogModelConfig.source === "generic" ? route.contextWindow
+              : Math.min(info.limit?.input ?? route.contextWindow, route.contextWindow) } : {}),
+            ...(route.maxTokens ? { output: route.maxTokens } : {}),
+          } } : {}),
           // Catalog enrichment must not turn a configured-only row into
           // evidence that the endpoint still serves it.
           source: model.source ?? info.source,
@@ -511,14 +590,14 @@ export function registerProviderIpc({
           // an endpoint that reports capacity outranks both the catalog and
           // any stored value it carries (PiDeck parity: reported > catalog >
           // nothing — an omission is never a guess).
-          contextWindow: model.contextWindow ?? operationMetadata?.contextWindow ?? modelConfig.contextWindow,
-          maxTokens: model.maxTokens ?? operationMetadata?.maxTokens ?? modelConfig.maxTokens,
+          contextWindow: route?.contextWindow ?? model.contextWindow ?? operationMetadata?.contextWindow ?? modelConfig.contextWindow,
+          maxTokens: route?.maxTokens ?? model.maxTokens ?? operationMetadata?.maxTokens ?? modelConfig.maxTokens,
           // Published modalities, taken before the binding is applied. This
           // record is what the settings panel compares its checkboxes against,
           // so letting a stored override shape it would make the override its
           // own justification and the panel could never show what models.dev
           // actually says.
-          modalities: operationMetadata?.modalities ?? catalogModelConfig.modalities ?? { input: ["text"], output: ["text"] },
+          modalities,
           // ModelInfo is catalog metadata. Keep its published reasoning fields
           // intact; Composer and runtime resolve the exact user binding when
           // they need effective per-provider capabilities.
@@ -552,12 +631,7 @@ export function registerProviderIpc({
 
       const cacheForCurrentProvider = async (models: unknown[], complete: boolean) => {
         if (!host || !provider || req.source === "cache") return;
-        const savedBaseUrl = (provider.baseUrl ?? "").trim().replace(/\/+$/, "");
-        const requestBaseUrl = baseUrl.replace(/\/+$/, "");
-        const usesSavedEndpoint =
-          requestBaseUrl === savedBaseUrl &&
-          apiStyle === (provider.apiStyle ?? "chat_completions");
-        if (!usesSavedEndpoint) return;
+        if (!usesSavedDiscoveryEndpoint) return;
         try {
           const cached = await host.call<{ models: CachedModel[] }>("providers.cacheModels", {
             providerId: provider.id,
@@ -689,6 +763,13 @@ export function registerProviderIpc({
               ...(outcome.apiStyleHint ? { apiStyleHint: outcome.apiStyleHint } : {}),
               evidence: outcome.evidence.type,
             };
+            if (gateway) {
+              listedIds.clear();
+              for (const model of outcome.models) listedIds.add(model.modelId);
+              if (provider && usesSavedDiscoveryEndpoint) {
+                invalidateMagpieCatalog({ ...provider, baseUrl, apiKey, headers: req.headers ?? provider.headers });
+              }
+            }
             const models = outcome.models.map((model) => decorate({
               ...model, discoveryState: "published",
             }));

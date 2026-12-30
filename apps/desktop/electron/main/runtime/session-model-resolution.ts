@@ -1,4 +1,6 @@
 import { capabilitiesFromModelConfig, clampThinkingLevel, modelConfigWithBinding, modelConfigWithContextPercent, optionalProviderHeaders } from "@pi-desktop/agent-runtime";
+import { createEndpointModelResolver } from "./endpoint-model";
+import { magpieGateway } from "@pi-desktop/shared";
 import { ErrorCodes, imageGenerationBindings, isImageOnlyChatModel, OAUTH_AUTH_KIND, resolveBindingLimits, trustedExtensionAgentKeyFromProviderId, type SessionSummary, type SessionThinkingLevel, type AppSettings } from "@pi-desktop/shared";
 import { catalogModelConfigFor } from "../models-dev-catalog";
 import type { SessionLaunchRuntimeDependencies } from "./session-launch";
@@ -8,7 +10,7 @@ export type SessionModelResolver = (sessionId: string, session: Pick<SessionSumm
   settings: AppSettings, overrides?: { providerId?: string; modelId?: string; thinkingLevel?: SessionThinkingLevel }) => Promise<Awaited<ReturnType<ReturnType<typeof createSessionModelResolver>>>>;
 
 export function createSessionModelResolver({ runtimeState, modelsDevCatalog, vendorOAuth, bindingForModel, normalizeThinkingLevel,
-  discoveredContextWindow }: Pick<SessionLaunchRuntimeDependencies, "runtimeState" | "modelsDevCatalog" | "vendorOAuth" | "bindingForModel" | "normalizeThinkingLevel"> & {
+  logger, discoveredContextWindow }: Pick<SessionLaunchRuntimeDependencies, "runtimeState" | "modelsDevCatalog" | "vendorOAuth" | "bindingForModel" | "normalizeThinkingLevel" | "logger"> & {
     discoveredContextWindow: (provider: RuntimeProvider, modelId: string, credential?: { apiKey?: string }) => Promise<number | undefined>;
   }) {
   return async (sessionId: string, session: Pick<SessionSummary, "providerId" | "modelId" | "thinkingLevel" | "fastMode">,
@@ -117,19 +119,29 @@ export function createSessionModelResolver({ runtimeState, modelsDevCatalog, ven
     const boundModelConfig = resolvedLimits
       ? modelConfigWithBinding(resolvedLimits.catalogConfig, resolvedLimits.binding)
       : catalogModelConfig;
+    const { resolveCeiling, resolveEndpointModel } = createEndpointModelResolver(runtimeState, logger);
+    const magpie = !isVendorAccount && !isExtensionAgent && magpieGateway(provider.name, baseUrl, provider.id);
+    const observedAt = Date.now();
+    const resolvedConfig = magpie
+      ? await resolveCeiling({ ...provider, baseUrl, apiKey: secret.value }, modelId, boundModelConfig, storedModel)
+      : boundModelConfig;
     // Precedence: a manual override ("user") always wins. Only a catalog-owned
     // binding ("auto") follows the live probe, so a 1M setting does not hide
     // an 800K engine start.
-    const discoveredWindow = !isVendorAccount && storedModel?.contextWindowSource === "catalog"
+    const discoveredWindow = !magpie && !isVendorAccount && storedModel?.contextWindowSource === "catalog"
       ? await discoveredContextWindow(provider, modelId, { apiKey: secret.value })
       : undefined;
-    const ceilingConfig = discoveredWindow === undefined ? boundModelConfig : {
-      ...boundModelConfig,
+    const ceilingConfig = discoveredWindow === undefined ? resolvedConfig : {
+      ...resolvedConfig,
       contextWindow: discoveredWindow,
       catalogContextWindow: discoveredWindow,
-      limit: { ...boundModelConfig.limit, context: discoveredWindow },
+      limit: { ...resolvedConfig.limit, context: discoveredWindow },
     };
     const modelConfig = modelConfigWithContextPercent(ceilingConfig, storedModel?.contextWindowPercent);
+    const magpieWindow = resolvedConfig !== boundModelConfig && magpie
+      ? { providerId: provider.id, modelId, contextWindow: resolvedConfig.contextWindow, providerUpdatedAt: provider.updatedAt, observedAt }
+      : undefined;
+    const effectiveApiStyle = resolvedConfig.magpieTransport?.apiStyle ?? apiStyle;
     // Only a pure image-generation endpoint is rejected: a model the user
     // marked for image generation that also supports conversation keeps its
     // chat eligibility (#2253). The catalog row (or a catalog miss on a custom
@@ -154,9 +166,11 @@ export function createSessionModelResolver({ runtimeState, modelsDevCatalog, ven
           storedModel?.defaultThinkingLevel,
       ),
     );
-    return { provider, providers, secret, modelId, baseUrl, apiStyle, storedModel, modelConfig, thinkingCapabilities, thinkingLevel,
+    return { provider, providers, secret, modelId, baseUrl, apiStyle: effectiveApiStyle, storedModel, modelConfig, thinkingCapabilities, thinkingLevel, resolveEndpointModel,
       binding: { id: provider.id, name: provider.name, vendorKey: provider.vendorKey, baseUrl, modelId,
-        apiKey: secret.value || "", authKind: provider.authKind, extensionAgentKey: provider.extensionAgentKey, apiStyle,
+        apiKey: secret.value || "", authKind: provider.authKind, extensionAgentKey: provider.extensionAgentKey, apiStyle: effectiveApiStyle,
+        maxConcurrentRequests: provider.maxConcurrentRequests, updatedAt: provider.updatedAt,
+        ...(magpieWindow ? { magpieWindow } : {}),
         ...optionalProviderHeaders(provider.headers), ...thinkingCapabilities, modelConfig },
       fastMode: session.fastMode === true && storedModel?.fastModeAllowed === true };
   };

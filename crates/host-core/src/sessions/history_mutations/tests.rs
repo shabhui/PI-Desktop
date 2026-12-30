@@ -96,6 +96,66 @@ fn retract_removes_only_the_named_final_prompt_and_empty_reply_then_retry_is_saf
 }
 
 #[test]
+fn staged_stop_never_publishes_over_another_submission() {
+    let (_dir, db, session) = fixture();
+    stopped_turn(&db, &session, &[message("old", "user", "keep")]);
+    let turn = stopped_turn(&db, &session, &[message("pending", "user", "draft")]);
+    let mut cut = truncate::plan_suffix(
+        &db,
+        &session,
+        transcripts::cut::CutAt::PendingPrompt("pending"),
+    )
+    .unwrap()
+    .unwrap();
+    let revision = session_layout(&db, &session)
+        .unwrap()
+        .verified_window_revision()
+        .unwrap();
+    cut.stage(db.data_dir(), &session).unwrap();
+    stopped_turn(&db, &session, &[message("newer", "user", "new")]);
+    let response = finish_retraction(
+        &db,
+        &session,
+        "pending",
+        Some(&turn),
+        Some(cut),
+        Some(&revision),
+    )
+    .unwrap();
+    assert!(!response.retracted);
+    assert_eq!(ids(&db, &session), ["old", "pending", "newer"]);
+}
+
+#[test]
+fn repeated_stops_keep_prefix_rows_and_their_physical_offsets() {
+    let (_dir, db, session) = fixture();
+    stopped_turn(
+        &db,
+        &session,
+        &[message("old", "user", &"x".repeat(128 * 1024))],
+    );
+    let prefix = session_layout(&db, &session).unwrap();
+    let revision = prefix.verified_window_revision().unwrap();
+    db.conn()
+        .execute_batch(
+            "CREATE TEMP TRIGGER guard_prefix BEFORE DELETE ON messages WHEN OLD.id = 'old'
+         BEGIN SELECT RAISE(ABORT, 'reindexed retained history'); END;",
+        )
+        .unwrap();
+    for index in 0..5 {
+        let id = format!("pending-{index}");
+        let turn = stopped_turn(&db, &session, &[message(&id, "user", "draft")]);
+        let result = retract_pending_prompt(&db, &session, &id, Some(&turn)).unwrap();
+        assert!(result.retracted);
+        assert_eq!(result.removed_count, 1);
+        let current = session_layout(&db, &session).unwrap();
+        assert_eq!(current.message_offsets, prefix.message_offsets);
+        assert!(current.window_revision(Some(&revision)).is_err());
+    }
+    assert_eq!(ids(&db, &session), ["old"]);
+}
+
+#[test]
 fn retract_ignores_the_turn_model_system_snapshot() {
     let (_dir, db, session) = fixture();
     stopped_turn(&db, &session, &[message("old", "user", "keep")]);

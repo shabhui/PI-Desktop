@@ -43,6 +43,16 @@ describe("provider sync boundary", () => {
     expect(parsed.providers[0]!.input.models![0]!.maxTokens).toBe(8000);
     expect(parsed.providers[0]!.input.temperature).toBe(0);
   });
+  it.each([1, 256])("preserves a valid provider concurrency limit of %s", (limit) => {
+    const input = payload();
+    Object.assign(input.providers[0]!.input, { maxConcurrentRequests: limit });
+    expect(parseProviderImportPayload(input)).toEqual(input);
+  });
+  it.each([0, 257, 1.5, Number.NaN])("rejects invalid provider concurrency limit %s", (limit) => {
+    const input = payload();
+    Object.assign(input.providers[0]!.input, { maxConcurrentRequests: limit });
+    expect(() => parseProviderImportPayload(input)).toThrow("Invalid provider import payload");
+  });
   it("allows user-created API-key and unauthenticated network providers", () => {
     expect(isSyncableProvider(provider)).toBe(true);
     expect(isSyncableProvider({ ...provider, authKind: "none", hasSecret: false })).toBe(true);

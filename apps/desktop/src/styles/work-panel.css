@@ -256,9 +256,14 @@
   right: -4px;
 }
 
-.work-panel-tab:hover,
-.work-panel-tab.active {
+.work-panel-tab:hover {
   background: var(--ds-bg-hover);
+  color: var(--ds-text-primary);
+}
+
+.work-panel-tab.active {
+  background: var(--ds-tab-active-bg);
+  box-shadow: var(--ds-tab-active-shadow);
   color: var(--ds-text-primary);
 }
 
@@ -378,7 +383,7 @@
 /*
  * A delegation renders as a conversation: the tab reuses the main transcript's
  * message-list classes for its rows, so the only tab-specific layout is the
- * column (scroll area above a read-only composer) and the composer itself.
+ * column (scroll area above a parent-routed composer) and the composer itself.
  * The scroll area owns the only scrollbar; the composer never scrolls.
  */
 .subagent-transcript-tab {
@@ -461,15 +466,21 @@
   padding: 0 14px 10px;
 }
 
-.subagent-composer-notice {
-  min-height: 2lh;
-  max-height: none;
-  color: var(--ds-text-secondary);
-  cursor: default;
+.subagent-transcript-composer textarea {
+  font-size: var(--text-base);
+  line-height: var(--leading-chat);
+  display: block;
+  width: 100%;
+  min-height: calc(var(--leading-chat) * 2em);
+  resize: none;
 }
 
-.subagent-composer-toolbar {
-  justify-content: flex-end;
+.subagent-transcript-composer-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
 }
 
 .subagent-composer-model {

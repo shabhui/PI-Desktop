@@ -46,10 +46,10 @@ export function promptAttachmentsFromDraft(
       (/\.(avif|bmp|gif|heic|jpe?g|png|tiff?|webp)$/i.test(reference.path)
         ? "image"
         : "file");
-    // Inline chips use tokens for both files and images. Ordinary file chips
-    // already serialize to @path text (the model can Read them); only image
-    // chips need the structured transport for vision/fallback handling.
-    if (reference.token && kind !== "image" && !reference.localReference && !reference.lineRange) return [];
+    // Main decides whether the active model can receive the original audio.
+    // Ordinary file chips already travel as @path text.
+    if (reference.token && kind !== "image" && !reference.mimeType?.startsWith("audio/") &&
+        !reference.localReference && !reference.lineRange) return [];
     return [
       {
         path: reference.path,

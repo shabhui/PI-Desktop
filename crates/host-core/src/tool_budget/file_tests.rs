@@ -26,24 +26,40 @@ fn coordinated_write(
 }
 
 #[tokio::test]
-async fn independent_coordinated_writes_share_session_capacity() {
+async fn four_independent_coordinated_writes_share_session_capacity() {
     let dir = tempfile::tempdir().unwrap();
     let budget = ToolBudget::new();
-    let (_a, ra, ta) = coordinated_write(&budget, dir.path(), 0);
-    let (_b, rb, tb) = coordinated_write(&budget, dir.path(), 1);
-    let first = budget
-        .acquire_files("s", "Write", false, ra, Some(ta))
-        .await
-        .unwrap();
-    let mut second = Box::pin(budget.acquire_files("s", "Write", false, rb, Some(tb)));
-    let second = poll_fn(|cx| match second.as_mut().poll(cx) {
-        Poll::Ready(result) => Poll::Ready(result.unwrap()),
-        Poll::Pending => panic!("independent coordinated write blocked by session capacity"),
-    })
-    .await;
-    assert_eq!(budget.snapshot().mutations, 2);
-    drop((first, second));
+    let mut pending_calls = Vec::new();
+    let mut permits = Vec::new();
+    for index in 0..4 {
+        let (pending, resources, ticket) = coordinated_write(&budget, dir.path(), index);
+        pending_calls.push(pending);
+        let permit = if index == 0 {
+            budget
+                .acquire_files("s", "Write", false, resources, Some(ticket))
+                .await
+                .unwrap()
+        } else {
+            ready(
+                Box::pin(budget.acquire_files("s", "Write", false, resources, Some(ticket)))
+                    .as_mut(),
+            )
+            .await
+            .unwrap()
+        };
+        permits.push(permit);
+    }
+    assert_eq!(budget.snapshot().mutations, 4);
+
+    let (fifth_call, resources, ticket) = coordinated_write(&budget, dir.path(), 4);
+    let mut fifth = Box::pin(budget.acquire_files("s", "Write", false, resources, Some(ticket)));
+    pending(fifth.as_mut()).await;
+    drop(permits.remove(0));
+    let fifth = ready(fifth.as_mut()).await.unwrap();
+    assert_eq!(budget.snapshot().mutations, 4);
+    drop((permits, fifth, fifth_call, pending_calls));
     assert_eq!(budget.snapshot().active, 0);
+    assert_eq!(budget.snapshot().queued, 0);
 }
 
 async fn ready<T>(future: Pin<&mut impl Future<Output = T>>) -> T {
@@ -132,22 +148,37 @@ async fn cancelling_conservative_waiter_restores_second_slot_immediately() {
 async fn coordinated_writes_preserve_global_limit_and_close_does_not_release_them() {
     let dir = tempfile::tempdir().unwrap();
     let budget = ToolBudget::new();
-    let (_a, ra, ta) = coordinated_write(&budget, dir.path(), 0);
-    let (_b, rb, tb) = coordinated_write(&budget, dir.path(), 1);
-    let a = budget
-        .acquire_files("s", "Write", false, ra, Some(ta))
-        .await
-        .unwrap();
-    let b = ready(Box::pin(budget.acquire_files("s", "Write", false, rb, Some(tb))).as_mut())
-        .await
-        .unwrap();
-    budget.close_file_batch("batch-0", "s").unwrap();
-    budget.close_file_batch("batch-1", "s").unwrap();
+    let mut pending_calls = Vec::new();
+    let mut running = Vec::new();
+    for index in 0..4 {
+        let (pending, resources, ticket) = coordinated_write(&budget, dir.path(), index);
+        pending_calls.push(pending);
+        let permit = if index == 0 {
+            budget
+                .acquire_files("s", "Write", false, resources, Some(ticket))
+                .await
+                .unwrap()
+        } else {
+            ready(
+                Box::pin(budget.acquire_files("s", "Write", false, resources, Some(ticket)))
+                    .as_mut(),
+            )
+            .await
+            .unwrap()
+        };
+        running.push(permit);
+    }
+    assert_eq!(budget.snapshot().mutations, 4);
+    for index in 0..4 {
+        budget
+            .close_file_batch(&format!("batch-{index}"), "s")
+            .unwrap();
+    }
     let mut other = Box::pin(budget.acquire("other", "Write"));
     pending(other.as_mut()).await;
-    drop(a);
-    drop(ready(other.as_mut()).await.unwrap());
-    drop(b);
+    drop(running.remove(0));
+    let other = ready(other.as_mut()).await.unwrap();
+    drop((running, other, pending_calls));
     assert_eq!(budget.snapshot().active, 0);
     drop(budget.acquire("s", "Write").await.unwrap());
 }

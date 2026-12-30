@@ -40,6 +40,7 @@ import { parseAllowedExternalUrl } from "../safe-open-external";
 import {
   isAttachmentBlobRef,
   listDir,
+  normalizeDriveRef,
   readOpenableFile,
   readOpenableImage,
   readUserOpenableFile,
@@ -47,7 +48,7 @@ import {
   resolveUserOpenablePath,
 } from "@pi-desktop/host-runtime";
 import { openReviewedFile } from "../reviewed-file-open";
-import { openableMp4Path } from "../open-attachment-video";
+import { openableVideoPath } from "../open-attachment-video";
 import { isChatRefOutsideRoots, resolveChatFileRef, resolveExternalChatRef } from "../chat-ref-resolve";
 import { rebaseWorktreeRef, type WorktreeRefContext } from "../worktree-ref";
 import { getWorkspaceFileIndex, searchWorkspaceFiles } from "../fs-index";
@@ -619,7 +620,7 @@ export function registerWorkspaceIpc({
     if (!host) throw new Error("host unavailable");
     if (!sessionId) throw Object.assign(new Error("session required"), { errorCode: ErrorCodes.INVALID_ARGUMENT });
     const { session } = await host.call<{ session?: { projectPath?: string; remoteWorkspace?: unknown } }>(
-      "session.get", { id: sessionId, messageLimit: 1 },
+      "session.getMetadata", { id: sessionId },
     );
     if (!session) throw Object.assign(new Error("session not found"), { errorCode: ErrorCodes.NOT_FOUND });
     return session.remoteWorkspace ? undefined : session.projectPath;
@@ -1077,7 +1078,7 @@ handleWithEvent(
         errorCode: ErrorCodes.INVALID_ARGUMENT,
       });
     }
-    const openPath = await openableMp4Path(dataDir, target, input.mimeType);
+    const openPath = await openableVideoPath(dataDir, target, input.mimeType);
     const openError = await shell.openPath(stripWinLongPrefix(openPath));
     if (openError) throw new Error(openError);
     return { ok: true };
@@ -1127,7 +1128,7 @@ handleWithEvent(
         rootInfo = undefined;
       }
       const ref = await rebaseWorktreeRef(
-        rawRef,
+        normalizeDriveRef(rawRef),
         rootInfo?.worktree && rootInfo.parent
           ? ({
               worktree: rootInfo.worktree,

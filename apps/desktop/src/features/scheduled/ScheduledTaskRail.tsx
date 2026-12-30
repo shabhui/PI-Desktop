@@ -8,9 +8,9 @@ import {
   IconDot,
   IconStop,
 } from "../../components/icons";
-import { formatDuration, formatRelativeMoment, formatScheduleClock } from "./scheduled-format";
+import { formatDuration, formatRelativeMoment } from "./scheduled-format";
 import { runDurationMs } from "./scheduled-runs";
-import { cadenceHasClock, cadenceLabel, RUN_STATUS_I18N_KEYS } from "./scheduled-labels";
+import { RUN_STATUS_I18N_KEYS, taskScheduleLabel } from "./scheduled-labels";
 
 function RunGlyph({ run }: { run: ScheduledTaskRun }) {
   switch (run.status) {
@@ -62,8 +62,6 @@ export function ScheduledTaskRail({
           const selected = task.id === selectedTaskId;
           const latest = latestRuns.get(task.id) ?? null;
           const duration = runDurationMs(latest);
-          const clock = cadenceHasClock(task.cadence) ? formatScheduleClock(task.schedule) : null;
-          const cadence = cadenceLabel(t, task);
           const running = latest?.status === "running";
           return (
             <li key={task.id}>
@@ -86,7 +84,7 @@ export function ScheduledTaskRail({
                 </span>
                 <span className="scheduled-task-cadence">
                   <IconClock size={12} aria-hidden />
-                  {clock ? `${cadence} · ${clock}` : cadence}
+                  {taskScheduleLabel(t, task)}
                 </span>
                 {latest ? (
                   <span className={cx("scheduled-task-last", `is-${latest.status}`)}>

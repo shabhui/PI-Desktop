@@ -2,9 +2,89 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { register } from "node:module";
 register(new URL("./helpers/ts-import-hooks.mjs", import.meta.url));
-const { bindScheduledRun, createScheduledRunner, executeScheduledTask, peekScheduledRun, releaseScheduledRun, scheduledRunIdsForSession } = await import(
+const { bindScheduledRun, createScheduledRunner, createSessionStopDispatcher, executeScheduledTask, peekScheduledRun, releaseScheduledRun, scheduledRunIdsForSession } = await import(
   "../electron/main/runtime/scheduled-runner.ts"
 );
+
+test("session-stop tasks run in order once, with no clock advance or permission widening", async () => {
+  const { createScheduledPrompt } = await import("../electron/main/ipc/scheduled-ipc.ts");
+  const { isAutomationRequest } = await import("../electron/main/runtime/user-message-provenance.ts");
+  const { IPC } = await import("@pi-desktop/shared");
+  const events = [];
+  const errors = [];
+  const runs = new Map();
+  const host = { async call(method, params) {
+    if (method === "scheduled.sessionStopped") {
+      assert.deepEqual(params, { sessionId: "chat" });
+      return { ids: ["one", "one", "two"] };
+    }
+    assert.equal(method, "scheduled.run");
+    assert.deepEqual(params, { id: params.id, automatic: false, trigger: "sessionStop", sessionId: "chat" });
+    return { sessionId: "chat", runId: params.id, prompt: params.id, task: params.id === "two" ? { permissionMode: "accept-edits" } : {} };
+  } };
+  const dispatch = createSessionStopDispatcher({
+    getHost: () => host, isQuitting: () => false, isSessionBusy: () => false,
+    runs, report: error => errors.push(error),
+    prompt: createScheduledPrompt(async (channel, [request]) => {
+      assert.equal(channel, IPC.invoke.agentPrompt);
+      assert.equal(isAutomationRequest(request), true);
+      assert.equal(request.content, request.scheduledRunId);
+      events.push([request.scheduledRunId, request.permissionMode]);
+      return { turnId: request.content + "-turn" };
+    }),
+    async waitForTurnSettlement(sessionId, turnId) {
+      events.push(["settled", turnId]);
+      releaseScheduledRun(runs, sessionId, turnId, peekScheduledRun(runs, sessionId, turnId));
+    },
+  });
+  await Promise.all([dispatch("chat", "user-turn"), dispatch("chat", "user-turn")]);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(events, [["one", "ask"], ["settled", "one-turn"], ["two", "accept-edits"]]);
+  assert.equal(peekScheduledRun(runs, "chat", "two-turn"), "two");
+});
+
+test("a session-stop lookup is invalidated by shutdown, a new turn or a replacement Host", async () => {
+  for (const reason of ["quit", "busy", "host", "rescheduled"]) {
+    const calls = [];
+    const lookup = Promise.withResolvers();
+    let current = { async call(method) { calls.push(method); return lookup.promise; } };
+    let busy = false;
+    let quitting = false;
+    const dispatch = createSessionStopDispatcher({
+      getHost: () => current, isQuitting: () => quitting, isSessionBusy: () => busy,
+      runs: new Map(), report: assert.fail, prompt: assert.fail, waitForTurnSettlement: assert.fail,
+    });
+    const pending = dispatch("chat", "turn");
+    if (reason === "quit") quitting = true;
+    if (reason === "busy") busy = true;
+    if (reason === "host") current = { ...current };
+    if (reason === "rescheduled") {
+      current.call = async () => ({ ids: [] });
+      await dispatch("chat", "newer");
+    }
+    lookup.resolve({ ids: ["one"] });
+    await pending;
+    assert.deepEqual(calls, ["scheduled.sessionStopped"]);
+  }
+});
+
+test("a stop dispatch cannot fall back to another conversation or retry into a later user turn", async () => {
+  for (const target of ["unexpected", "chat"]) {
+    let prompts = 0;
+    const finished = [];
+    const host = { async call(method, params) {
+      if (method === "scheduled.finishRun") { finished.push(params.runId); return {}; }
+      return { sessionId: target, runId: "run", prompt: "Inspect" };
+    } };
+    await assert.rejects(executeScheduledTask({
+      host, id: "one", stopSessionId: "chat", automatic: false, runs: new Map(),
+      isCurrent: () => true, sleep: assert.fail,
+      prompt: async () => { prompts++; throw Object.assign(new Error("busy"), { errorCode: "AGENT_BUSY" }); },
+    }), target === "chat" ? /busy/ : /target/);
+    assert.equal(prompts, target === "chat" ? 1 : 0);
+    assert.deepEqual(finished, ["run"]);
+  }
+});
 
 test("slow dispatch does not hold later tasks or subsequent polls", async () => {
   let release;

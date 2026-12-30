@@ -11,6 +11,8 @@ pub(crate) use std::path::{Path, PathBuf};
 // v45 records that shared project roots may exist (ADR 0249).
 /// Current SQLite schema version.
 pub const SCHEMA_VERSION: i64 = 46;
+pub(crate) const SESSION_COMPACTION_FOCUS: &str = "host.compaction-focus.v1";
+pub(crate) const SESSION_FORK_SEARCH: &str = "host.fork-search.v1";
 
 /// Absolute approval deadline for a newly submitted Plan or Goal proposal.
 pub const PLAN_APPROVAL_TIMEOUT_MS: i64 = 30 * 60 * 1000;

@@ -1,5 +1,6 @@
 import { ComposerModelPicker } from "../../apps/desktop/src/features/chat/composer/ComposerModelPicker";
 import { createInstance } from "i18next";
+import { initReactI18next } from "react-i18next";
 import { en } from "@pi-desktop/i18n";
 const i18n = createInstance();
 import { useState } from "react";
@@ -8,6 +9,7 @@ import { flushSync } from "react-dom";
 import type { ModelInfo, ProviderPublic, SessionThinkingLevel } from "@pi-desktop/shared";
 import { useComposerModelMenu } from "../../apps/desktop/src/features/chat/composer/hooks/useComposerModelMenu";
 import { useAppStore } from "./fixtures/composer-model-selection-store";
+import { checkMagpieSettings } from "./magpie-model-selection";
 
 type MenuController = ReturnType<typeof useComposerModelMenu>;
 
@@ -63,18 +65,20 @@ const writes: Array<{ providerId?: string; modelId?: string; thinkingLevel: Sess
 
 function Fixture() {
   const [modelId, setModelId] = useState("model-a");
+  const [currentProvider, setProvider] = useState(provider);
   // Start with a manual value that differs from Model A's default.
   const [thinkingLevel, setThinkingLevel] = useState<SessionThinkingLevel>("low");
   const controller = useComposerModelMenu({
     mode: "agent",
     activeSessionId: "fixture-session",
-    provider,
+    provider: currentProvider,
     modelId,
     thinkingProvider: undefined,
     thinkingLevel,
     controlsBlocked: false,
     configureActiveSession: async (configuration) => {
       writes.push(configuration);
+      setProvider(useAppStore.getState().providers.find(candidate => candidate.id === configuration.providerId) ?? provider);
       setModelId(configuration.modelId ?? "model-a");
       setThinkingLevel(configuration.thinkingLevel);
     },
@@ -85,7 +89,7 @@ function Fixture() {
       <ComposerModelPicker
         t={i18n.t} controller={controller} modelLabel={modelId}
         thinkingLabel={thinkingLevel} thinkingLevel={thinkingLevel}
-        selectedProviderId={provider.id} selectedModelId={modelId}
+        selectedProviderId={currentProvider.id} selectedModelId={modelId}
         controlsBlocked={false} onCloseOtherMenus={() => {}}
       />
       <span className="selected-model">{modelId}</span>
@@ -99,7 +103,7 @@ const settle = () => new Promise<void>((resolve) =>
 );
 
 globalThis.composerModelSelectionProbe = async () => {
-  await i18n.init({ lng: "en", resources: { en: { translation: en } }, interpolation: { escapeValue: false } });
+  await i18n.use(initReactI18next).init({ lng: "en", resources: { en: { translation: en } }, interpolation: { escapeValue: false } });
   flushSync(() => root.render(<Fixture />));
   await settle();
   document.querySelector<HTMLButtonElement>(".composer-model-thinking-chip")!.click();
@@ -174,10 +178,81 @@ globalThis.composerModelSelectionProbe = async () => {
   }
   useAppStore.setState({ recentModels: restored });
   await settle();
-  return {
+  const previous = {
     model: document.querySelector(".selected-model")?.textContent?.trim() ?? "",
     switchedLevel,
     level: document.querySelector(".selected-thinking-level")?.textContent?.trim() ?? "",
     writes: [...writes],
   };
+  const magpie = {
+    ...provider, id: "magpie", name: "Local relay", baseUrl: "http://127.0.0.1:3425/agent/pi/v1",
+    models: ["auto/pro", "group/pro", "any/pro", "vendor/pro", "vendor/old",
+      ...Array.from({ length: 768 }, (_, index) => `vendor/chat-${index}`),
+    ].map(id => ({ ...provider.models[0], id, alias: id === "group/pro" ? "Route Alpha" : undefined })),
+  };
+  useAppStore.setState({ providers: [provider, magpie], recentModels: [], providerModels: {
+    [provider.id]: models, [magpie.id]: [{ ...models[0], providerId: magpie.id, modelId: "vendor/old", discoveryState: "unlisted" }],
+  } });
+  await settle();
+  const catalog = () => document.querySelector<HTMLElement>(".magpie-catalog");
+  const options = () => Array.from(document.querySelectorAll<HTMLButtonElement>(".magpie-catalog .magpie-model"));
+  const openGallery = async () => {
+    railItems()[1].click();
+    await settle();
+    if (!catalog() || modelRows().length) throw new Error("Choosing Magpie must open its catalog instead of expanding the entire model rail");
+  };
+  await openGallery();
+  const routeRows = options().map(item => item.textContent);
+  if (routeRows.length !== 3 || !routeRows[1]?.includes("group/pro") || routeRows.some(row => row?.includes("vendor/"))) {
+    throw new Error("The separate routing group must contain only the available auto, group and any models");
+  }
+  const input = catalog()!.querySelector<HTMLInputElement>("input[type=search]")!;
+  input.focus();
+  for (let step = 0; step < 2; step++) {
+    document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+  }
+  if (document.activeElement !== options()[1]) throw new Error("Arrow selection must advance past the first route");
+  const label = options()[1].querySelector(".magpie-model-name")!;
+  const copy = document.createRange();
+  copy.selectNodeContents(label);
+  const selection = window.getSelection()!;
+  selection.removeAllRanges();
+  selection.addRange(copy);
+  label.dispatchEvent(new MouseEvent("click", { detail: 1, bubbles: true, cancelable: true }));
+  selection.removeAllRanges();
+  await settle();
+  if (!catalog() || writes.length !== previous.writes.length) throw new Error("Copying a route ID must not change the model");
+  catalog()!.querySelector<HTMLButtonElement>('[data-kind="supplier"]')!.click();
+  await settle();
+  if (options().length > 24 || !options()[0]?.textContent?.includes("vendor/pro") || options().some(item => item.textContent?.includes("vendor/old"))) {
+    throw new Error("A supplier must render only its first page and omit unlisted rows");
+  }
+  catalog()!.querySelector<HTMLButtonElement>(".magpie-results .magpie-pager button:last-child")!.click();
+  await settle();
+  if (!options().length || options()[0]?.textContent?.includes("vendor/pro")) throw new Error("Supplier pagination did not advance");
+  const gallerySearch = catalog()!.querySelector<HTMLInputElement>("input[type=search]")!;
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(gallerySearch, "route alpha");
+  gallerySearch.dispatchEvent(new Event("input", { bubbles: true }));
+  await settle();
+  if (options().length !== 1 || !options()[0]?.textContent?.includes("group/pro")) throw new Error("Alias search must also find routed models");
+  gallerySearch.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  await settle();
+  if (catalog() || writes.at(-1)?.providerId !== magpie.id || writes.at(-1)?.modelId !== "group/pro") {
+    throw new Error("Selecting the routed model must preserve its entire wire ID and provider");
+  }
+  useAppStore.setState({ providers: [magpie] });
+  await settle();
+  if (railItems().length || modelRows().length > 1 || !document.querySelector(".composer-model-list .magpie-browse")) {
+    throw new Error("A single Magpie source must offer the catalog without a full list");
+  }
+  const menuSearch = document.querySelector<HTMLInputElement>(".composer-model-search input")!;
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(menuSearch, "vendor/");
+  menuSearch.dispatchEvent(new Event("input", { bubbles: true }));
+  await settle();
+  if (!modelRows().length || modelRows().length > 8 || modelRows().length !== globalThis.composerModelSelectionController!.flatModels.length) {
+    throw new Error("Keyboard selection and broad Magpie search must share a bounded result set");
+  }
+  root.unmount();
+  checkMagpieSettings();
+  return previous;
 };

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { register } from "node:module";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative } from "node:path";
@@ -141,6 +142,7 @@ test("SVG classification does not bypass attachment roots or mutate failed input
 });
 
 // The history service is imported without booting a sidecar or using a provider.
+register(new URL("./helpers/ts-import-hooks.mjs", import.meta.url));
 const { hydrateAttachmentHistory } = await import("../../../packages/agent-runtime/src/attachment-history.ts");
 
 test("restoring legacy SVG history strips image data and keeps a readable scratch fallback", async (t) => {

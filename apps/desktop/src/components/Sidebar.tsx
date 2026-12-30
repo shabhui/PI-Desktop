@@ -107,6 +107,7 @@ import { useArmedDelete } from "../hooks/use-armed-delete";
 import { ProjectDeleteDialog } from "./ProjectDeleteDialog";
 import { ProjectEditDialog } from "./ProjectEditDialog";
 import { SessionRenameDialog } from "./SessionRenameDialog";
+import { canSetCompactionFocus, CompactionFocusDialog } from "../features/chat/context-usage/CompactionFocusDialog";
 import {
   IconArchive,
   IconArchiveRestore,
@@ -120,6 +121,7 @@ import {
   IconNewProject,
   IconPin,
   IconPencil,
+  IconTarget,
   IconSidebar,
   IconStar,
   IconTrash,
@@ -296,6 +298,7 @@ export function Sidebar({
   const [sortOpen, setSortOpen] = useState(false);
   const [sessionMenu, setSessionMenu] = useState<string | null>(null);
   const [renameFor, setRenameFor] = useState<SessionSummary | null>(null);
+  const [compactionFor, setCompactionFor] = useState<SessionSummary | null>(null);
   const [editProjectFor, setEditProjectFor] = useState<ProjectEntry | null>(null);
   const [deleteProjectFor, setDeleteProjectFor] = useState<ProjectEntry | null>(null);
   // Which row menu item is armed for its second, confirming click.
@@ -1458,9 +1461,9 @@ export function Sidebar({
    * The link another conversation references: pasting it into a Composer draft
    * carries a bounded excerpt of this conversation into that turn (issue #1324).
    */
-  const copySessionLink = async (session: SessionSummary) => {
+  const copySessionLink = async (session: SessionSummary, fullHistory = false) => {
     try {
-      await navigator.clipboard.writeText(formatSessionLink(session.id));
+      await navigator.clipboard.writeText(formatSessionLink(session.id, fullHistory));
       showToast(t("chat.copied"));
     } catch (error) {
       reportError(error);
@@ -1682,6 +1685,15 @@ export function Sidebar({
                   },
                 }),
               ]),
+          ...(canSetCompactionFocus(session) ? [sidebarMenuAction({
+            id: "compaction-focus",
+            label: t("chat.compactionFocus"),
+            icon: <IconTarget size={14} />,
+            onSelect: () => {
+              closeMenus(false);
+              setCompactionFor(session);
+            },
+          })] : []),
           sidebarMenuAction({
             id: "toggle-session-pin",
             label: pinned
@@ -1735,6 +1747,12 @@ export function Sidebar({
                 icon: <IconCopy size={14} />,
                 onSelect: () => void copySessionLink(session),
               }),
+              ...(!isRemoteSession(session) ? [sidebarMenuAction({
+                id: "copy-session-full-history-link",
+                label: t("nav.copySessionFullHistoryLink"),
+                icon: <IconCopy size={14} />,
+                onSelect: () => void copySessionLink(session, true),
+              })] : []),
             ],
           }),
           ...(settings?.developerMode === true && !isRemoteSession(session)
@@ -2662,6 +2680,7 @@ export function Sidebar({
       ) : null}
       <WorktreeDialogs />
       <WorktreeBehindWatcher />
+      {compactionFor && <CompactionFocusDialog key={compactionFor.id} session={compactionFor} onClose={() => setCompactionFor(null)} />}
       {renameFor ? (
         <SessionRenameDialog
           session={renameFor}

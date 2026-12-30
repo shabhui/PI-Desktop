@@ -1,5 +1,4 @@
 use anyhow::{anyhow, Result};
-use ignore::WalkBuilder;
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -33,10 +32,23 @@ pub(crate) use bash_launch::spawn_bash_runner;
 use bash_launch::tool_bash;
 #[cfg(test)]
 mod file_lease_tests;
+mod search;
+mod search_pages;
+pub(crate) const SEARCH_WALK_LIMIT: usize = 100_000;
+use search::{candidate_files, SearchBudget, SearchReader};
+mod file_runner;
+#[cfg(test)]
+mod search_tests;
+use file_runner::{run as run_file_tool, FileToolPaths};
 mod grep_rg;
+#[cfg(test)]
+pub(crate) use grep_rg::{install_test_rg_command, TestRg};
 pub mod hashline;
 pub mod ignore_rules;
 mod image_dimensions;
+mod read_video;
+#[cfg(test)]
+mod read_video_tests;
 pub(crate) mod plugin_agent;
 #[cfg(any(unix, test))]
 mod process_group;
@@ -1075,14 +1087,6 @@ struct LineReader<R: BufRead> {
     reader: R,
 }
 
-impl LineReader<BufReader<File>> {
-    fn open(path: &Path) -> std::io::Result<Self> {
-        Ok(Self {
-            reader: BufReader::with_capacity(64 * 1024, File::open(path)?),
-        })
-    }
-}
-
 impl<R: BufRead> LineReader<R> {
     /// Peek the buffered head of the stream and decide whether it is binary,
     /// without consuming anything. Cheaper than a second open, and it keeps
@@ -1279,114 +1283,6 @@ pub async fn execute_tool_with_options(
     .await
 }
 
-struct FileToolPaths<'a> {
-    workspace: Option<&'a Path>,
-    roots: ContainedRoots,
-    allow_external_paths: bool,
-    write_scope: Option<write_scope::BoundWriteScope>,
-}
-
-/// Run a synchronous file-tool body on Tokio's blocking pool so a long
-/// traversal, read, or rg child wait cannot occupy an async worker (#1071).
-async fn run_file_tool(
-    paths: FileToolPaths<'_>,
-    tool_name: &str,
-    args: &Value,
-    hashline: Option<&HashlineContext<'_>>,
-    lease: Option<(
-        Arc<crate::tool_budget::ToolPermit>,
-        Arc<crate::file_resources::FileResources>,
-    )>,
-) -> Result<Value, hashline::ToolError> {
-    let FileToolPaths {
-        workspace,
-        roots,
-        allow_external_paths,
-        write_scope,
-    } = paths;
-    let workspace = workspace.map(Path::to_path_buf);
-    let tool_name = tool_name.to_string();
-    let args = args.clone();
-    let hashline = hashline.map(|ctx| (ctx.session_id.to_string(), ctx.store.clone()));
-    #[cfg(test)]
-    let test_rg = grep_rg::current_test_rg();
-    // The RPC cancellation branch drops this future. Let blocking scans
-    // observe that drop without releasing the file lease early.
-    let (lifetime, _guard) = oneshot::channel::<()>();
-    tokio::task::spawn_blocking(move || {
-        let cancelled = || lifetime.is_closed();
-        // Dropping the transport future does not stop this closure. It must
-        // retain the lease until the actual filesystem body has returned.
-        let _file_lease = lease;
-        #[cfg(test)]
-        file_lease_tests::pause(
-            workspace.as_deref(),
-            args.get("path").and_then(Value::as_str),
-        );
-        if let Some((_, resources)) = &_file_lease {
-            resources
-                .validate(
-                    workspace.as_deref(),
-                    &roots,
-                    &tool_name,
-                    &args,
-                    allow_external_paths,
-                )
-                .map_err(|e| hashline::ToolError::new("TOOL_FAILED", e))?;
-        }
-        // The test rg override is thread-local; carry it onto the blocking
-        // thread for the duration of the body.
-        #[cfg(test)]
-        let _test_rg = test_rg.map(grep_rg::install_test_rg);
-        let hashline = hashline.as_ref().map(|(id, store)| HashlineContext {
-            session_id: id,
-            store,
-        });
-        let (workspace, roots, hashline) = (workspace.as_deref(), &roots, hashline.as_ref());
-        let args = &args;
-        match tool_name.as_str() {
-            "Read" => tool_read(
-                workspace,
-                roots,
-                args,
-                allow_external_paths,
-                hashline,
-                &cancelled,
-            )
-            .map_err(Into::into),
-            "Glob" => tool_glob(workspace, roots, args, allow_external_paths).map_err(Into::into),
-            "Grep" => tool_grep(
-                workspace,
-                roots,
-                args,
-                allow_external_paths,
-                hashline,
-                &cancelled,
-            )
-            .map_err(Into::into),
-            "Write" => tool_write(
-                workspace,
-                roots,
-                args,
-                allow_external_paths,
-                hashline,
-                write_scope.as_ref(),
-            ),
-            // "Edit": the caller routes only these five file tools here.
-            _ => tool_edit(
-                workspace,
-                roots,
-                args,
-                allow_external_paths,
-                hashline,
-                write_scope.as_ref(),
-            ),
-        }
-    })
-    .await
-    .map_err(|error| hashline::ToolError::new("INTERNAL", format!("tool task failed: {error}")))?
-}
-
 /// Execute a builtin tool after the host permission gate has decided whether
 /// an explicit outside-workspace path is allowed for this call.
 pub async fn execute_tool_with_path_access(
@@ -1466,6 +1362,7 @@ pub async fn execute_tool_with_file_lease(
                 },
                 tool_name,
                 args,
+                timeout_ms,
                 hashline.as_ref(),
                 file_lease.zip(resources),
             )
@@ -1564,12 +1461,7 @@ fn require_workspace(workspace: Option<&Path>) -> Result<&Path, (String, String)
 /// familiar workspace-relative form; scratch files stay absolute so they are
 /// unambiguous (the model addresses scratch by absolute path only).
 fn display_tool_path(root_kind: ToolRoot, workspace_root: &Path, resolved: &Path) -> String {
-    match root_kind {
-        ToolRoot::Workspace => relative_display(workspace_root, resolved),
-        ToolRoot::Scratch | ToolRoot::Visualization | ToolRoot::External => {
-            resolved.to_string_lossy().to_string()
-        }
-    }
+    tool_path_formatter(root_kind, workspace_root)(resolved)
 }
 
 /// The visualization root holds only HTML fragments served to sandboxed
@@ -1609,10 +1501,7 @@ fn root_label(root_kind: ToolRoot) -> &'static str {
     }
 }
 
-/// Image extensions Read returns as an inline image block instead of refusing
-/// them as binary content. Mirrors the mime types pi-ai can attach to a tool
-/// result for vision models (issue #1073); everything else, including svg,
-/// keeps the text/binary refusal below.
+/// Image formats eligible for structured Read results; SVG remains text (#1073).
 fn inline_image_mime(extension: &str) -> Option<&'static str> {
     match extension {
         "png" => Some("image/png"),
@@ -1623,11 +1512,8 @@ fn inline_image_mime(extension: &str) -> Option<&'static str> {
     }
 }
 
-/// Read an image file and return it as a structured image block. The runtime
-/// converts a top-level `images` array into pi-ai `ImageContent` blocks, so a
-/// vision-capable model receives the picture itself instead of a binary-file
-/// refusal (issue #1073). Signature bytes are checked so a text file with an
-/// image extension is never inlined as picture data.
+/// Read an image as a structured block (#1073). Check the signature to avoid
+/// inlining a text file with a misleading extension as picture data.
 fn read_image_block(
     resolved: &Path,
     display: &str,
@@ -1763,6 +1649,9 @@ fn tool_read(
     if let Some(ext) = &extension {
         if let Some(mime) = inline_image_mime(ext) {
             return read_image_block(&resolved, &display, meta.len(), mime);
+        }
+        if matches!(ext.as_str(), "mp4" | "webm") {
+            return read_video::read(&resolved, &display, root_kind, meta.len(), ext);
         }
         if BINARY_EXTENSIONS.contains(&ext.as_str()) {
             return Err((
@@ -2193,6 +2082,23 @@ fn glob_matches(set: &globset::GlobSet, relative: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// A literal directory prefix constrains the walk without changing the
+/// pattern's base directory or the ignore rules.
+fn search_pattern_prefix(root: &Path, pattern: &str) -> Option<PathBuf> {
+    let mut prefix = root.to_path_buf();
+    let mut parts = pattern.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none()
+            || matches!(part, "" | "." | "..")
+            || part.contains(['*', '?', '[', ']', '{', '}', '\\', ':'])
+        {
+            break;
+        }
+        prefix.push(part);
+    }
+    (prefix != root).then_some(prefix)
+}
+
 /// Resolve the optional `path` argument to a search root.
 ///
 /// Returns the root plus whether it was explicitly scoped, which decides how
@@ -2213,13 +2119,18 @@ fn search_root(
     allow_external_paths: bool,
     expected: SearchPathKind,
 ) -> Result<(PathBuf, ToolRoot, bool), (String, String)> {
-    match args
-        .get("path")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-    {
-        Some(path) => {
+    match args.get("path") {
+        Some(value) => {
+            let path = value
+                .as_str()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| {
+                    (
+                        "INVALID_ARGUMENT".into(),
+                        "path must be a non-empty string".into(),
+                    )
+                })?;
             let (resolved, kind) =
                 resolve_tool_path_with_external(root, roots, path, allow_external_paths)
                     .map_err(|e| (e.clone(), e))?;
@@ -2241,79 +2152,19 @@ fn search_root(
     }
 }
 
-fn candidate_files(
-    search_root: &Path,
-    ignore_root: &Path,
-    scoped: bool,
-    include: Option<&globset::GlobSet>,
-    max_files: usize,
-) -> (Vec<PathBuf>, bool) {
-    if search_root.is_file() {
-        if ignore_rules::is_sensitive_path(search_root) {
-            return (Vec::new(), false);
-        }
-        let relative = search_root
-            .file_name()
-            .map(Path::new)
-            .unwrap_or(search_root);
-        if include.is_some_and(|set| !glob_matches(set, relative)) {
-            return (Vec::new(), false);
-        }
-        return (vec![search_root.to_path_buf()], false);
-    }
-
-    let mut walker = WalkBuilder::new(search_root);
-    walker.hidden(false).git_ignore(true);
-    if scoped {
-        walker.parents(false);
-    }
-    ignore_rules::configure_walker(&mut walker, ignore_root, scoped);
-    let mut candidates: Vec<(PathBuf, SystemTime)> = Vec::new();
-    let mut capped = false;
-    for entry in walker.build().flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let relative = path.strip_prefix(search_root).unwrap_or(path);
-        if let Some(set) = include {
-            if !glob_matches(set, relative) {
-                continue;
-            }
-        }
-        if candidates.len() >= max_files {
-            capped = true;
-            break;
-        }
-        let mtime = entry
-            .metadata()
-            .ok()
-            .and_then(|meta| meta.modified().ok())
-            .unwrap_or(UNIX_EPOCH);
-        candidates.push((path.to_path_buf(), mtime));
-    }
-    // Most recently touched first: the file someone just edited is far more
-    // likely to be the one the question is about than an alphabetically early
-    // one, so a capped result keeps the useful half.
-    candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    (
-        candidates.into_iter().map(|(path, _)| path).collect(),
-        capped,
-    )
-}
-
 fn tool_glob(
     workspace: Option<&Path>,
     roots: &ContainedRoots,
     args: &Value,
     allow_external_paths: bool,
+    session: Option<crate::file_resources::listings::ListingSession<'_>>,
+    budget: &mut SearchBudget,
 ) -> Result<Value, (String, String)> {
     let root = require_workspace(workspace)?;
     let pattern = args
         .get("pattern")
         .and_then(|v| v.as_str())
         .unwrap_or("**/*");
-    let set = build_glob_set(pattern)?;
     let (search_dir, root_kind, scoped) = search_root(
         root,
         roots,
@@ -2327,6 +2178,24 @@ fn tool_glob(
         .map(|v| v.min(GLOB_MAX_LIMIT as u64) as usize)
         .filter(|v| *v > 0)
         .unwrap_or(GLOB_DEFAULT_LIMIT);
+    let directory = search_pages::Directory {
+        root: &search_dir,
+        workspace: root,
+        kind: root_kind,
+        scoped,
+    };
+    match args.get("mode").and_then(Value::as_str).unwrap_or("glob") {
+        "list" => return directory.list(pattern, args, limit, session, budget),
+        "exact" => return directory.lookup(pattern),
+        "glob" => (),
+        _ => {
+            return Err((
+                "INVALID_ARGUMENT".into(),
+                "mode must be glob, list or exact".into(),
+            ))
+        }
+    }
+    let set = build_glob_set(pattern)?;
 
     let ignore_root = if root_kind == ToolRoot::Workspace {
         root
@@ -2338,16 +2207,19 @@ fn tool_glob(
         ignore_root,
         scoped,
         Some(&set),
+        search_pattern_prefix(&search_dir, pattern),
         GLOB_MAX_LIMIT * 8,
+        budget,
     );
     let mut matches: Vec<String> = Vec::new();
     let mut bytes = 0_usize;
+    let display = tool_path_formatter(root_kind, root);
     for path in &files {
         if matches.len() >= limit {
             truncated = true;
             break;
         }
-        let shown = display_tool_path(root_kind, root, path);
+        let shown = display(path);
         bytes += shown.len() + 8;
         if bytes > BUDGET_SEARCH.max_bytes {
             truncated = true;
@@ -2361,12 +2233,12 @@ fn tool_glob(
         "count": matches.len(),
         "truncated": truncated,
     });
-    if truncated {
+    if truncated && !budget.incomplete {
         out["notice"] = json!(format!(
             "more files match; raise limit (max {GLOB_MAX_LIMIT}) or narrow pattern/path. Results are ordered by modification time, newest first"
         ));
     }
-    Ok(out)
+    budget.finish(out)
 }
 
 fn tool_grep(
@@ -2375,13 +2247,20 @@ fn tool_grep(
     args: &Value,
     allow_external_paths: bool,
     hashline: Option<&HashlineContext<'_>>,
-    cancelled: &dyn Fn() -> bool,
+    budget: &mut SearchBudget,
 ) -> Result<Value, (String, String)> {
     let root = require_workspace(workspace)?;
     let pattern = args
         .get("pattern")
         .and_then(|v| v.as_str())
         .ok_or_else(|| ("INVALID_ARGUMENT".into(), "pattern required".into()))?;
+    let escaped;
+    let pattern = if args.get("literal").and_then(Value::as_bool) == Some(true) {
+        escaped = regex::escape(pattern);
+        escaped.as_str()
+    } else {
+        pattern
+    };
     let re = RegexBuilder::new(pattern)
         .case_insensitive(
             args.get("caseInsensitive")
@@ -2440,36 +2319,78 @@ fn tool_grep(
     // Prefer a system `rg` when one is installed (Codex's search default).
     // The result shape, budgets, newest-first order, and scoped-ignore rule
     // stay host-defined; a missing or failing binary falls through.
-    if let Some(value) = grep_rg::try_system_rg(grep_rg::SystemGrep {
-        pattern,
-        search_dir: &search_dir,
-        workspace_root: root,
-        ignore_root,
-        root_kind,
-        scoped,
-        include: include_pattern,
-        mode,
-        case_insensitive,
-        head_limit,
-    }) {
-        return Ok(mint_grep_tags(
-            root,
-            roots,
-            allow_external_paths,
-            mode,
-            value,
-            hashline,
-            cancelled,
+    let prefix = include_pattern
+        .filter(|pattern| !pattern.starts_with('!'))
+        .and_then(|pattern| search_pattern_prefix(&search_dir, pattern));
+    // The native walk can prune literal include prefixes while preserving
+    // the same path-relative matching and ignore behavior.
+    let paged = ["scanLimit", "scanOffset", "scanLine"]
+        .iter()
+        .any(|key| args.get(key).is_some());
+    if args.get("scanLine").is_some() && mode != "content" {
+        return Err((
+            "INVALID_ARGUMENT".into(),
+            "scanLine requires content output".into(),
         ));
     }
+    if !paged && prefix.is_none() && !budget.stopped() {
+        if let Some(value) = grep_rg::try_system_rg(
+            grep_rg::SystemGrep {
+                pattern,
+                search_dir: &search_dir,
+                workspace_root: root,
+                ignore_root,
+                root_kind,
+                scoped,
+                include: include_pattern,
+                mode,
+                case_insensitive,
+                head_limit,
+            },
+            budget,
+        )? {
+            return Ok(mint_grep_tags(
+                root,
+                roots,
+                allow_external_paths,
+                mode,
+                value,
+                hashline,
+                budget,
+            ));
+        }
+    }
 
-    let (files, mut truncated) = candidate_files(
-        &search_dir,
-        ignore_root,
-        scoped,
-        include.as_ref(),
-        GREP_MAX_CANDIDATE_FILES,
-    );
+    let mut page = if paged {
+        Some(search_pages::ScanPage::new(
+            search_pages::Directory {
+                root: &search_dir,
+                workspace: root,
+                kind: root_kind,
+                scoped,
+            },
+            include.as_ref(),
+            prefix.clone(),
+            args,
+        )?)
+    } else {
+        None
+    };
+    let (files, mut truncated) = if page.is_some() {
+        (vec![], false)
+    } else {
+        candidate_files(
+            &search_dir,
+            ignore_root,
+            scoped,
+            include.as_ref(),
+            prefix,
+            GREP_MAX_CANDIDATE_FILES,
+            budget,
+        )
+    };
+    let mut files = files.into_iter();
+    let mut partial_line = None;
 
     let mut hits: Vec<Value> = Vec::new();
     let mut counts: Vec<Value> = Vec::new();
@@ -2477,27 +2398,57 @@ fn tool_grep(
     let mut total_matches = 0_usize;
     let mut clipped_lines = 0_usize;
     let mut bytes = 0_usize;
-    'files: for path in &files {
-        let Ok(mut reader) = LineReader::open(path) else {
+    let display = tool_path_formatter(root_kind, root);
+    'files: loop {
+        let next = match &mut page {
+            Some(page) => page.next(budget),
+            None => files.next(),
+        };
+        let Some(ref path) = next else { break };
+        let first_line = page.as_ref().map_or(1, search_pages::ScanPage::first_line);
+        if budget.stopped() || budget.scan_exhausted() {
+            budget.incomplete = true;
+            partial_line = Some(first_line);
+            break;
+        }
+        let Ok(file) = File::open(path) else {
+            budget.skipped += 1;
             continue;
+        };
+        let mut reader = LineReader {
+            reader: BufReader::with_capacity(64 * 1024, SearchReader(file, budget)),
         };
         // Skipped rather than lossily decoded: a regex over mangled bytes
         // produces hits nobody can act on.
         if reader.looks_binary() {
             continue;
         }
-        let shown = display_tool_path(root_kind, root, path);
+        let shown = display(path);
         let mut line_no = 0_usize;
         let mut file_matches = 0_usize;
-        // A read error mid-file is treated as end of file: partial matches from
-        // what was readable beat dropping the file entirely.
-        while let Ok(Some(line)) = reader.next_line(MAX_LINE_CHARS) {
+        loop {
+            let line = match reader.next_line(MAX_LINE_CHARS) {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(_) if budget.stopped() || budget.scan_exhausted() => {
+                    partial_line = Some(if mode == "content" {
+                        (line_no + 1).max(first_line)
+                    } else {
+                        1
+                    });
+                    budget.incomplete = true;
+                    break 'files;
+                }
+                Err(_) => {
+                    budget.skipped += 1;
+                    break;
+                }
+            };
             line_no += 1;
-            if !re.is_match(&line.text) {
+            if line_no < first_line || !re.is_match(&line.text) {
                 continue;
             }
             file_matches += 1;
-            total_matches += 1;
             if line.clipped {
                 clipped_lines += 1;
             }
@@ -2507,7 +2458,11 @@ fn tool_grep(
                     bytes += shown.len() + line.text.len() + 48;
                     if hits.len() >= head_limit || bytes > BUDGET_SEARCH.max_bytes {
                         truncated = true;
+                        partial_line = Some(line_no);
                         break 'files;
+                    }
+                    if file_matches == 1 {
+                        matched_files.push(shown.clone());
                     }
                     hits.push(json!({
                         "path": shown,
@@ -2520,35 +2475,40 @@ fn tool_grep(
                 _ => {}
             }
         }
-        if file_matches == 0 {
+        if mode == "content" || file_matches == 0 {
             continue;
         }
+        total_matches += file_matches;
         matched_files.push(shown.clone());
         if mode == "count" {
             counts.push(json!({ "path": shown, "count": file_matches }));
         }
-        if mode != "content" && matched_files.len() >= head_limit {
+        if matched_files.len() >= head_limit {
             truncated = true;
             break;
         }
     }
 
+    let mut out = grep_output(
+        mode,
+        hits,
+        counts,
+        matched_files,
+        total_matches,
+        clipped_lines,
+        truncated && !paged,
+    );
+    if let Some(page) = page {
+        page.annotate(&mut out, partial_line);
+    }
     Ok(mint_grep_tags(
         root,
         roots,
         allow_external_paths,
         mode,
-        grep_output(
-            mode,
-            hits,
-            counts,
-            matched_files,
-            total_matches,
-            clipped_lines,
-            truncated,
-        ),
+        out,
         hashline,
-        cancelled,
+        budget,
     ))
 }
 
@@ -2602,9 +2562,9 @@ fn mint_grep_tags(
     roots: &ContainedRoots,
     allow_external_paths: bool,
     mode: &str,
-    out: Value,
+    mut out: Value,
     hashline: Option<&HashlineContext<'_>>,
-    cancelled: &dyn Fn() -> bool,
+    budget: &SearchBudget,
 ) -> Value {
     use std::collections::BTreeMap;
     let mut per_file: BTreeMap<&str, BTreeMap<usize, &str>> = BTreeMap::new();
@@ -2623,8 +2583,10 @@ fn mint_grep_tags(
         }
     }
     let mut tags = serde_json::Map::new();
+    let mut remaining = 8 * 1024 * 1024;
+    let expected = per_file.len();
     for (display, hits) in per_file {
-        if cancelled() {
+        if budget.stopped() || remaining == 0 {
             break;
         }
         let Ok((resolved, _)) =
@@ -2632,9 +2594,21 @@ fn mint_grep_tags(
         else {
             continue;
         };
-        if let Some(tag) = hashline::record_grep_file(hashline, &resolved, hits, cancelled) {
+        let Ok(size) = std::fs::metadata(&resolved).map(|meta| meta.len()) else {
+            continue;
+        };
+        if size > remaining.min(2 * 1024 * 1024) {
+            continue;
+        }
+        remaining -= size;
+        if let Some(tag) = hashline::record_grep_file(hashline, &resolved, hits, &|| budget.stopped()) {
             tags.insert(display.to_owned(), json!(tag));
         }
+    }
+    if tags.len() < expected {
+        let notice = out["notice"].as_str().unwrap_or_default();
+        out["notice"] =
+            json!(format!("{notice} Use Read before editing files without tags.").trim());
     }
     hashline::attach_tags(out, tags)
 }
@@ -3338,33 +3312,26 @@ fn finish_foreground_bash(
     }
 }
 
-fn relative_display(root: &Path, path: &Path) -> String {
-    // `path` comes back canonicalized from the resolver; strip against the
-    // canonical root spelling too, or symlinked roots (macOS /var vs
-    // /private/var) would render absolute.
-    //
-    // The resolver spells paths with `simple_canonicalize`, so the root must
-    // use that same spelling: std `Path::canonicalize` keeps the Windows
-    // `\\?\` prefix, which never matches a resolved path and made every
-    // workspace-relative label fall back to an absolute one.
-    let canonical_root = simple_canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let display = path
-        .strip_prefix(&canonical_root)
-        .or_else(|_| path.strip_prefix(root))
-        .unwrap_or(path)
-        .to_string_lossy()
-        .to_string();
-
-    // Tool results are protocol-visible: Windows separators are normalized to
-    // POSIX spelling, while POSIX filenames may legally contain a literal
-    // backslash that must remain round-trippable through Read/Edit.
-    #[cfg(windows)]
-    {
-        display.replace('\\', "/")
-    }
-    #[cfg(not(windows))]
-    {
-        display
+/// Resolve the display prefix once per response, even on a thousand-entry page.
+/// Match the resolver's Windows prefix spelling and allow both canonical and
+/// original root spellings for symlinked workspaces such as macOS /var.
+fn tool_path_formatter(kind: ToolRoot, root: &Path) -> impl Fn(&Path) -> String + '_ {
+    let canonical = (kind == ToolRoot::Workspace)
+        .then(|| simple_canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
+    move |path| {
+        let Some(prefix) = &canonical else {
+            return path.to_string_lossy().into_owned();
+        };
+        let display = path
+            .strip_prefix(prefix)
+            .or_else(|_| path.strip_prefix(root))
+            .unwrap_or(path)
+            .to_string_lossy();
+        // POSIX filenames may contain a literal backslash.
+        #[cfg(windows)]
+        return display.replace('\\', "/");
+        #[cfg(not(windows))]
+        display.into_owned()
     }
 }
 
@@ -3414,6 +3381,8 @@ pub fn builtin_tool_defs() -> Value {
                 "type": "object",
                 "properties": {
                     "pattern": { "type": "string", "description": "Glob pattern, e.g. `**/*.rs`" },
+                    "mode": {"type":"string", "enum":["glob", "list", "exact"], "description":"Use list for one directory level or exact for one literal child name."},
+                    "offset": {"type":"integer", "minimum":0, "description":"In list mode, continue from nextOffset."},
                     "path": { "type": "string", "description": "Directory to search in; defaults to the workspace root. Pass it explicitly to search inside a git-ignored tree such as node_modules or dist" },
                     "limit": { "type": "integer", "description": format!("Max entries (default {}, max {})", GLOB_DEFAULT_LIMIT, GLOB_MAX_LIMIT), "minimum": 1 }
                 },
@@ -3438,6 +3407,9 @@ pub fn builtin_tool_defs() -> Value {
                 "type": "object",
                 "properties": {
                     "pattern": { "type": "string", "description": "Rust-regex pattern matched per line" },
+                    "literal": {"type":"boolean", "description":"Match the pattern as literal text."},
+                    "scanLimit": {"type":"integer", "minimum":1, "maximum":20000, "description":"Stream a page of files in traversal order."},
+                    "scanOffset": {"type":"integer", "minimum":0, "description":"Continue from nextScanOffset with the same filters."},
                     "path": { "type": "string", "description": "File or directory to search; defaults to the workspace root. Pass it explicitly to search inside a git-ignored tree such as node_modules or dist" },
                     "include": { "type": "string", "description": "Glob filter on file path or name, e.g. `*.{ts,tsx}`" },
                     "outputMode": { "type": "string", "enum": ["content", "filesWithMatches", "count"], "description": "content (default): matching lines; filesWithMatches: matching file paths; count: per-file match counts" },
@@ -3833,7 +3805,12 @@ mod tests {
         assert_eq!(result.is_error, None);
         assert_eq!(result.error_code, None);
         assert_eq!(result.content["exitCode"].as_i64(), Some(0));
-        assert_eq!(result.content["stdout"].as_str(), Some("foreground-ok\n"));
+        let expected_stdout = if cfg!(windows) {
+            "foreground-ok\r\n"
+        } else {
+            "foreground-ok\n"
+        };
+        assert_eq!(result.content["stdout"].as_str(), Some(expected_stdout));
     }
 
     #[tokio::test]
@@ -4696,6 +4673,61 @@ mod tests {
         assert!(edit.ok, "external edit failed: {:?}", edit.content);
         assert_eq!(edit.content["root"].as_str(), Some("external"));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "after");
+    }
+
+    #[tokio::test]
+    async fn searches_prune_literal_prefixes_and_reject_invalid_explicit_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in ["src/chosen", "src/sibling", "unrelated", "dist"] {
+            std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+            std::fs::write(dir.path().join(folder).join("hit.txt"), "needle").unwrap();
+        }
+
+        let glob = execute_tool(
+            Some(dir.path()),
+            None,
+            "Glob",
+            &json!({"pattern":"src/chosen/**/*.txt"}),
+            5_000,
+        )
+        .await;
+        assert_eq!(glob.content["matches"], json!(["src/chosen/hit.txt"]));
+
+        let grep = execute_tool(
+            Some(dir.path()),
+            None,
+            "Grep",
+            &json!({"pattern":"needle", "include":"src/chosen/**/*.txt"}),
+            5_000,
+        )
+        .await;
+        assert_eq!(grep.content["count"], 1);
+        assert_eq!(grep.content["matches"][0]["path"], "src/chosen/hit.txt");
+
+        // Exercise the traversal independently of the result filter.
+        let (_owner, rx) = watch::channel(());
+        let (visited, _) = candidate_files(
+            dir.path(),
+            dir.path(),
+            false,
+            None,
+            search_pattern_prefix(dir.path(), "src/chosen/**/*.txt"),
+            100,
+            &mut SearchBudget::new(rx, None),
+        );
+        assert_eq!(visited, vec![dir.path().join("src/chosen/hit.txt")]);
+
+        for tool in ["Glob", "Grep"] {
+            let invalid = execute_tool(
+                Some(dir.path()),
+                None,
+                tool,
+                &json!({"pattern":"needle", "path":" "}),
+                5_000,
+            )
+            .await;
+            assert_eq!(invalid.error_code.as_deref(), Some("INVALID_ARGUMENT"));
+        }
     }
 
     #[tokio::test]

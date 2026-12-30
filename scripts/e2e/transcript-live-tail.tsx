@@ -200,13 +200,17 @@ globalThis.transcriptLiveTailProbe = async () => {
     set({ transcriptViews: { "live-tail": view }, runningSessions: {}, isRunning: false });
     await frame();
     assert(label()?.textContent === i18n.t("chat.processUnsettled") && !activeLabel(), "an unsettled streaming row has no completed outcome");
-    set({ messages: [user, tool, { ...answer, status: "complete" }] });
+    // A terminal event settles the current row; reverting its text is a rewrite.
+    const currentAnswer = messages.at(-1)!;
+    set({ messages: [user, tool, { ...currentAnswer, status: "complete" }] });
     await frame();
     assert(label()?.textContent === i18n.t("chat.processCompleted") && !activeLabel(), "only settled run state shows Finished");
-    set({ messages: [user, tool, { ...answer, status: "aborted" }] });
+    assert(useAppStore.getState().transcriptViews["live-tail"] === view,
+      "terminal status preserves the historical reading range");
+    set({ messages: [user, tool, { ...currentAnswer, status: "aborted" }] });
     await frame();
     assert(label()?.textContent === i18n.t("chat.processStopped"), "abort retains its stopped status");
-    set({ messages: [user, tool, { ...answer, status: "complete", error: {
+    set({ messages: [user, tool, { ...currentAnswer, status: "complete", error: {
       code: "UNKNOWN", message: "Fixture failure", retriable: false,
     } }] });
     await frame();

@@ -9,6 +9,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { performance } from "node:perf_hooks";
 import { resolveHostBinary } from "./e2e/host.mjs";
+import { readSessionActionHistory } from "../apps/desktop/src/lib/session-action-history.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const require = createRequire(join(root, "packages/agent-runtime/package.json"));
@@ -111,6 +112,50 @@ try {
   results.openAndPageMs = Math.round(performance.now() - started);
   assert.ok(set);
 
+  const focus = "Preserve the local contract: FOCUS_2b144c";
+  await host.call("session.setCompactionFocus", { sessionId: large.id, focus });
+  const forkStarted = performance.now();
+  let published = false;
+  const childPromise = host.call("session.fork", {
+    sessionId: large.id, throughMessageId: "recent-assistant", displayWindow: true,
+  }).finally(() => { published = true; });
+  const readWhileForking = async () => {
+    let reads = 0;
+    let maxReadMs = 0;
+    do {
+      const before = performance.now();
+      const { session } = await host.call("session.getMetadata", { id: other.id });
+      assert.equal(session.id, other.id);
+      maxReadMs = Math.max(maxReadMs, performance.now() - before);
+      if (!published) reads++;
+      if (published) break;
+      await new Promise(resolve => setTimeout(resolve, 250));
+    } while (!published);
+    results.independentDuringFork = reads;
+    results.maxMetadataMs = Math.round(maxReadMs);
+  };
+  const [{ session: child }] = await deadline(Promise.all([childPromise, readWhileForking()]), "fork with independent reads", 125_000);
+  results.forkMs = Math.round(performance.now() - forkStarted);
+  results.forkBytes = Buffer.byteLength(JSON.stringify(child));
+  assert.ok(results.independentDuringFork > 0);
+  assert.ok(results.forkBytes < 8 * 1024 * 1024);
+  assert.notEqual(child.id, large.id);
+  assert.equal((await host.call("session.getCompactionFocus", { sessionId: child.id })).focus, "");
+  assert.equal(child.messages.length, Math.min(100, oldRows + 2));
+  assert.equal(child.messageEnd, oldRows + 2);
+  assert.equal(child.messageStart, child.messageEnd - child.messages.length);
+  assert.equal(child.hasMoreBefore, child.messageStart > 0);
+  assert.equal(child.messages.at(-1).content, "Recent answer");
+  assert.notEqual(child.messages.at(-1).id, "recent-assistant");
+  assert.equal(child.compaction.throughMessageId, child.messages.at(-3).id);
+  assert.equal(child.compaction.retainedTail, undefined);
+  const { session: firstChildPage } = await host.call("session.get", { id: child.id, messageBefore: 1, messageLimit: 1 });
+  assert.notEqual(firstChildPage.messages[0].id, "old-0");
+  assert.ok(firstChildPage.messages[0].content.length > 470_000);
+  const { session: childTail } = await host.call("session.get", { id: child.id, messageLimit: 1 });
+  assert.deepEqual(childTail.compaction.retainedTail, []);
+  assert.equal(childTail.messages[0].id, child.messages.at(-1).id);
+
   // The default fixture fits in a native string. The large fixture crosses
   // that ceiling and is read completely in bounded requests below.
   if (!largeFixture) {
@@ -122,18 +167,22 @@ try {
     assert.ok(complete.messages[0].content.length > 470_000);
     assert.equal(complete.messages.at(-1).id, "recent-assistant");
   } else {
-    const ids = [];
-    let before;
-    do {
-      const { session: page } = await host.call("session.get", { id: large.id, messageLimit: tailLimit, messageBefore: before });
-      if (before !== undefined) assert.equal(page.messageEnd, before);
-      for (const row of page.messages.slice().reverse()) {
-        if (row.id.startsWith("old-")) assert.equal(row.content.length, 1024 * 1024);
-        ids.push(row.id);
-      }
-      before = page.hasMoreBefore ? page.messageStart : undefined;
-    } while (before !== undefined);
-    assert.deepEqual(ids, ["recent-assistant", "recent-user", ...Array.from({ length: oldRows }, (_, i) => `old-${oldRows - 1 - i}`)]);
+    results.actionPages = 0;
+    results.largestActionPageBytes = 0;
+    const { session: complete } = await readSessionActionHistory(large.id, async request => {
+      const reply = await host.call("session.get", { ...request, actionHistory: true });
+      if (request.messageBefore !== undefined) assert.equal(reply.session.messageEnd, request.messageBefore);
+      results.actionPages++;
+      results.largestActionPageBytes = Math.max(results.largestActionPageBytes, Buffer.byteLength(JSON.stringify(reply)));
+      return reply;
+    });
+    assert.ok(results.largestActionPageBytes < 9 * 1024 * 1024);
+    assert.ok(results.actionPages > Math.ceil(oldRows / tailLimit));
+    assert.deepEqual(complete.messages.map(row => row.id), [
+      ...Array.from({ length: oldRows }, (_, index) => `old-${index}`), "recent-user", "recent-assistant",
+    ]);
+    for (const row of complete.messages.slice(0, oldRows)) assert.equal(row.content.length, 1024 * 1024);
+    assert.equal(complete.messages.at(-2).content, "RECENT_MARKER 中文🙂");
     await host.call("session.appendMessage", { sessionId: other.id, message: message("other-1", "Other session still works") });
   }
   const { session: independent } = await deadline(host.call("session.get", { id: other.id, messageLimit: 1 }), "subsequent same-connection read");
@@ -161,9 +210,13 @@ try {
       const payload = JSON.parse(body);
       requests.push(payload);
       const base = { id: "fixture", object: "chat.completion.chunk", created: 1, model: payload.model };
+      const content = body.includes(focus) ? "Kept the API contract." : "Fixture answer 中文🙂 ".repeat(400);
+      const promptTokens = Math.ceil(body.length / 3);
+      const outputTokens = Math.ceil(content.length / 3);
+      const usage = { prompt_tokens: promptTokens, completion_tokens: outputTokens, total_tokens: promptTokens + outputTokens };
       res.writeHead(200, { "content-type": "text/event-stream" });
-      res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", content: "Fixture answer 中文🙂" }, finish_reason: null }] })}\n\n`);
-      res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 100, completion_tokens: 5, total_tokens: 105 } })}\n\n`);
+      res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage })}\n\n`);
       res.end("data: [DONE]\n\n");
     } catch { res.writeHead(500); res.end("Fixture failed"); }
   });
@@ -220,8 +273,8 @@ try {
           finish();
         }
       });
-      const accepted = await deadline(Promise.race([failure, sidecar.call("agent.prompt", {
-        sessionId: session.id, content: prompt, userMessageId: promptId,
+      const launch = {
+        sessionId: session.id,
         projectPath: workspace, thinkingLevel: "off",
         provider: {
           id: "fixture", name: "Fixture", modelId: "fixture-model", apiKey: "", authKind: "none",
@@ -233,6 +286,9 @@ try {
             cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
         },
         commandShell: { id: process.platform === "win32" ? "windows-pwsh" : "bash", label: "Fixture shell", dialect: process.platform === "win32" ? "powershell" : "posix", available: true, isDefault: true },
+      };
+      const accepted = await deadline(Promise.race([failure, sidecar.call("agent.prompt", {
+        ...launch, content: prompt, userMessageId: promptId,
       })]), `${label} cold restore prompt`, 60_000);
       assert.equal(accepted.accepted, true);
       await deadline(Promise.race([failure, finished]), `${label} fixture answer`, 60_000);
@@ -240,6 +296,7 @@ try {
       assert.ok(!events.some(event => event.type === "compaction_end"), "the fixture should fit without native compaction");
       const sent = JSON.stringify(requests.at(-1)?.messages);
       assert.ok(sent.includes(prompt));
+      assert.ok(!sent.includes(focus), "compaction focus must not become ordinary conversation input");
       assert.equal(sent.split(prompt).length - 1, 1, "new prompt sent once");
       if (session.id === large.id) {
         assert.ok(sent.includes("CHECKPOINT_MARKER"), "active summary must survive paginated restore");
@@ -253,7 +310,17 @@ try {
         assert.ok(sent.includes("LEGACY_0"));
         assert.ok(sent.includes("LEGACY_229"));
       }
-      assert.ok(events.some(event => event.type === "message_end" && event.message?.role === "assistant"));
+      const answer = events.find(event => event.type === "message_end" && event.message?.role === "assistant")?.message;
+      assert.ok(answer);
+      if (session.id === large.id) {
+        await host.call("session.appendMessage", { sessionId: session.id, message: answer });
+        await deadline(sidecar.call("agent.compact", launch), "manual compaction with session focus", 60_000);
+        assert.ok(JSON.stringify(requests.at(-1)?.messages).includes(focus));
+        const updated = await host.call("session.get", { id: session.id, messageLimit: 1, contentLimit: 128 });
+        assert.equal(updated.session.compaction.throughMessageId, answer.id);
+        assert.ok(!JSON.stringify(updated).includes(focus));
+        results.sessionFocus = "pass";
+      }
       await sidecar.dispose(); sidecar = undefined;
     }
   }

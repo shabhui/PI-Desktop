@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
-import { absoluteImagePath, remarkLocalImagePaths } from "../src/lib/markdown-image-paths.ts";
+import { absoluteImagePath, markdownImageFileTarget, remarkLocalImagePaths } from "../src/lib/markdown-image-paths.ts";
 
 test("absolute image paths survive URL encoding without enabling URL protocols", () => {
   for (const path of [String.raw`C:\scratch\cup.png`, "D:/work/cup image.png", "/tmp/scratch/杯子.png"]) {
@@ -29,6 +29,28 @@ test("the image transformer preserves ordinary links, relative and remote images
   const original = structuredClone(tree);
   remarkLocalImagePaths()(tree);
   assert.deepEqual(tree, original);
+});
+
+test("local image lookup uses one decoded path and retains workspace containment", () => {
+  for (const [source, expected] of [
+    ["file:///D:/Project/图%20%23%5B1%5D%25.png", "D:/Project/图 #[1]%.png"],
+    ["file:///D:/Project/图%2520.png", "D:/Project/图%20.png"],
+    ["<\\D:\\Project\\.tmp\\#1\\[结果]\\图 100%.png>", "\\D:\\Project\\.tmp\\#1\\[结果]\\图 100%.png"],
+    ["/d:\\.tmp/图%20%231.png", "/d:\\.tmp/图 #1.png"],
+  ]) {
+    const markdown = "![result](" + source + ")";
+    const processor = unified().use(remarkParse).use(remarkLocalImagePaths);
+    const tree = processor.runSync(processor.parse(markdown), markdown);
+    const image = tree.children[0].children[0];
+    assert.equal(image.type, "image", markdown);
+    assert.equal(image.url, encodeURIComponent(expected), markdown);
+    assert.equal(markdownImageFileTarget(image.url, "D:/Project"), expected);
+  }
+  assert.equal(markdownImageFileTarget("./图%20片.png", "D:/Project", "docs"), "docs/图 片.png");
+  assert.equal(markdownImageFileTarget("../../outside.png", "D:/Project", "docs"), null);
+  for (const source of ["//server/share.png", "\\\\server\\share.png", "\\server\\share.png", "/\\server/share.png", "file://server/a.png", "https://example.com/image.png", "data:image/png,AA"]) {
+    assert.equal(markdownImageFileTarget(source, "D:/Project"), null, source);
+  }
 });
 
 test("Windows image destinations keep backslashes before ASCII punctuation (issue #2859)", () => {

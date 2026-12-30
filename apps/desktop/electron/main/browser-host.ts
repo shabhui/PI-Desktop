@@ -5,7 +5,8 @@ import { BrowserCdp } from "./browser-cdp";
 import { captureScreenshotWithDeadline, withCdpDeadline } from "./browser-cdp-deadline";
 import type { ElementPickResult } from "./browser-element-picker";
 import { BrowserElementPickSession, type AcceptPick } from "./browser-element-pick-session";
-import { writeFileSync, mkdirSync } from "node:fs";
+import { BROWSER_SCREENSHOT_DEADLINE_MS, withBrowserScreenshotDeadline } from "./browser-screenshot";
+import { mkdirSync, promises as fs, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 
@@ -606,17 +607,32 @@ export class BrowserHost {
   }
 
   async screenshot(input: { fullPage?: boolean } = {}, sessionId?: string, tabId?: string): Promise<{ mimeType: string; data: string; path?: string }> {
-    return this.withPage(sessionId, tabId, async (page) => {
-      const shot = await captureScreenshotWithDeadline(page, (wc) => page.cdp.screenshot(wc, input));
-      const scratch = this.deps.getScratchDir?.(sessionId ?? page.sessionId);
-      if (!scratch) return shot;
+    const deadline = Date.now() + BROWSER_SCREENSHOT_DEADLINE_MS;
+    return withBrowserScreenshotDeadline(() => this.withPage(sessionId, tabId, async (page) => {
+      const shot = await withBrowserScreenshotDeadline(
+        () => page.pane.captureScreenshot((wc) => page.cdp.screenshot(wc, input, deadline), deadline),
+        deadline, "viewport capture",
+      ).catch((error) => {
+        if (error?.code === "TIMEOUT") {
+          try { page.cdp.detach(page.pane.getWebContents() ?? undefined); } catch { /* Guest already closed. */ }
+        }
+        throw error;
+      });
+      const save = new AbortController();
       try {
-        mkdirSync(scratch, { recursive: true });
-        const path = join(scratch, `browser-screenshot-${Date.now()}.jpg`);
-        writeFileSync(path, Buffer.from(shot.data, "base64"));
+        const scratch = await withBrowserScreenshotDeadline(async () =>
+          this.deps.getScratchDir?.(sessionId ?? page.sessionId), deadline, "artifact directory lookup");
+        if (!scratch) return shot;
+        await withBrowserScreenshotDeadline(() => fs.mkdir(scratch, { recursive: true }), deadline, "artifact directory creation");
+        const path = join(scratch, `browser-screenshot-${randomUUID()}.jpg`);
+        await withBrowserScreenshotDeadline(() => fs.writeFile(path, Buffer.from(shot.data, "base64"), { signal: save.signal }), deadline, "artifact write");
         return { ...shot, path };
-      } catch { return shot; }
-    });
+      } catch (error) {
+        save.abort();
+        console.warn("browser screenshot artifact could not be saved", error);
+        return shot;
+      }
+    }), deadline, "page availability");
   }
 
   async click(uid: string, sessionId?: string, tabId?: string): Promise<void> {

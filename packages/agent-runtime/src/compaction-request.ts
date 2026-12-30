@@ -62,7 +62,7 @@ export function compactionRequestOptions(input: {
           ...options,
           sessionId,
           disableContinuation: true,
-          reasoning: requestThinkingLevel(model, options?.reasoning ?? "off"),
+          reasoning: options?.reasoning ? requestThinkingLevel(model, options.reasoning) : undefined,
         },
         { ...openCodeEndpointFromProvider(provider, model), sessionId },
       ),

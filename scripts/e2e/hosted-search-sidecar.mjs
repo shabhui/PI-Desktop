@@ -219,6 +219,7 @@ export function fixtureHost({ history = [], instructions = false } = {}) {
   return async (method, params) => {
     switch (method) {
       case "session.restoreContext": return fixtureRestoreContext({ messages: history }, params);
+      case "session.getCompactionFocus": return { focus: "" };
       case "session.get": {
         if (params.messageLimit === undefined) return { session: { id: params.id, messages: history } };
         const position = params.messageAround === undefined

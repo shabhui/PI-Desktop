@@ -50,6 +50,9 @@ click(document.querySelector('[aria-label="' + i18n.t("settings.setImageModel") 
 click(advanced());
 assert(row().textContent.includes(i18n.t("settings.imageModelSelected")), "Collapsed row must disclose the image role");
 const provider = { id: "fixture", models: bindings };
+assert(composerModelsForProvider(provider, [], selected.map(modelId => ({ providerId: provider.id, modelId }))).length === 1, "Unknown custom model marked for image generation keeps chat eligibility");
+const imageOnlyProvider = { id: "fixture", models: [{ id: "gpt-image-1", contextWindow: 128000, maxTokens: 8192, thinkingLevels: [] }] };
+assert(composerModelsForProvider(imageOnlyProvider, [], [{ providerId: imageOnlyProvider.id, modelId: "gpt-image-1" }]).length === 0, "Image-only endpoint marking must exclude chat");
 const marked = selected.map(modelId => ({ providerId: provider.id, modelId }));
 const discovered = (output) => [{ modelId: "custom-chat", modalities: { output } }];
 assert(composerModelsForProvider(provider, discovered(["image"]), marked).length === 0, "A marked image-only model must leave chat");
@@ -57,7 +60,7 @@ assert(composerModelsForProvider(provider, discovered(["text", "image"]), marked
 click(advanced());
 click(document.querySelector('input[aria-label="' + i18n.t("settings.imageModelSelected") + '"]'));
 assert(!row().textContent.includes(i18n.t("settings.imageModelSelected")), "Unmark must remove the badge");
-assert(composerModelsForProvider(provider, [], []).length === 1, "Unmark restores chat eligibility");
+assert(composerModelsForProvider(imageOnlyProvider, [], []).length === 1, "Unmark restores chat eligibility");
 window.probe = { ok: true, hint, selected };
 ` },
       outfile: join(temp, "renderer.js"), bundle: true, platform: "browser", format: "esm", jsx: "automatic",

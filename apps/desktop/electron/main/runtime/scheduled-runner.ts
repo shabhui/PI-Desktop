@@ -1,5 +1,6 @@
 type Host = { call<T>(method: string, params?: Record<string, unknown>): Promise<T> };
 export type ScheduledLaunch = { sessionId: string; prompt: string; runId: string; task?: { permissionMode?: string } };
+export type ScheduledPrompt = (sessionId: string, content: string, permissionMode: string | undefined, runId: string) => Promise<unknown>;
 
 /**
  * Scheduled runs keyed by session, then by turn. A session may host several
@@ -147,28 +148,33 @@ export async function executeScheduledTask(options: {
   isCurrent: () => boolean;
   id: string;
   automatic: boolean;
+  stopSessionId?: string;
   runs: ScheduledRunsBySession;
-  prompt: (sessionId: string, content: string, permissionMode: string | undefined, runId: string) => Promise<unknown>;
+  prompt: ScheduledPrompt;
   /** Delay between AGENT_BUSY retries; injectable for tests. */
   busyDelayMs?: number;
   maxBusyAttempts?: number;
   sleep?: (ms: number) => Promise<void>;
 }): Promise<ScheduledLaunch> {
-  const { host, id, automatic, runs, prompt, isCurrent } = options;
+  const { host, id, automatic, stopSessionId, runs, prompt, isCurrent } = options;
   const sleep = options.sleep ?? defaultSleep;
   const busyDelayMs = options.busyDelayMs ?? 2_000;
-  const maxBusyAttempts = Math.max(1, options.maxBusyAttempts ?? 30);
-  const launch = await host.call<ScheduledLaunch>("scheduled.run", { id, automatic });
+  const maxBusyAttempts = stopSessionId ? 1 : Math.max(1, options.maxBusyAttempts ?? 30);
+  const launch = await host.call<ScheduledLaunch>("scheduled.run", stopSessionId
+    ? { id, automatic: false, trigger: "sessionStop", sessionId: stopSessionId }
+    : { id, automatic });
   try {
-    if (!isCurrent()) throw new Error("scheduled runtime stopped");
+    if (stopSessionId && launch.sessionId !== stopSessionId) throw new Error("scheduled target changed");
+    const permission = launch.task?.permissionMode ?? (stopSessionId ? "ask" : undefined);
     let attempts = 0;
     for (;;) {
+      if (!isCurrent()) throw new Error("scheduled runtime stopped");
       // Claim before the prompt is admitted. agentPrompt binds the claim to
       // the durable turn it opens; the bind below is the fallback for a reply
       // that did not go through that admission path.
       claimScheduledRun(runs, launch.sessionId, launch.runId);
       try {
-        const result = await prompt(launch.sessionId, launch.prompt, launch.task?.permissionMode, launch.runId);
+        const result = await prompt(launch.sessionId, launch.prompt, permission, launch.runId);
         bindScheduledRun(runs, launch.sessionId, launch.runId, promptTurnId(result));
         return launch;
       } catch (error) {
@@ -196,6 +202,49 @@ export async function executeScheduledTask(options: {
     }
     throw error;
   }
+}
+
+export function createSessionStopDispatcher(options: {
+  getHost: () => Host | null;
+  isQuitting: () => boolean;
+  isSessionBusy: (sessionId: string) => boolean;
+  waitForTurnSettlement: (sessionId: string, turnId: string) => Promise<void>;
+  runs: ScheduledRunsBySession;
+  prompt: ScheduledPrompt;
+  report: (error: unknown) => void;
+}) {
+  const dispatches = new Map<string, { host: Host; turnId: string }>();
+  return async (sessionId: string, turnId: string): Promise<void> => {
+    const host = options.getHost();
+    const existing = dispatches.get(sessionId);
+    if (!host || (existing?.host === host && existing.turnId === turnId)) return;
+    const owner = { host, turnId };
+    dispatches.set(sessionId, owner);
+    const isCurrent = () => dispatches.get(sessionId) === owner && !options.isQuitting() &&
+      options.getHost() === host && !options.isSessionBusy(sessionId) && !options.runs.has(sessionId);
+    try {
+      if (!isCurrent()) return;
+      const { ids } = await host.call<{ ids: string[] }>("scheduled.sessionStopped", { sessionId });
+      const tasks = [...new Set(ids)];
+      for (const [index, id] of tasks.entries()) {
+        if (!isCurrent()) return;
+        try {
+          const launch = await executeScheduledTask({
+            host, id, automatic: false, stopSessionId: sessionId, isCurrent,
+            runs: options.runs, prompt: options.prompt,
+          });
+          if (index + 1 < tasks.length) {
+            const bound = boundScheduledRuns(options.runs, sessionId).find(([, runId]) => runId === launch.runId);
+            if (bound) await options.waitForTurnSettlement(sessionId, bound[0]);
+          }
+        } catch (error) {
+          options.report(error);
+        }
+      }
+    } finally {
+      if (dispatches.get(sessionId) === owner) dispatches.delete(sessionId);
+    }
+  };
 }
 
 export function createScheduledRunner(options: {
