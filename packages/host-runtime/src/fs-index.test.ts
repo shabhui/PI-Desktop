@@ -3,11 +3,12 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, expect, it, vi } from "vitest";
 import { resolveChatFileRef } from "./chat-ref-resolve.js";
 import {
   FS_INDEX_MAX_ENTRIES,
   getWorkspaceFileIndex,
+  getWorkspaceFileListing,
   searchWorkspaceFiles,
 } from "./fs-index.js";
 
@@ -44,6 +45,32 @@ async function largeTree(prefix: string): Promise<string> {
 function gitAvailable(): boolean {
   return spawnSync("git", ["--version"]).status === 0;
 }
+
+it("can resolve a deep image after interactive search times out, without picking duplicates", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-chat-slow-project-"));
+  temps.push(root);
+  const filename = "scene_test_00017_.png";
+  const nested = "large/render/set/v2/frames/take1/" + filename;
+  writeFiles(root, [nested, "one/other.png", "two/other.png", "node_modules/" + filename,
+    ...Array.from({ length: 32 }, (_, index) => "asset-" + index + ".txt")]);
+  const roots = { project: [{ path: root, name: "project", primary: true }] };
+  let now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now += 75);
+  try {
+    expect((await getWorkspaceFileIndex(root)).truncated).toBe(true);
+    expect((await getWorkspaceFileListing(root)).complete).toBe(false);
+    const [bare, suffix, duplicate] = await Promise.all([
+      resolveChatFileRef(filename, roots), resolveChatFileRef("frames/take1/" + filename, roots),
+      resolveChatFileRef("other.png", roots),
+    ]);
+    expect(bare?.relativePath).toBe(nested);
+    expect(suffix?.relativePath).toBe(nested);
+    expect(duplicate).toBeNull();
+    expect(await resolveChatFileRef("wrong/" + filename, roots)).toBeNull();
+  } finally {
+    clock.mockRestore();
+  }
+});
 
 it("finds a deep file that the truncated snapshot leaves out", async () => {
   const root = await largeTree("pi-fs-search-walk-");

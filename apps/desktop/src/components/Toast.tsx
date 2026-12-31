@@ -34,7 +34,6 @@ export function ToastCard({ item }: { item: ToastItem }) {
   const { t } = useTranslation();
   const dismissToast = useAppStore((s) => s.dismissToast);
   const sessionId = item.sessionId;
-  const action = item.action;
   const [closing, setClosing] = useState(false);
   // Hover or keyboard focus pauses the auto-dismiss timer.
   const remainingRef = useRef(item.duration);
@@ -109,19 +108,6 @@ export function ToastCard({ item }: { item: ToastItem }) {
           {content}
         </Button>
       ) : content}
-      {action ? (
-        <Button
-          type="button"
-          size="sm"
-          disabled={closing}
-          onClick={() => {
-            dismissToast(item.id);
-            action.run();
-          }}
-        >
-          {action.label}
-        </Button>
-      ) : null}
       <TooltipButton
         type="button"
         className="toast-dismiss"

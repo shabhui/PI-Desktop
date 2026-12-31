@@ -2300,9 +2300,13 @@ Single message render — either user (plaintext) or assistant (markdown streami
   and never loads the file URL directly.
   Preserve relative paths containing spaces or underscores, including
   explicit `./` and `.\` prefixes. A bare image name in an assistant reply
-  can resolve to a unique same-turn prompt or answer image attachment, or
-  a successful Read, Write or GenerateImages result. Use structured refs
-  only, not logs, another turn or a guess between conflicting paths. Do not
+  can resolve to a unique same-turn prompt or answer image attachment,
+  successful Read, Write or GenerateImages result, or explicit local image
+  path in a completed assistant message in that request. A Markdown image,
+  link or single-line code span may supply the path even after the name.
+  Bound parsing to 32 Ki UTF-16 units per reply and 64 Ki across candidate
+  messages; on overflow skip reply-derived paths rather than using a partial
+  set. Do not use logs, code blocks, another turn or conflicting paths. Do not
   rewrite explicit directories. All previews still use normal file guards.
   Uncached local Markdown images request bytes only on first entering the
   viewport or its 240 px vertical margin. Without `IntersectionObserver`,
@@ -2341,12 +2345,9 @@ Single message render — either user (plaintext) or assistant (markdown streami
   clickable only while the session may use local tools, as before. An
   image that did not load keeps its file chip. A wrapping link owns that
   fallback click exclusively; a loaded image still opens the viewer.
-  An unresolved local image opened normally may offer **Choose original
-  image…**. Preview a user-selected same-named image in the built-in work
-  panel only after exact absolute-path resolution and fresh session, workspace
-  and capability checks. This is not available for restricted results, remote
-  workspaces, copy or reveal. Cancellation, navigation or a newer click must
-  not trigger a stale open or lookup error.
+  Open a matching local image directly, without a file picker. Report an
+  unresolved reference only for the current click. Navigation or a newer
+  click must not trigger a stale open or lookup error.
   Markdown outside a transcript message (file previews, plan history,
   delegate answers) keeps the direct open behavior.
   Unprefixed relative paths
@@ -4669,7 +4670,6 @@ State lives in the app store (`useAppStore`):
 showToast(message: string, options?: {
   variant?: "info" | "success" | "warning" | "error"; // default "info"
   duration?: number; // ms; default 4000 (error 8000); 0 = sticky
-  action?: { label: string; run: () => void };
 });
 dismissToast(id: number); // ToastHost internal / tests
 ```
@@ -4705,9 +4705,7 @@ dismissToast(id: number); // ToastHost internal / tests
 
 ### 17.7 MVP constraints
 
-- A renderer-owned toast may expose a single explicit recovery button for a
-  missing local image. Dismiss the toast on activation. Never persist the
-  callback or accept actions over IPC. Keep blocking decisions inline.
+- No toast actions other than dismissal. Keep blocking decisions inline.
 - No progress/loading toasts — running state belongs to the working indicator
 - No toast history surface
 

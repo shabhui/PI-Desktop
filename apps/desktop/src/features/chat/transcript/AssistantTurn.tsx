@@ -318,9 +318,12 @@ export const AssistantTurn = memo(function AssistantTurn({
   toolsRef.current = tools;
   const nativeImages = useChatNativeFilesAllowed();
   const promptAttachments = entry.promptAttachments;
+  const repliesRef = useRef(request.messages);
+  const replies = reuseReferences(repliesRef.current, request.messages.filter(message => message.status === "complete"));
+  repliesRef.current = replies;
   const images = useMemo(() => nativeImages
-    ? createTurnImageLookup(tools, promptAttachments, actionMessage?.attachments) : null,
-  [nativeImages, tools, promptAttachments, actionMessage?.attachments]);
+    ? createTurnImageLookup(tools, promptAttachments, actionMessage?.attachments, replies) : null,
+  [nativeImages, tools, promptAttachments, actionMessage?.attachments, replies]);
   const confirmRegenerate = () => {
     setConfirmingRegenerate(false);
     if (actionMessage) void retryAssistantMessage(actionMessage.id);

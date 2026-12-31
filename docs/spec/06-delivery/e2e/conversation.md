@@ -4478,15 +4478,19 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
      and choose Open in browser. Click a loaded image wrapped in a Markdown link.
   7. Reference a same-turn uploaded or generated image by name alone. Try a
      relative Windows path containing spaces and underscores, then two files
-     with the same name. For a missing file choose a same-named local image;
-     repeat with a different name, cancellation and a conversation switch.
+     with the same name. In a later assistant message of that request include
+     the local Markdown link to just one copy. Click the earlier short name.
+  8. In a non-Git project where interactive search times out, click a unique
+     deeply nested image by name, then try a duplicate and a missing name.
+     Switch conversations or click another link while a lookup is pending.
 - **Expected**:
   - Contained image refs display inline within the 5MB cap.
   - Outside-root paths and mime spoofing of non-image extensions stay closed.
-  - A unique same-turn image opens without a second file lookup error. An
-    explicit path wins and conflicting refs are not guessed. The manual
-    picker opens only a confirmed matching local file in the work panel.
-    Other selections do not open a file or launch an external application.
+  - The earlier short name opens the file identified by the later link, not
+    a same-named copy. Explicit directories are never rewritten. A unique
+    deep file opens even after quick search times out. Missing or ambiguous
+    matches never launch a picker or open an arbitrary file. Stale lookups
+    never open a tab or report an error in the new conversation.
   - Clicking a loaded image chip or inline image opens the zoom viewer over
     that message's images instead of the side panel; Preview in the side
     panel opens the host `file:` tab, not the OS handler. A chip whose image

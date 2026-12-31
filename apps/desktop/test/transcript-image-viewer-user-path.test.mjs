@@ -68,6 +68,12 @@ const read = message("read", "tool", "", {
 });
 const linked = message("linked", "assistant", "![Output crop](" + original + ")\\n\\n![Input crop](before.png)");
 const linkedTurn = buildTranscriptEntries([user, read, linked]).entries.find((entry) => entry.kind === "assistant-turn");
+const leaf = "02_test_set_512_00001_.png";
+const fullPath = "G:/Images/large project/set-01/outputs/gallery/" + leaf;
+const tick = String.fromCharCode(96);
+const earlier = message("earlier", "assistant", "Saved " + tick + leaf + tick, { turnId: "example" });
+const final = message("final", "assistant", "![Scene](<" + fullPath + ">)\\n\\n[Original](<" + fullPath + ">)", { turnId: "example" });
+const reportTurn = buildTranscriptEntries([earlier, final]).entries.find(entry => entry.kind === "assistant-turn");
 const session = { id: sessionId, title: "Fixture", messages };
 const calls = [];
 window.piDesktop = { platform: "darwin", on() { return () => {}; }, invoke: async (channel, args) => {
@@ -78,8 +84,8 @@ window.piDesktop = { platform: "darwin", on() { return () => {}; }, invoke: asyn
       : { ok: true, data: { kind: "image", dataUrl: args.ref.endsWith("/generated/two.png") ? secondGeneratedPng : PNG } };
   }
   if (channel === IPC.invoke.fsResolveRef) {
-    if ([original, "one.png", "before.png"].includes(args.ref)) return { ok: true, data: { match: null } };
-    const absolutePath = args.ref.startsWith("/") ? args.ref : "/fixture/" + args.ref;
+    if ([original, "one.png", "before.png", leaf].includes(args.ref)) return { ok: true, data: { match: null } };
+    const absolutePath = args.ref.startsWith("/") || args.ref === fullPath ? args.ref : "/fixture/" + args.ref;
     return { ok: true, data: { match: {
       root: "external", relativePath: absolutePath.split("/").pop(), absolutePath, matchedBy: "exact",
     } } };
@@ -99,6 +105,7 @@ window.fx = {
           <MessageRow message={user} isRunning={false} />
           <AssistantTurn entry={turn} isActive={false} />
           <AssistantTurn entry={linkedTurn} isActive={false} />
+          <AssistantTurn entry={reportTurn} isActive={false} />
         </TranscriptDisclosureProvider>
       </SlotSessionProvider></I18nextProvider>,
     ));
@@ -348,6 +355,17 @@ app.whenReady().then(async () => {
   assert.equal((await state()).download, "before.png");
   press("Escape");
   await wait("!window.fx.viewer()");
+
+  const earlyFile = "document.querySelector('[data-message-id=earlier] a')";
+  if (!await evaluate(earlyFile + " != null")) {
+    await click("document.querySelector('[data-message-id=final]').closest('.assistant-turn').querySelector('.turn-process .tool-activity-header')");
+  }
+  await wait(earlyFile + " != null");
+  await click(earlyFile);
+  await evaluate("window.fx.frames()");
+  const expected = "G:/Images/large project/set-01/outputs/gallery/02_test_set_512_00001_.png";
+  assert.equal(await evaluate("window.fx.ipc('fsResolveRef').at(-1).ref"), expected);
+  assert.ok((await evaluate("window.fx.tabs()")).includes(expected));
 
   // Without local tools a remote image stays inert, as before.
   const opened = (await evaluate("window.fx.ipc('browserOpenExternal')")).length;

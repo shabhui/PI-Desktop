@@ -27,8 +27,8 @@ and merges only the public overrides to avoid duplicating resources or feeds.
 Keep the static CRT flag while remapping source paths so the runtime works
 on a clean Windows machine without embedding the builder's user directory.
 Run these commands in a fresh PowerShell session. The packager refuses to
-reuse `apps/desktop/release/personal-magpie-<version>-hotfix.1-public-x64`.
-The unsigned installer is named `PI-Desktop-Personal-Magpie-Setup-<version>-hotfix.1-x64.exe`.
+reuse `apps/desktop/release/personal-magpie-<version>-hotfix.2-public-x64`.
+The unsigned installer is named `PI-Desktop-Personal-Magpie-Setup-<version>-hotfix.2-x64.exe`.
 The command does not publish, install or start the application. The installer
 keeps the upstream application ID and update feed. It does not launch the app
 after installation or delete user data on uninstall.

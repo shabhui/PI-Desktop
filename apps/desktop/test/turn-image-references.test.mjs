@@ -6,6 +6,41 @@ const name = "frame07_f_pass_03_test_00017_.png";
 const relative = "out/new folder/" + name;
 const attached = { kind: "image", name, ref: "attachments/" + "f".repeat(64), mimeType: "image/png" };
 const read = path => ({ role: "tool", toolName: "Read", toolStatus: "success", toolResult: { details: { path } } });
+const reply = content => ({ role: "assistant", status: "complete", content });
+
+test("a filename in an earlier reply uses the complete local destination later in that request", () => {
+  const full = "G:/Pictures/scene set/输出/" + name;
+  const lookup = createTurnImageLookup([], [], [], [
+    reply("Saved `" + name + "`."),
+    reply("![preview](<" + full + ">)\n\n[original](<" + full + ">)"),
+  ]);
+  assert.equal(lookup(name)?.ref, full);
+  assert.equal(lookup("other/" + name), undefined);
+  for (const source of ["[open](file:///G:/Pictures/scene%20set/输出/" + name + ")", "`" + full.replaceAll("/", "\\") + "`"]) {
+    assert.equal(createTurnImageLookup([], [], [], [reply(source)])(name)?.ref, full);
+  }
+});
+
+test("reply paths must be local, visible, complete, unambiguous and not from a code example", () => {
+  const local = reply("[saved](<G:/output/" + name + ">)");
+  for (const message of [
+    reply("![image](https://host.invalid/" + name + ")"), reply("![](../output/" + name + ")"),
+    reply("[image](<file://host/share/" + name + ">)"), reply("[image](<//host/share/" + name + ">)"),
+    reply("`\\root\\" + name + "`"), reply("`example\nfolder/" + name + "`"),
+    reply("```md\n" + local.content + "\n```"), reply("[" + name + "](other.png)"),
+    { ...local, status: "streaming" }, { ...local, role: "tool" }, { ...local, parentToolCallId: "child" },
+  ]) assert.equal(createTurnImageLookup([], [], [], [message])(name), undefined);
+  const other = reply("![](G:/other/" + name + ")");
+  assert.equal(createTurnImageLookup([], [], [], [local, other])(name), undefined);
+  assert.equal(createTurnImageLookup([read(relative)], [], [], [local])(name), undefined);
+});
+
+test("oversized reply sets never bind a file using a partial set of links", () => {
+  const chunk = reply("![preview](out/" + name + ")\n" + "text ".repeat(4000));
+  const replies = Array.from({ length: 5 }, () => ({ ...chunk }));
+  assert.equal(createTurnImageLookup([], [], [], replies)(name), undefined);
+  assert.equal(createTurnImageLookup([read(relative)], [], [], replies)(name)?.ref, relative);
+});
 
 test("a bare image name can bind a same-turn Read or successful generated file, never a partial suffix", () => {
   const lookup = createTurnImageLookup([

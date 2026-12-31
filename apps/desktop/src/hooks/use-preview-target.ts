@@ -2,7 +2,6 @@ import { useChatSessionCapability } from "./use-chat-session-capability";
 import { sessionAllows } from "../lib/remote-session-safety";
 import { useSlotSessionId } from "../plugins/renderer-slots/use-slots";
 import { useCallback } from "react";
-import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { useAppStore } from "../stores/app-store";
 import { api } from "../lib/api";
@@ -120,66 +119,6 @@ const ensureFileManagerView = createFileManagerLoader({
 // A newer click supersedes older work across distinct transcript components.
 let chatFileOpenGeneration = 0;
 
-function absoluteImageKey(path: string | null) {
-  if (!path) return;
-  const drive = /^[a-z]:[\\/]/i.test(path);
-  if (!drive && (!path.startsWith("/") || path.includes("\\"))) return;
-  const normalized = drive ? path.replaceAll("\\", "/").toLowerCase() : path;
-  const parts = normalized.slice(drive ? 3 : 1).split("/");
-  if (parts.some(part => !part || part === "." || part === ".." || /[:\0]/.test(part))) return;
-  return normalized;
-}
-
-function chooseOriginalImage(ref: string, sessionId: string, isCurrent: () => boolean, t: TFunction) {
-  const local = ref.replaceAll("\\", "/");
-  const name = local.split("/").at(-1);
-  if (!name || !/^.+\.(avif|bmp|gif|ico|jpe?g|png|svg|webp)$/i.test(name) ||
-      local.startsWith("//") || /[:\0]/.test(local.replace(/^[a-z]:\//i, ""))) return;
-  const allowed = () => {
-    const state = useAppStore.getState();
-    const session = state.sessions.find(item => item.id === sessionId);
-    return isCurrent() && !!session && !session.remoteWorkspace && !state.workspace?.remote &&
-      sessionAllows(session, "canUseLocalTools") && sessionAllows(session, "canReadWorkspace") &&
-      typeof window !== "undefined" && typeof window.piDesktop?.getDroppedFilePath === "function";
-  };
-  if (!allowed()) return;
-  const action = {
-    label: t("chat.chooseOriginalImage"),
-    run: () => {
-      if (!allowed()) return;
-      const input = document.createElement("input");
-      input.type = "file";
-      input.accept = "image/*";
-      input.addEventListener("change", async () => {
-        const file = input.files?.[0];
-        if (!file || !allowed()) return;
-        try {
-          const path = api.getDroppedFilePath(file);
-          const key = absoluteImageKey(path);
-          const sameName = (value: string) => key?.[1] === ":" ? value.toLowerCase() === name.toLowerCase() : value === name;
-          if (!path || !key || !sameName(file.name) || !sameName(key.slice(key.lastIndexOf("/") + 1)) ||
-              (file.type && !file.type.startsWith("image/"))) {
-            useAppStore.getState().showToast(t("chat.originalImageMismatch", { name }), { variant: "error", action });
-            return;
-          }
-          const { match, reason } = await api.fsResolveRef(path, sessionId);
-          if (!allowed()) return;
-          if (reason || match?.matchedBy !== "exact-absolute" || match.target === "directory" ||
-              absoluteImageKey(match.absolutePath) !== key) {
-            useAppStore.getState().showToast(t(reason ? "chat.fileRefRestricted" : "chat.fileRefMissing", { name }), { variant: "error" });
-            return;
-          }
-          useAppStore.getState().openFileInWorkPanel(match.absolutePath);
-        } catch {
-          if (allowed()) useAppStore.getState().showToast(t("chat.fileRefLookupFailed"), { variant: "error" });
-        }
-      }, { once: true });
-      input.click();
-    },
-  };
-  return action;
-}
-
 function useResolveChatFileRef() {
   const paneSessionId = useSlotSessionId();
   const { t } = useTranslation();
@@ -220,13 +159,10 @@ function useResolveChatFileRef() {
       const isolated = Boolean(session?.worktree);
       const match = result.match;
       if (!match) {
-        const action = !result.reason && isCurrent && ownerId && !options?.destination &&
-          options?.line === undefined && options?.column === undefined && !session?.remoteWorkspace && !state.workspace?.remote
-          ? chooseOriginalImage(raw, ownerId, isCurrent, t) : undefined;
         const key = result.reason === "outside-allowed-roots"
           ? "chat.fileRefRestricted"
-          : action ? "chat.imageRefMissing" : "chat.fileRefMissing";
-        showToast(t(key, { name: raw }), { variant: "error", ...(action ? { action } : {}) });
+          : "chat.fileRefMissing";
+        showToast(t(key, { name: raw }), { variant: "error" });
         return null;
       }
       if (match.root !== "workspace") {

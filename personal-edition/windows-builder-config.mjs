@@ -8,7 +8,7 @@ export function personalWindowsBuilderConfig(base) {
 }
 
 export function publicWindowsBuilderOverrides({ build, version }, electronDist, electronVersion) {
-  const releaseSuffix = "hotfix.1";
+  const releaseSuffix = "hotfix.2";
   return windowsBuilderConfig({
     afterPack: build.afterPack,
     directories: { output: `release/personal-magpie-${version}-${releaseSuffix}-public-x64` },

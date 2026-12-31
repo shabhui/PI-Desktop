@@ -28,6 +28,8 @@ const FS_SEARCH_MAX_RESULTS = 50;
 /** `fuzzyMatchPath` lowercases the query once per entry. */
 const FS_SEARCH_MAX_QUERY = 256;
 const SEARCH_WALK_TIMEOUT_MS = 2000;
+const CHAT_WALK_TIMEOUT_MS = 12_000;
+const CHAT_WALK_CONCURRENCY = 8;
 const CACHE_TTL_MS = 15_000;
 const GIT_TIMEOUT_MS = 4000;
 const MAX_GIT_BUFFER = 32 * 1024 * 1024;
@@ -41,6 +43,7 @@ type CacheSlot = {
   /** The listing came from the snapshot-sized walk, so a query may deepen it. */
   walked: boolean;
   deeper?: Promise<Listing>;
+  chatFiles?: Promise<Map<string, FsIndexEntry[]> | null>;
 };
 const cache = new Map<string, CacheSlot>();
 
@@ -103,27 +106,23 @@ async function walkFiles(
   root: string,
   budget: number,
   deadline = Number.POSITIVE_INFINITY,
+  concurrency = 1,
 ): Promise<{ files: string[]; dirs: string[]; exhausted: boolean }> {
   const files: string[] = [];
   const dirs: string[] = [];
   let exhausted = false;
   const queue: string[] = [""];
-  for (let next = 0; next < queue.length; next += 1) {
-    if (Date.now() > deadline) {
-      exhausted = true;
-      break;
-    }
-    const rel = queue[next]!;
+  async function visit(rel: string) {
     let directory;
     try {
       directory = await opendir(join(root, rel), { bufferSize: 128 });
     } catch {
-      continue;
+      return;
     }
     for await (const dirent of directory) {
-      if (Date.now() > deadline || files.length + dirs.length >= budget) {
+      if (exhausted || Date.now() > deadline || files.length + dirs.length >= budget) {
         exhausted = true;
-        return { files, dirs, exhausted };
+        return;
       }
       if (isIgnoredName(dirent.name)) continue;
       const childRel = rel ? `${rel}/${dirent.name}` : dirent.name;
@@ -135,6 +134,16 @@ async function walkFiles(
         files.push(childRel);
       }
     }
+  }
+  let next = 0;
+  while (!exhausted && next < queue.length) {
+    if (Date.now() > deadline) {
+      exhausted = true;
+      break;
+    }
+    const batch = queue.slice(next, next + concurrency);
+    next += batch.length;
+    await Promise.all(batch.map(visit));
   }
   return { files, dirs, exhausted };
 }
@@ -227,9 +236,28 @@ export async function getWorkspaceFileIndex(root: string): Promise<FsIndexResult
   return (await slotFor(root)).index;
 }
 
-/** Search and chat references need the listing beyond the composer's snapshot. */
-export async function getWorkspaceFileListing(root: string): Promise<Listing> {
+async function indexChatFiles(root: string) {
+  const result = await walkFiles(root, FS_SEARCH_MAX_ENTRIES, Date.now() + CHAT_WALK_TIMEOUT_MS, CHAT_WALK_CONCURRENCY);
+  if (result.exhausted) return null;
+  const groups = new Map<string, FsIndexEntry[]>();
+  for (let index = 0; index < result.files.length; index++) {
+    if (index && index % 4096 === 0) await new Promise<void>(resolve => setImmediate(resolve));
+    const path = result.files[index]!;
+    const name = path.slice(path.lastIndexOf("/") + 1).toLowerCase();
+    const entry: FsIndexEntry = { path, kind: "file" };
+    const group = groups.get(name);
+    if (group) group.push(entry);
+    else groups.set(name, [entry]);
+  }
+  return groups;
+}
+
+export async function getWorkspaceFileListing(root: string, fileName?: string): Promise<Listing> {
   const slot = await slotFor(root);
+  if (fileName && slot.walked && !slot.listing.complete) {
+    const groups = await (slot.chatFiles ??= indexChatFiles(root));
+    return { entries: groups?.get(fileName.toLowerCase()) ?? [], complete: groups !== null };
+  }
   return slot.walked && !slot.listing.complete
     ? (slot.deeper ??= walkListing(
         root,
