@@ -10,6 +10,7 @@ type CoordinatorDeps = {
   getHost: () => DeliveryClient | null;
   start: (sessionId: string, origin: TrustedBackgroundContinuation) => Promise<unknown>;
   isQuitting: () => boolean;
+  isSessionBusy?: (sessionId: string) => boolean;
   log: (message: string, error: unknown) => void;
   onChanged?: (sessionId: string, rows: SubagentLiveSummary[]) => void;
   acquireSessionOperation?: (sessionId: string) => Promise<() => void>;
@@ -40,6 +41,8 @@ export function createSubagentContinuationCoordinator(deps: CoordinatorDeps & {
   let running = false, disposed = false;
   // Invalidates a pending list/claim even when the session had no batch yet.
   const fences = new Map<string, number>();
+  const joinedDuringDrain = new Set<string>();
+  const joinedWhileDispatching = new WeakMap<ReportBatch, Set<string>>();
   let revision = 0;
   function schedule(delay: number) {
     if (disposed || deps.isQuitting()) return;
@@ -63,6 +66,37 @@ export function createSubagentContinuationCoordinator(deps: CoordinatorDeps & {
       batches.delete(batch.key);
     }
     recovery.cancel(sessionId, ids);
+  }
+  async function requeue(batch: ReportBatch, deliveries: SubagentDeliveryItem[]) {
+    if (batch.source !== deps.getSidecar()) return;
+    try {
+      const result = await batch.source.call<{ ok?: boolean }>("agent.requeueSubagentDeliveries", { sessionId: batch.sessionId, deliveries });
+      if (result?.ok === false) deps.log("Subagent requeue rejected; awaiting lease", batch.sessionId);
+    } catch (cause) { deps.log("Subagent requeue failed; awaiting lease", cause); }
+  }
+  function retireJoined(batch: ReportBatch, ids: Set<string>) {
+    batch.cancelled = true;
+    batches.delete(batch.key);
+    const unread = batch.deliveries.filter(item => !ids.has(item.delegationId));
+    if (unread.length) void requeue(batch, unread).then(wake);
+    else deps.onSessionSettledWithoutStart?.(batch.sessionId);
+  }
+  function lifecycle(owner: DeliveryClient, payload: unknown) {
+    if (disposed) return;
+    const joined = recovery.lifecycle(owner, payload);
+    if (!joined) return;
+    const { sessionId } = joined;
+    const ids = new Set(joined.ids);
+    if (running) for (const id of ids) joinedDuringDrain.add(recovery.key(sessionId, id));
+    for (const batch of batches.values()) {
+      if (batch.sessionId !== sessionId || batch.source !== owner || batch.recovered ||
+          batch.acceptedTurnId || pendingAcks.has(batch) || !batch.ids.some(id => ids.has(id))) continue;
+      if (batch.dispatch) {
+        const deferred = joinedWhileDispatching.get(batch) ?? new Set<string>();
+        for (const id of ids) deferred.add(id);
+        joinedWhileDispatching.set(batch, deferred);
+      } else retireJoined(batch, ids);
+    }
   }
   async function acknowledge(batch: ReportBatch) {
     const remaining = pendingAcks.get(batch) ?? new Set(batch.ids);
@@ -122,6 +156,8 @@ export function createSubagentContinuationCoordinator(deps: CoordinatorDeps & {
         return;
       }
       batch.dispatch = undefined;
+      const joined = joinedWhileDispatching.get(batch);
+      if (joined) return retireJoined(batch, joined);
       const busy = code === "AGENT_BUSY";
       if (!busy && batch.deliveryRetries >= 5) {
         batch.rejected = typeof code === "string" ? code : "DELIVERY_RETRY_EXHAUSTED";
@@ -134,12 +170,7 @@ export function createSubagentContinuationCoordinator(deps: CoordinatorDeps & {
       }
       const delay = busy ? 1000 : backoff(batch.deliveryRetries++);
       batch.retryAt = Date.now() + delay;
-      if (batch.source === deps.getSidecar()) {
-        try {
-          const result = await batch.source.call<{ ok?: boolean }>("agent.requeueSubagentDeliveries", { sessionId, deliveries });
-          if (result?.ok === false) deps.log("Subagent requeue rejected; awaiting lease", code);
-        } catch (cause) { deps.log("Subagent requeue failed; awaiting lease", cause); }
-      }
+      await requeue(batch, deliveries);
       schedule(delay);
       return;
     }
@@ -183,6 +214,7 @@ export function createSubagentContinuationCoordinator(deps: CoordinatorDeps & {
         if (!valid(sessionId)) continue;
         const fresh = ids.filter(id => !reserved.has(recovery.key(sessionId, id)));
         if (!fresh.length) continue;
+        if (deps.isSessionBusy?.(sessionId)) { schedule(1000); continue; }
         const { deliveries } = await sidecar.call<{ deliveries: SubagentDeliveryItem[] }>("agent.claimSubagentDeliveries", { sessionId, ids: fresh });
         if (!valid(sessionId) || !deliveries.length) continue;
         const groups = new Map<string | undefined, SubagentDeliveryItem[]>();
@@ -193,9 +225,11 @@ export function createSubagentContinuationCoordinator(deps: CoordinatorDeps & {
         }
         for (const group of groups.values()) {
           if (!valid(sessionId)) break;
-          const batch = newBatch(sessionId, sidecar, group);
+          const unread = group.filter(item => !joinedDuringDrain.has(recovery.key(sessionId, item.delegationId)));
+          if (!unread.length) continue;
+          const batch = newBatch(sessionId, sidecar, unread);
           batches.set(batch.key, batch);
-          deps.onSettledNotify?.(sessionId, group);
+          deps.onSettledNotify?.(sessionId, unread);
           await dispatch(batch, host, sidecar);
         }
       }
@@ -204,6 +238,7 @@ export function createSubagentContinuationCoordinator(deps: CoordinatorDeps & {
         if (!valid(sessionId) || !current(batch) || batch.dispatch || pendingAcks.has(batch)) continue;
         const delay = batch.retryAt - Date.now();
         if (delay > 0) { schedule(delay); continue; }
+        if (deps.isSessionBusy?.(sessionId)) { schedule(1000); continue; }
         if (!batch.recovered) {
           if (batch.source !== sidecar || !ids.every(id => pending.get(sessionId)?.has(id))) continue;
           const { deliveries } = await sidecar.call<{ deliveries: SubagentDeliveryItem[] }>("agent.claimSubagentDeliveries", { sessionId, ids });
@@ -221,6 +256,7 @@ export function createSubagentContinuationCoordinator(deps: CoordinatorDeps & {
     } finally {
       running = false;
       fences.clear();
+      joinedDuringDrain.clear();
       const at = next;
       next = Infinity;
       if (Number.isFinite(at)) schedule(at - Date.now());
@@ -255,7 +291,7 @@ export function createSubagentContinuationCoordinator(deps: CoordinatorDeps & {
     wake();
   }
   return {
-    wake, cancel, exited, lifecycle: recovery.lifecycle, status: recovery.status, list: recovery.list,
+    wake, cancel, exited, lifecycle, status: recovery.status, list: recovery.list,
     observe(sidecar: DeliveryClient, event: AgentEventEnvelope) {
       for (const batch of batches.values()) if (observePromptReceipt(batch, sidecar, event)) wake();
     },

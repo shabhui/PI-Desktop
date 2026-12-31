@@ -12863,7 +12863,8 @@ describe("DesktopAgentRuntime subagents", () => {
 
   it("TaskWait joins the first N distinct ids and leaves later completions for automatic delivery", async () => {
     const { SubagentScheduler } = await import("./subagent-scheduler.js");
-    const subagentScheduler = new SubagentScheduler<DelegationRecord>();
+    const onLifecycle = vi.fn();
+    const subagentScheduler = new SubagentScheduler<DelegationRecord>({ onLifecycle });
     const runtime = createRuntime({ subagents: [explorer], subagentScheduler });
     subagentRuns.instances.length = 0;
     subagentRuns.deferred = true;
@@ -12884,6 +12885,9 @@ describe("DesktopAgentRuntime subagents", () => {
       ] });
       subagentScheduler.requeueDeliveries("session-1", claimed);
       expect(subagentScheduler.outstandingDeliveryCount("session-1")).toBe(0);
+      expect(onLifecycle.mock.calls.map(([event]) => event).filter(event => event.phase === "joined")).toEqual([
+        { sessionId: "session-1", phase: "joined", ids: [a, b] },
+      ]);
       const timed = await wait.execute("timeout", { mode: "all", timeoutSeconds: 1 });
       expect(timed.details).toMatchObject({ status: "timeout", delegations: [{ delegationId: c, status: "running" }] });
       finish("third");

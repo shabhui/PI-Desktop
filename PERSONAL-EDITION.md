@@ -1,4 +1,4 @@
-# PI-Desktop 0.26.0-beta.1 — Personal edition (Windows x64)
+# PI-Desktop 0.26.0-beta.1 — Personal edition, Hotfix 1 (Windows x64)
 
 This unofficial build is based on [PI-Desktop at ba146ffe2](https://github.com/vastsa/PI-Desktop/commit/ba146ffe25c20c99480d543b361f830b6eb3f6a8).
 It includes the upstream queue and compaction fixes, updated model data,
@@ -6,12 +6,25 @@ shared session catalog and remote client updates. Local pause/resume,
 TaskWait, explicit delegate authorization, configurable concurrency and
 Magpie routing remain available.
 
-The [Windows x64 installer](https://github.com/shabhui/PI-Desktop/releases/tag/personal-v0.26.0-beta.1-20261213)
+The [Windows x64 installer](https://github.com/shabhui/PI-Desktop/releases/tag/personal-v0.26.0-beta.1-20261213-hotfix.1)
 is unsigned. Close PI-Desktop and back up its data before upgrading. This
 build shares the upstream application ID, data location and update feed;
 installing an official update can replace the personal features. It does
 not load a machine-specific proxy bootstrap. See the [build instructions](personal-edition/README.md)
 to reproduce the installer from source.
+
+## Hotfix 1
+
+Use the installer ending in `-hotfix.1-x64.exe`. The app still displays
+`0.26.0-beta.1` and uses the same profile as the previous personal build.
+
+- A report already read by TaskWait no longer leaves the conversation
+  processing indefinitely. Stop rechecks a background-only wait. If work
+  really is pending, use **Stop all** to cancel it and suppress delivery.
+- An image referenced by name alone can use a unique path or attachment
+  from the same turn. Local links preserve spaces and Windows separators.
+  If no file matches, click **Choose original image…** and select the
+  same-named image for a one-time preview. File access rules still apply.
 
 ## Using the new controls
 

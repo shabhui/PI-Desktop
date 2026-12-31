@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Conversations no longer stay busy because TaskWait already consumed a
+  pending subagent report. Stop checks background-only waits and explains
+  when Stop all is needed. Late idle updates cannot clear a newer turn.
+- Chat image links preserve relative paths with spaces and underscores.
+  A bare image name can resolve to a unique same-turn file or attachment.
+  If no local match exists, choose the same-named original to preview it.
 - Branching a long conversation prepares the copy in the background, returns
   a paged view and fills in large search indexes after the branch opens.
   Repeated Stop and branch requests no longer duplicate work. Stopping an

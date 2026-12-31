@@ -407,8 +407,11 @@ function StopAllButton({
   const runningBash = useLiveSubagentsStore((state) =>
     sessionId ? (state.runningBashBySession[sessionId] ?? 0) : 0,
   );
-  const backgroundCount = runningSubagents + runningBash;
-  if (backgroundCount === 0) return null;
+  const waitingForResults = useAppStore((state) => Boolean(
+    sessionId && state.runningSessions[sessionId] && state.requestTurnIds?.[sessionId]?.length &&
+    !state.agentStatuses?.[sessionId]?.currentTurnId,
+  ));
+  if (!waitingForResults && runningSubagents + runningBash === 0) return null;
 
   return (
     <TooltipButton

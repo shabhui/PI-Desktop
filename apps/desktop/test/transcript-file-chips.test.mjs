@@ -64,10 +64,10 @@ test("a file chip is routed by where the reference resolved, never optimisticall
   assert.match(hook, /createFileManagerLoader/);
   // The resolver may now be handed the caller's options (issue #2113 adds
   // allowDirectory), but resolution still precedes any file-manager load.
-  const resolvedRefIndex = hook.indexOf("const resolved = await resolveRef(path, baseDir, options)");
+  const resolvedRefIndex = hook.indexOf("const resolved = await resolveRef(path, baseDir, options, isCurrent)");
   const livePluginViewIndex = hook.indexOf("ensureFileManagerView(workspacePath)", resolvedRefIndex);
   assert.ok(
-    livePluginViewIndex > resolvedRefIndex,
+    resolvedRefIndex >= 0 && livePluginViewIndex > resolvedRefIndex,
     "actively ensure the bundled file view after async path resolution",
   );
   assert.match(hook, /listViews: api\.listPluginViews/);

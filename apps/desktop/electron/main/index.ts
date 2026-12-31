@@ -737,7 +737,7 @@ const onBackgroundWorkDrained = (sessionId: string) => {
   void modeServices.runs.resumeIfDeferred(sessionId);
 };
 const continuationServices = createAsyncContinuationServices({
-  getHost, getSidecar, acquireSessionOperation,
+  getHost, getSidecar, acquireSessionOperation, isSessionBusy,
   onRecoveredTask: (sessionId, message) => sendToRenderer(IPC.event.agentMessage, { sessionId, turnId: message.turnId, ts: Date.now(), event: { type: "message_end", message } }),
   onChanged: (sessionId, subagents) => sendToRenderer(IPC.event.subagentsChanged, { sessionId, subagents }),
   start: async (sessionId, origin) => mainState.agentHostBridge

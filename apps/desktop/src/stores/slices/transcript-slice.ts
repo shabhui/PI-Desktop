@@ -474,7 +474,10 @@ export function createTranscriptSlice({
       }
       const submittedDraft = runtime.submittedComposerDrafts.get(sessionId);
       const owner = stateBeforeAbort.messages.findLast((message) => message.role === "user");
-      const stopKey = JSON.stringify([sessionId, abortScope, owner?.id]);
+      const activeTurnId = stateBeforeAbort.agentStatuses?.[sessionId]?.currentTurnId;
+      const requestTurnIds = stateBeforeAbort.requestTurnIds?.[sessionId];
+      const waiting = !!requestTurnIds?.length && !activeTurnId && stateBeforeAbort.runningSessions[sessionId];
+      const stopKey = JSON.stringify([sessionId, abortScope, owner?.id, activeTurnId, requestTurnIds?.at(-1)]);
       return runTranscriptActionOnce(pendingStops, stopKey, async () => {
         const pendingUserMessageId = stateBeforeAbort.messages.findLast((message, index) =>
           message.role === "user" && index >= (submittedDraft?.messageCountBeforeSend ?? 0),
@@ -486,7 +489,7 @@ export function createTranscriptSlice({
         };
         const stoppedAtMs = Date.now();
         let createdAbortResolution: Promise<boolean> | undefined;
-        if (submittedDraft && !submittedDraft.abortResolution) {
+        if (!waiting && submittedDraft && !submittedDraft.abortResolution) {
           createdAbortResolution = new Promise<boolean>((resolve) => {
             submittedDraft.resolveAbort = resolve;
           });
@@ -495,7 +498,7 @@ export function createTranscriptSlice({
         const pendingForSession = sessionPermissions(
           stateBeforeAbort.pendingPermissions,
           sessionId,
-        ).filter((permission) => abortScope === "all" || !permission.parentToolCallId);
+        ).filter((permission) => abortScope === "all" || (!waiting && !permission.parentToolCallId));
         const [abortResult, ...denials] = await Promise.allSettled([
           api.abort(sessionId, { scope: abortScope }),
           ...pendingForSession.map((permission) =>
@@ -505,15 +508,15 @@ export function createTranscriptSlice({
             }),
           ),
         ]);
-        if (abortResult.status === "rejected") {
-          // The turn is still running: keep its rows, running state and the
-          // submitted draft so Stop can be retried. Only a waiter this call
-          // created is released, so a submission awaiting it does not hang.
+        const rechecked = abortScope === "turn" && abortResult.status === "fulfilled" && abortResult.value?.aborted === false;
+        if (abortResult.status === "rejected" || rechecked) {
           if (createdAbortResolution && submittedDraft?.abortResolution === createdAbortResolution) {
             submittedDraft.resolveAbort?.(false);
             delete submittedDraft.abortResolution;
             delete submittedDraft.resolveAbort;
           }
+        }
+        if (abortResult.status === "rejected") {
           // A denial the Host accepted (or a request it no longer holds) is
           // settled even though the abort failed; its card must not linger.
           const settled = pendingForSession.filter((_, index) => {
@@ -532,6 +535,31 @@ export function createTranscriptSlice({
           }
           throw abortResult.reason;
         }
+        const rowsFor = (current: AppState) => current.activeSessionId === sessionId
+          ? current.messages
+          : runtime.sessionTranscriptCache.get(sessionId) ?? current.retainedTranscripts[sessionId] ?? stateBeforeAbort.messages;
+        const requestPending = abortScope === "turn" && abortResult.value?.requestPending === true;
+        if (waiting || rechecked || requestPending) {
+          const current = get();
+          const currentRequest = current.requestTurnIds?.[sessionId];
+          const sameRequest = waiting ? currentRequest === requestTurnIds : currentRequest?.at(-1) === activeTurnId;
+          const stillWaiting = sameRequest && current.runningSessions[sessionId] && currentRequest?.length &&
+            !current.agentStatuses?.[sessionId]?.currentTurnId && !superseded(rowsFor(current));
+          if (requestPending && stillWaiting && current.activeSessionId === sessionId) {
+            current.showToast(i18n.t("chat.waitingForBackgroundResults"), { variant: "info", sessionId });
+          }
+          if (waiting || rechecked) {
+            if (!stillWaiting || requestPending || abortResult.value?.ok === false) return;
+            set({
+              runningSessions: { ...current.runningSessions, [sessionId]: false },
+              requestTurnIds: withoutRecordKey(current.requestTurnIds, sessionId),
+              ...(current.activeSessionId === sessionId ? { isRunning: false } : {}),
+              ...(abortScope === "all" ? { pendingPermissions: clearSessionPermissions(current.pendingPermissions, sessionId) } : {}),
+            });
+            void flushPendingSessionConfiguration(sessionId);
+            return;
+          }
+        }
         set((current) => ({
           pendingPermissions:
             abortScope === "all"
@@ -543,15 +571,11 @@ export function createTranscriptSlice({
                 ),
         }));
         const state = get();
-        if (abortScope === "turn" && abortResult.value && typeof abortResult.value === "object" &&
-            "requestPending" in abortResult.value && abortResult.value.requestPending === true) {
+        if (requestPending) {
           submittedDraft?.resolveAbort?.(false);
           if (runtime.submittedComposerDrafts.get(sessionId) === submittedDraft) runtime.submittedComposerDrafts.delete(sessionId);
           return;
         }
-        const rowsFor = (current: AppState) => current.activeSessionId === sessionId
-          ? current.messages
-          : runtime.sessionTranscriptCache.get(sessionId) ?? current.retainedTranscripts[sessionId] ?? stateBeforeAbort.messages;
         if (superseded(rowsFor(state))) {
           submittedDraft?.resolveAbort?.(false);
           return;

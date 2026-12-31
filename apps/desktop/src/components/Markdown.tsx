@@ -78,7 +78,7 @@ import { useTranscriptImageButton } from "../features/chat/transcript/transcript
 import { copyMarkdownImage, downloadMarkdownImage } from "./markdown-image-actions";
 import { markdownImageFileTarget, remarkLocalImagePaths } from "../lib/markdown-image-paths";
 import { remarkNormalizeWrappedMarkdownLinkDestinations } from "../lib/markdown-link-destinations";
-import { useOpenChatFileRef } from "../hooks/use-preview-target";
+import { useMarkdownFileReference } from "../hooks/use-markdown-file-reference";
 import { directionAttr } from "../lib/text-direction";
 import {
   useChatFileMenuItems,
@@ -542,13 +542,14 @@ function InlineCode({
   const localToolsAllowed = useChatSessionCapability("canUseLocalTools");
   const root = useAppStore((s) => localToolsAllowed ? s.workspace?.path : undefined);
   const baseDir = useContext(MarkdownBaseDirContext);
-  const openFileRef = useOpenChatFileRef();
   const openFileMenu = useContext(MarkdownFileMenuContext);
   const inLinkLabel = useContext(MarkdownLinkLabelContext);
-  const text = typeof children === "string" ? children : null;
+  const raw = typeof children === "string" ? children : null;
+  const { openFileRef, attachmentRef } = useMarkdownFileReference(inLinkLabel ? null : raw, baseDir, true);
+  const text = attachmentRef?.ref ?? raw;
   const target =
-    !inLinkLabel && text && !className && !text.includes("\n")
-      ? resolvePreviewTarget(text, root, baseDir)
+    !inLinkLabel && raw && !className && !raw.includes("\n")
+      ? resolvePreviewTarget(raw, root, baseDir)
       : null;
   const fileTitle = usePreviewTitle("file");
   const urlTitle = usePreviewTitle("url");
@@ -595,7 +596,7 @@ function Anchor({
   const localToolsAllowed = useChatSessionCapability("canUseLocalTools");
   const root = useAppStore((s) => localToolsAllowed ? s.workspace?.path : undefined);
   const baseDir = useContext(MarkdownBaseDirContext);
-  const openFileRef = useOpenChatFileRef();
+  const { openFileRef, attachmentRef } = useMarkdownFileReference(href, baseDir);
   const openFileMenu = useContext(MarkdownFileMenuContext);
   const openUrl = useAppStore((s) => s.openUrlInWorkPanel);
   const showToast = useAppStore((s) => s.showToast);
@@ -637,7 +638,7 @@ function Anchor({
         action on the file's folder. `./` and `../` resolve against the markdown
         file on screen, which is the base this row already holds.
       */
-      const ref = markdownLinkFileTarget(href, root, baseDir)?.path;
+      const ref = attachmentRef?.ref ?? markdownLinkFileTarget(href, root, baseDir)?.path;
       if (!ref || !openFileMenu) return;
       openFileMenu(event, { path: ref, baseDir });
       return;
@@ -695,6 +696,7 @@ function Anchor({
       <a
         {...rest}
         href={localToolsAllowed ? href : undefined}
+        title={attachmentRef?.ref ?? rest.title}
         onClick={onClick}
         onContextMenu={onContextMenu}
         target="_blank"
@@ -724,25 +726,27 @@ function MarkdownImage({
   const localToolsAllowed = useChatSessionCapability("canUseLocalTools");
   const root = useAppStore((s) => localToolsAllowed ? s.workspace?.path : undefined);
   const baseDir = useContext(MarkdownBaseDirContext);
-  const openFileRef = useOpenChatFileRef();
   const openFileMenu = useContext(MarkdownFileMenuContext);
   const fileTitle = usePreviewTitle("file");
   const urlTitle = usePreviewTitle("url");
   const source = typeof src === "string" ? src : "";
   const isRemote = /^https?:/i.test(source);
-  const localRef = isRemote ? null : markdownImageFileTarget(source, root, baseDir);
+  const { openFileRef, attachmentRef } = useMarkdownFileReference(isRemote ? null : source, baseDir);
+  const localRef = isRemote ? null : attachmentRef?.ref ?? markdownImageFileTarget(source, root, baseDir);
+  const inLinkLabel = useContext(MarkdownLinkLabelContext);
   const imageRef = useRef<HTMLElement | null>(null);
-  // Always run the hook before any branch so hook order stays stable when a
-  // streaming src flips between remote and local. Remote images pass null.
-  const dataUrl = useReferencedImageDataUrl(isRemote ? null : localRef, undefined, {
-    targetRef: imageRef,
-  });
+  const dataUrl = useReferencedImageDataUrl(localRef, attachmentRef?.mimeType, { targetRef: imageRef });
 
   const { t } = useTranslation();
+  const openDirect = () => {
+    if (inLinkLabel) return;
+    if (isRemote) openHttpUrl(source);
+    else if (localRef) openFileRef(localRef, baseDir);
+  };
   const viewerTrigger = useTranscriptImageButton(isRemote
     ? localToolsAllowed ? { kind: "url", url: source, alt } : null
-    : dataUrl && localRef ? { kind: "file", path: localRef, baseDir, alt } : null,
-  () => (isRemote ? openHttpUrl(source) : localRef && openFileRef(localRef, baseDir)));
+    : dataUrl && localRef ? { kind: "file", path: localRef, baseDir, alt, name: attachmentRef?.name, mimeType: attachmentRef?.mimeType } : null,
+  openDirect);
   const setImageRef = useCallback((element: HTMLElement | null) => {
     imageRef.current = element;
   }, []);
@@ -769,7 +773,7 @@ function MarkdownImage({
         id: "download-image",
         label: t("settings.downloadImage"),
         icon: <IconDownload size={14} />,
-        onSelect: () => downloadMarkdownImage(dataUrl, localRef ?? source),
+        onSelect: () => downloadMarkdownImage(dataUrl, attachmentRef?.name ?? localRef ?? source),
       }]
     : [];
   const onLocalContextMenu =
@@ -777,52 +781,44 @@ function MarkdownImage({
       ? (event: React.MouseEvent<HTMLElement>) =>
           openFileMenu(event, fileTarget, copyItems)
       : undefined;
+  const imageProps = { ...rest, alt: alt ?? "", ...viewerTrigger, ref: setViewerImageRef };
   if (isRemote) {
-    return (
-      <img
-        {...rest}
-        src={source}
-        alt={alt ?? ""}
-        className="chat-image-remote"
-        title={urlTitle}
-        {...viewerTrigger}
-        ref={setViewerImageRef}
-      />
-    );
+    return <img {...imageProps} src={source} className="chat-image-remote" title={viewerTrigger.title ?? urlTitle} />;
   }
   if (dataUrl) {
     const decoded = localRef ?? source;
     const rel = toWorkspaceRel(decoded, root, baseDir);
     return (
       <img
-        {...rest}
+        {...imageProps}
         src={dataUrl}
-        alt={alt ?? ""}
         className="chat-image-local"
-        title={rel ? fileTitle : decoded}
-        {...viewerTrigger}
-        ref={setViewerImageRef}
+        title={viewerTrigger.title ?? (rel ? fileTitle : decoded)}
         onContextMenu={onLocalContextMenu}
       />
     );
   }
   if (localRef) {
+    const label = alt || attachmentRef?.name || localRef.split(/[\\/]/).pop();
+    const contents = <><IconImage size={14} aria-hidden /><span>{label}</span></>;
+    if (inLinkLabel) {
+      return <span ref={setImageRef} className="chat-image-chip" {...sourcePositionProps(rest)}>{contents}</span>;
+    }
     return (
       <button
         ref={setImageRef}
         type="button"
         className="chat-image-chip"
         {...sourcePositionProps(rest)}
-        title={fileTitle}
-        onClick={() => openFileRef(localRef, baseDir)}
+        title={attachmentRef?.ref ?? fileTitle}
+        onClick={openDirect}
         onContextMenu={onLocalContextMenu}
       >
-        <IconImage size={14} aria-hidden />
-        <span>{alt || localRef.split(/[\\/]/).pop()}</span>
+        {contents}
       </button>
     );
   }
-  return <img {...rest} ref={setViewerImageRef} src={source} alt={alt ?? ""} />;
+  return <img {...imageProps} src={source} />;
 }
 
 function Table({

@@ -164,8 +164,13 @@ test("the public installer patches the parser without wrapping the runtime or lo
   assert.equal(config.npmRebuild, false);
   assert.equal(config.electronDist, "local-electron");
   assert.equal(config.electronVersion, "43.6.0");
-  assert.equal(config.directories.output, `release/personal-magpie-${manifest.version}-public-x64`);
-  assert.equal(config.nsis.artifactName, "PI-Desktop-Personal-Magpie-Setup-${version}-x64.${ext}");
+  assert.equal(config.directories.output, `release/personal-magpie-${manifest.version}-hotfix.1-public-x64`);
+  assert.equal(config.nsis.artifactName, "PI-Desktop-Personal-Magpie-Setup-${version}-hotfix.1-x64.${ext}");
+  assert.equal(config.appId, undefined);
+  assert.equal(config.productName, undefined);
+  assert.equal(config.win.executableName, undefined);
+  assert.equal(config.nsis.guid, undefined);
+  assert.equal(config.nsis.perMachine, undefined);
   assert.equal(config.nsis.runAfterFinish, false);
   assert.equal(config.nsis.deleteAppDataOnUninstall, false);
   assert.equal(config.extraMetadata, undefined);

@@ -8,14 +8,15 @@ export function personalWindowsBuilderConfig(base) {
 }
 
 export function publicWindowsBuilderOverrides({ build, version }, electronDist, electronVersion) {
+  const releaseSuffix = "hotfix.1";
   return windowsBuilderConfig({
     afterPack: build.afterPack,
-    directories: { output: `release/personal-magpie-${version}-public-x64` },
+    directories: { output: `release/personal-magpie-${version}-${releaseSuffix}-public-x64` },
     electronDist,
     electronVersion,
     npmRebuild: false,
     win: { signExecutable: false },
-    nsis: { artifactName: "PI-Desktop-Personal-Magpie-Setup-${version}-x64.${ext}" },
+    nsis: { artifactName: `PI-Desktop-Personal-Magpie-Setup-\${version}-${releaseSuffix}-x64.\${ext}` },
   }, patchUnwrappedRuntime);
 }
 

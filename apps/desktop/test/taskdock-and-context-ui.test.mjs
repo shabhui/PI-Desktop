@@ -232,6 +232,8 @@ function resetStores() {
     transcriptViews: {},
     sessionTodos: {},
     runningSessions: {},
+    requestTurnIds: {},
+    agentStatuses: {},
     workPanelOpen: false,
     activeWorkPanelTabId: null,
   });
@@ -1115,7 +1117,7 @@ describe("SubagentTranscriptTab cross-turn running & ComposerToolbar StopAllButt
     assert.doesNotMatch(completedHtml, /class="stop-btn"/);
   });
 
-  test("ComposerToolbar renders StopAllButton strictly when running subagents or background Bash > 0", () => {
+  test("ComposerToolbar renders StopAllButton for background work or a waiting request in this session", () => {
     const renderToolbar = (overrides = {}) =>
       renderWithLocale(
         createElement(modules.ComposerToolbar, {
@@ -1132,6 +1134,25 @@ describe("SubagentTranscriptTab cross-turn running & ComposerToolbar StopAllButt
     resetStores();
     assert.doesNotMatch(renderToolbar({ runActive: false }), /composer-stop-all-btn/);
     assert.doesNotMatch(renderToolbar({ runActive: true }), /composer-stop-all-btn/);
+
+    Object.assign(modules.useAppStore.getInitialState(), {
+      runningSessions: { [SESSION_ID]: true },
+      requestTurnIds: { [SESSION_ID]: ["source"] },
+    });
+    const waiting = renderToolbar({ runActive: true, hasDraftContent: false, stopAllowed: true });
+    assert.match(waiting, /class="composer-stop-all-btn"/);
+    assert.match(waiting, /class="stop-btn"/);
+    assert.doesNotMatch(renderToolbar({ workSessionId: "other" }), /composer-stop-all-btn/);
+    Object.assign(modules.useAppStore.getInitialState(), {
+      agentStatuses: { [SESSION_ID]: { currentTurnId: "successor" } },
+    });
+    assert.doesNotMatch(renderToolbar({ runActive: true }), /composer-stop-all-btn/);
+    Object.assign(modules.useAppStore.getInitialState(), {
+      runningSessions: { [SESSION_ID]: false },
+      agentStatuses: {},
+    });
+    assert.doesNotMatch(renderToolbar({ runActive: false }), /composer-stop-all-btn/);
+    resetStores();
 
     // 2. Only completed/failed subagents -> no Stop all button
     Object.assign(modules.useLiveSubagentsStore.getInitialState(), {
@@ -1462,6 +1483,8 @@ window.piDesktop = {
         return { ok: true, data: { subagents: mockSubagents, pendingDeliveryCount: 0 } };
       case IPC.invoke.agentStopSubagents:
         return { ok: true, data: { pending: [] } };
+      case IPC.invoke.agentAbort:
+        return { ok: true, data: { ok: true } };
       default:
         return { ok: true, data: {} };
     }
@@ -1562,9 +1585,9 @@ function Harness({ i18n, toolbarState }) {
           runActive={toolbarState.runActive}
           hasDraftContent={false}
           stopAllowed={toolbarState.stopAllowed}
-          abort={async (scope) => {
+          abort={toolbarState.abort ?? (async (scope) => {
             abortCalls.push(scope ?? "default");
-          }}
+          })}
           submit={idle}
           workSessionId={SESSION_ID}
         />
@@ -1788,6 +1811,24 @@ window.runProbe = async () => {
     useLiveSubagentsStore.getState().setSessionRunningBash(SESSION_ID, 0);
   });
   check(!stopAllBtn(), "Stop all hides once both running subagents and running Bash reach 0");
+
+  toolbarState.abort = useAppStore.getState().abort;
+  rerender();
+  flushSync(() => useAppStore.setState({
+    isRunning: true,
+    runningSessions: { [SESSION_ID]: true },
+    requestTurnIds: { [SESSION_ID]: ["source"] },
+    agentStatuses: {},
+  }));
+  check(stopAllBtn(), "Stop all is available while waiting for results without a visible task");
+  flushSync(() => stopAllBtn().click());
+  const stopRequest = ipcCalls.findLast(call => call.channel === IPC.invoke.agentAbort);
+  check(stopRequest?.args.sessionId === SESSION_ID && stopRequest.args.scope === "all",
+    "Stop all on a waiting request uses the explicit all scope");
+  await until(() => !stopAllBtn(), "Stop all hides after the request drains");
+  const settled = useAppStore.getState();
+  check(!settled.isRunning && !settled.runningSessions[SESSION_ID] && !settled.requestTurnIds[SESSION_ID],
+    "Stop all releases the waiting request and the parent session");
 
   // Also verify SubagentTranscriptTab removes Stop button once live store marks it completed
   check(!document.querySelector("#subagent-tab-host .stop-btn"), "SubagentTranscriptTab hides Stop once subagent completes");

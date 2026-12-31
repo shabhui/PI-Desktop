@@ -81,6 +81,7 @@ function rejectNativeAgentOperation(sessionId: string): void {
   }
 }
 
+const STOP_RECHECK_TIMEOUT_MS = 1_000;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function parseVoiceOrigin(value: unknown): VoiceOrigin | undefined {
@@ -1014,6 +1015,21 @@ export function registerAgentIpc({
     }
   });
 
+  async function recheckWaitingRequest(sessionId: string, requests: AgentHostBridge["requests"]) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        requests.reconcile(sessionId),
+        new Promise<void>(resolve => { timer = setTimeout(resolve, STOP_RECHECK_TIMEOUT_MS); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+    const requestPending = activeTurns.has(sessionId) || compactingSessions.has(sessionId) ||
+      !!getAgentHostBridge()?.requests?.waiting(sessionId);
+    return { ok: true, requestPending, aborted: false };
+  }
+
   handle(IPC.invoke.agentAbort, async (req: { sessionId: string; turnId?: string; scope?: "turn" | "all" }) => {
     const scope = req.scope === "all" ? "all" : "turn";
     if (scope === "all") {
@@ -1021,6 +1037,14 @@ export function registerAgentIpc({
       subagentContinuations?.cancel(req.sessionId);
     }
     if (!sidecar && scope !== "all") throw new Error("sidecar unavailable");
+    const waitingOnly = () => {
+      if (scope === "all" || req.turnId || req.sessionId.startsWith("native-pi:") ||
+          activeTurns.has(req.sessionId) || compactingSessions.has(req.sessionId)) return;
+      const requests = getAgentHostBridge()?.requests;
+      return requests?.waiting(req.sessionId) ? requests : undefined;
+    };
+    const waitingAtClick = waitingOnly();
+    if (waitingAtClick) return recheckWaitingRequest(req.sessionId, waitingAtClick);
     // Prompt admission holds this same session operation until the sidecar has
     // accepted the turn. Waiting here closes the startup window where the
     // renderer already shows Stop but activeTurns/runtime are not ready yet.
@@ -1028,6 +1052,8 @@ export function registerAgentIpc({
     // runtime, and the prompt then starts after the user's first click.
     const releaseSessionOperation = await acquireSessionOperation(req.sessionId);
     try {
+    const waitingAfterAdmission = waitingOnly();
+    if (waitingAfterAdmission) return recheckWaitingRequest(req.sessionId, waitingAfterAdmission);
     const abortedTurnId = activeTurns.get(req.sessionId);
     if (scope !== "all" && req.turnId && abortedTurnId !== req.turnId) return { ok: false, aborted: false };
     logger.app("session", "info", scope === "all" ? "prompt and background work aborted" : "prompt aborted", { sessionId: req.sessionId });
@@ -1145,11 +1171,13 @@ export function registerAgentIpc({
   handle(IPC.invoke.agentGetStatus, async (sessionId: string) => {
     if (!sidecar) throw new Error("sidecar unavailable");
     const result = await sidecar.call<{ status?: { isRunning?: boolean; currentTurnId?: string } }>("agent.getStatus", { sessionId });
-    if (result?.status && !result.status.isRunning && activeTurns.has(sessionId)) {
-      return {
-        ...result,
-        status: { ...result.status, isRunning: true, currentTurnId: result.status.currentTurnId ?? activeTurns.get(sessionId) },
-      };
+    const currentTurnId = activeTurns.get(sessionId);
+    if (!result?.status || result.status.isRunning) return result;
+    if (currentTurnId || compactingSessions.has(sessionId)) {
+      return { ...result, status: { ...result.status, isRunning: true, currentTurnId } };
+    }
+    if (getAgentHostBridge()?.requests?.waiting(sessionId)) {
+      return { ...result, requestPending: true, status: { ...result.status, currentTurnId: undefined } };
     }
     return result;
   });

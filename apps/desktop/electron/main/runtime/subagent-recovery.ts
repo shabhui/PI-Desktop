@@ -63,7 +63,17 @@ export function createSubagentRecovery(deps: {
   }
   function lifecycle(owner: DeliveryClient, payload: unknown) {
     if (owner !== deps.getSidecar()) return;
-    const event = payload as { sessionId: string; phase: string; summary: SubagentLiveSummary; delivery?: SubagentDeliveryItem };
+    const event = payload as { sessionId: string; phase: string; summary: SubagentLiveSummary; delivery?: SubagentDeliveryItem; ids?: unknown };
+    if (event?.phase === "joined" && typeof event.sessionId === "string" && Array.isArray(event.ids)) {
+      const ids = event.ids.filter(id => {
+        if (typeof id !== "string") return false;
+        const run = runs.get(key(event.sessionId, id));
+        return run?.owner === owner && run.delivery;
+      });
+      if (!ids.length) return;
+      cancel(event.sessionId, ids);
+      return { sessionId: event.sessionId, ids };
+    }
     const row = event?.summary;
     if (!row || !event.sessionId || row.sessionId !== event.sessionId || !row.delegationId || !row.agentName) return;
     const id = key(row.sessionId, row.delegationId);

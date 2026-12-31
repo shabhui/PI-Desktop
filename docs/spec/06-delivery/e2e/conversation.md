@@ -416,8 +416,7 @@ session isolation during transcript playback.
   The fixture requires Linux/macOS HOME isolation and refuses Windows before
   Host startup because known-folder lookup does not honor that isolation.
 - **Steps:** Start two background delegates in a turn that ends without a
-  blocking `TaskWait` tool (historical `TaskWait` rows remain read-only
-  renderable), and hold the parent's first post-delegation model request open
+  blocking `TaskWait` call, and hold the parent's first post-delegation model request open
   so the turn stays active. Submit ordinary FIFO input and a correction, then
   choose Send now on the correction. Hold the transcript append confirmation,
   verify the correction remains in both queues, then release it. Release the
@@ -453,7 +452,7 @@ session isolation during transcript playback.
   the production Composer queue, Main IPC, AgentHost, Rust Host and sidecar
   with a local SSE provider and a held steering transcript append. It checks
   durable queue retention until acknowledgement and automatic `TaskReport`
-  delivery without the removed `TaskWait` tool.
+  delivery without calling `TaskWait`.
   `queue-pending-actions.test.mjs` covers normal send followed by Send
   now through the production renderer service. AgentHost tests cover click
   order, concurrent delivery/cancellation, stale targets, and permission-mode
@@ -493,9 +492,18 @@ session isolation during transcript playback.
   batch intact and deliver `C` separately. Drop an ACK and verify no second
   prompt. Distinguish worker exit from transport loss; refresh the list to see
   unresolved outcomes. Stop all during recovery and verify no later restart.
+- **Direct join:** Have TaskWait read one or both reports before a busy
+  retry. Only the unread result can be delivered automatically. A fully
+  drained request releases the composer. With a real wait, getStatus reports
+  foreground idle and a pending request separately. Stop rechecks and offers
+  Stop all without changing the reply. A delayed idle or Stop result cannot
+  cancel or clear the next turn.
 - **Coverage:** `pnpm test:e2e:async-scheduling` covers the 40-batch path and
   Stop all. Runtime delegation tests, Desktop component tests and
   `subagent-handoff.test.mjs` cover failure, confirmation and handoff edges.
+  `task-wait-handoff.test.mjs`, `agent-compact-session-operation.test.mjs`,
+  `composer-stop-rejection.test.mjs` and `session-runtime-updates.test.mjs`
+  cover direct joins, wait-only Stop and stale turn events.
 
 ## E2E-CHAT-fork-long-history
 
@@ -4468,9 +4476,17 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
      click the dimmed area beside it. Press Enter on the image and Escape.
      In the same reply add `![cat](https://example.com/cat.png)`; click it
      and choose Open in browser. Click a loaded image wrapped in a Markdown link.
+  7. Reference a same-turn uploaded or generated image by name alone. Try a
+     relative Windows path containing spaces and underscores, then two files
+     with the same name. For a missing file choose a same-named local image;
+     repeat with a different name, cancellation and a conversation switch.
 - **Expected**:
   - Contained image refs display inline within the 5MB cap.
   - Outside-root paths and mime spoofing of non-image extensions stay closed.
+  - A unique same-turn image opens without a second file lookup error. An
+    explicit path wins and conflicting refs are not guessed. The manual
+    picker opens only a confirmed matching local file in the work panel.
+    Other selections do not open a file or launch an external application.
   - Clicking a loaded image chip or inline image opens the zoom viewer over
     that message's images instead of the side panel; Preview in the side
     panel opens the host `file:` tab, not the OS handler. A chip whose image
@@ -4488,7 +4504,8 @@ must keep splitting are covered by `markdown-blocks.test.mjs`.
 - **Acceptance**: C (conversation & stream), D (workspace), Security, Quality
 - **Milestone**: M5
 - **Status**: Unit-covered (`fs-panel-guard.test.mjs`,
-  `message-image-display.test.mjs`); the viewer steps (2, 6) run against the
+  `message-image-display.test.mjs`, `turn-image-references.test.mjs` and
+  `chat-missing-image.test.mjs`); the viewer steps (2, 6) run against the
   real transcript rows in Electron with an IPC-boundary fixture
   (`transcript-image-viewer-user-path.test.mjs`); full UI journey Draft (run only in a capable environment when this surface changes)
 

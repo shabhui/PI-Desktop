@@ -1350,7 +1350,7 @@ export const api = {
   compact: (req: AgentCompactRequest) =>
     invoke<AgentCompactResponse>(IPC.invoke.agentCompact, req),
   abort: (sessionId: string, options?: { scope?: "turn" | "all"; turnId?: string }) =>
-    invoke(IPC.invoke.agentAbort, {
+    invoke<{ ok?: boolean; aborted?: boolean; requestPending?: boolean }>(IPC.invoke.agentAbort, {
       sessionId,
       ...(options?.scope ? { scope: options.scope } : {}),
       ...(options?.turnId ? { turnId: options.turnId } : {}),
@@ -1374,7 +1374,7 @@ export const api = {
   reorderQueuedPrompt: (turnId: string, direction: "up" | "down") =>
     invoke<{ moved: boolean }>(IPC.invoke.agentQueueReorder, { turnId, direction }),
   getStatus: (sessionId: string) =>
-    invoke<{ status: AgentStatus }>(IPC.invoke.agentGetStatus, sessionId),
+    invoke<{ status: AgentStatus; requestPending?: boolean }>(IPC.invoke.agentGetStatus, sessionId),
   getAgentInstructions: (projectPath?: string) =>
     invoke<{ global: AgentInstructionFile; project?: AgentInstructionFile }>(
       IPC.invoke.agentInstructionsGet,

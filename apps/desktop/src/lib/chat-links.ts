@@ -234,10 +234,16 @@ export type ChatPreviewTarget =
   | { kind: "url"; url: string }
   | { kind: "session"; sessionId: string };
 
-function fileTargetHref(target: Extract<ChatPreviewTarget, { kind: "file" }>): string {
+function fileTargetHref(
+  target: Extract<ChatPreviewTarget, { kind: "file" }>,
+  raw: string,
+  baseDir?: string | null,
+): string {
   const position = target.line === undefined ? ""
     : ":" + target.line + (target.column === undefined ? "" : ":" + target.column);
-  return position ? encodeURIComponent(target.path + position) : encodeWindowsPathForHref(target.path);
+  const explicitRoot = !baseDir && /^(?:@"?)?\.[\\/]/.test(raw.trimStart()) && !/[\\/]/.test(target.path);
+  const path = explicitRoot ? "./" + target.path : target.path;
+  return position ? encodeURIComponent(path + position) : encodeWindowsPathForHref(path);
 }
 
 /** Resolve one raw chat token into a previewable target, or null. */
@@ -544,7 +550,7 @@ export function linkifyMdastTree(
               ? target.url
               : target.kind === "session"
                 ? formatSessionLink(target.sessionId)
-                : fileTargetHref(target);
+                : fileTargetHref(target, child.value, baseDir);
           next.push({
             type: "link",
             url,
@@ -576,7 +582,7 @@ export function linkifyMdastTree(
               ? segment.target.url
               : segment.target.kind === "session"
                 ? formatSessionLink(segment.target.sessionId)
-                : fileTargetHref(segment.target);
+                : fileTargetHref(segment.target, segment.text, baseDir);
           next.push({
             type: "link",
             url,

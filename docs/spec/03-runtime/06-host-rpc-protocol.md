@@ -2094,6 +2094,11 @@ Subagent continuation control plane (Main-only sidecar RPC): the shared dispatch
 `agent.listSubagents {sessionId, acceptedDeliveryIds?}` returns summaries, `pendingDeliveryCount` (ready and claimed-but-unacknowledged), `hasActiveOrPending` (including disposal tombstones) and `pendingTurnIds` (known source turns). Accepted IDs affect only the last two fields, never lease, count or ACK state.
 `agent.listPendingSubagentDeliveries {sessionId?}`, `agent.claimSubagentDeliveries {sessionId, ids?}`, `agent.requeueSubagentDeliveries {sessionId, deliveries}`, `agent.ackSubagentDeliveries {sessionId, ids?}`, `agent.suppressSubagentDeliveries {sessionId}`, and `agent.stopSubagents {sessionId, delegationIds?, suppressDelivery?}` manage the process-level scheduler. Claimed deliveries carry a lease: unacknowledged claims remain outstanding and are requeued when the lease expires, while distinct tombstone buckets track old disposing work separately so new session delegations are never hidden or dropped. ACK is idempotent, including already requeued IDs. Main requires every ID in `acknowledged`, retries incomplete ACKs in batches of at most 100 before new claims and keeps delivered markers until success. Retry transient admission failures with bounded backoff; never replay an accepted prompt.
 
+When `TaskWait` consumes a full pending or leased report, the scheduler emits
+`subagent.lifecycle` with `{ phase: "joined", sessionId, ids }`. Main accepts
+only known settled deliveries from the current owning sidecar and session.
+An ordinary Main ACK, duplicate ACK or empty wait emits no join.
+
 ### Session Experts & Exclusive Host Task Slot (`experts.*`, `task.*`)
 
 Implemented in `crates/host-core/src/rpc/experts_rpc.rs`. See

@@ -129,7 +129,11 @@ turn that has ended.
    keeps the session running and retains delegate permissions. `requestTurnIds`
    identifies active groups on start, terminal and session-list bootstrap.
    `request_idle` releases a drained wait without inferring a successful reply.
-   Stopping the foreground alone does not revoke workers. Stop All suppresses
+   A confirmed idle reconciliation clears the matching request IDs. Neither
+   an older idle event nor a late Stop response may settle a newer turn.
+   During a background-only wait, Stop rechecks that wait without removing
+   the completed answer or restoring an old draft. A pending response
+   explains how to cancel the remaining work. Stop All suppresses
    delivery; a late receipt must not create another completion.
    A circuit breaker warning remains visible in the focused session even when
    a success notification would be suppressed. A rejected intent retries only

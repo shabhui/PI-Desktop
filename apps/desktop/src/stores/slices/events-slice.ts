@@ -54,7 +54,7 @@ import { useExpertsStore } from "../../features/experts/experts-store";
 
 export type EventsSliceDependencies = StoreAccess & {
   runtime: SessionRuntime;
-  getAgentStatus?: (sessionId: string) => Promise<{ status: AgentStatus }>;
+  getAgentStatus?: (sessionId: string) => Promise<{ status: AgentStatus; requestPending?: boolean }>;
   withoutRecordKey: <T>(record: Record<string, T>, key: string) => Record<string, T>;
   sessionModeForPlanningState: (
     state: AppState["planningStates"][string],
@@ -151,9 +151,9 @@ export function createEventsSlice({
     }));
     const results = await Promise.all(candidates.map(async (candidate) => {
       try {
-        const { status } = await getAgentStatus(candidate.sessionId);
+        const { status, requestPending } = await getAgentStatus(candidate.sessionId);
         return status.sessionId === candidate.sessionId && typeof status.isRunning === "boolean"
-          ? { candidate, status }
+          ? { candidate, status, requestPending }
           : { candidate };
       } catch {
         return { candidate };
@@ -163,28 +163,29 @@ export function createEventsSlice({
 
     const settledSessions: string[] = [];
     set((state) => {
-      let runningSessions = state.runningSessions;
-      let agentStatuses = state.agentStatuses;
-      let isRunning = state.isRunning;
-      let changed = false;
-      for (const { candidate, status } of results) {
+      let { runningSessions, agentStatuses, requestTurnIds, isRunning } = state;
+      for (const { candidate, status, requestPending } of results) {
         if (!status || (turnEventGenerations.get(candidate.sessionId) ?? 0) !== candidate.eventGeneration) continue;
         const wasRunning = state.runningSessions[candidate.sessionId] === true ||
           (state.activeSessionId === candidate.sessionId && state.isRunning);
         if (!wasRunning) continue;
         if (runningSessions === state.runningSessions) runningSessions = { ...runningSessions };
-        runningSessions[candidate.sessionId] = status.isRunning;
-        changed = true;
+        const busy = status.isRunning || requestPending === true;
+        runningSessions[candidate.sessionId] = busy;
         if (status.isRunning) {
           if (agentStatuses === state.agentStatuses) agentStatuses = { ...agentStatuses };
           agentStatuses[candidate.sessionId] = status;
         } else {
           agentStatuses = withoutRecordKey(agentStatuses, candidate.sessionId);
+        }
+        if (!busy) {
+          if (requestTurnIds === state.requestTurnIds) requestTurnIds = { ...requestTurnIds };
+          delete requestTurnIds[candidate.sessionId];
           settledSessions.push(candidate.sessionId);
         }
-        if (state.activeSessionId === candidate.sessionId) isRunning = status.isRunning;
+        if (state.activeSessionId === candidate.sessionId) isRunning = busy;
       }
-      return changed ? { runningSessions, agentStatuses, isRunning } : state;
+      return runningSessions === state.runningSessions ? state : { runningSessions, agentStatuses, requestTurnIds, isRunning };
     });
     for (const sessionId of settledSessions) void flushPendingSessionConfiguration(sessionId);
   };
@@ -344,6 +345,8 @@ export function createEventsSlice({
       }
       const event = envelope.event;
       const currentTurnId = get().agentStatuses[envelope.sessionId]?.currentTurnId;
+      if (event.type === "status" && !event.status.isRunning &&
+          (event.status.currentTurnId ?? envelope.turnId) !== currentTurnId) return;
       if (event.type === "request_idle") {
         if (currentTurnId && currentTurnId !== envelope.turnId) return;
         set(state => ({

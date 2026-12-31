@@ -221,6 +221,28 @@ test("spaced dot-relative links and images resolve from the same Markdown direct
   }
 });
 
+test("relative Windows links and images keep punctuation-prefixed directories", () => {
+  for (const [destination, expected] of [
+    ["目录\\_set\\图_01_.png", "目录/_set/图_01_.png"],
+    ["render\\.hidden\\-draft\\图.png", "render/.hidden/-draft/图.png"],
+    ["<render bin\\_set\\preview.png>", "render bin/_set/preview.png"],
+  ]) {
+    const { markup, href, src } = renderLocalLinkAndImage(destination, ROOT);
+    assert.equal(markdownImageFileTarget(src, ROOT), expected, destination);
+    assert.equal(markdownLinkFileTarget(href, ROOT)?.path, expected, destination);
+    assertMarkdownLinkClick(markup, expected);
+  }
+});
+
+test("underscores parsed as emphasis stay inside spaced image and link destinations", () => {
+  for (const path of ["render bin/_set_/图.png", "render bin/_set/图_01_.png", "render bin/__set__/图.png"]) {
+    const { markup, href, src } = renderLocalLinkAndImage(path, ROOT);
+    assert.equal(markdownImageFileTarget(src, ROOT), path);
+    assert.equal(markdownLinkFileTarget(href, ROOT)?.path, path);
+    assertMarkdownLinkClick(markup, path);
+  }
+});
+
 test("spaced destination recovery shares limits across paragraphs and preserves unprocessed text", () => {
   const processor = unified().use(remarkParse).use(remarkLocalImagePaths);
   const { maxLinks, maxFileCandidates, maxScanWorkCodeUnits } = CHAT_LINK_SCAN_LIMITS;
@@ -231,6 +253,13 @@ test("spaced destination recovery shares limits across paragraphs and preserves 
   assert.equal(first.children.filter((node) => node.type === "link").length, maxLinks - 1);
   assert.equal(second.children[0].type, "image");
   assert.equal(second.children[1].value, link + " tail");
+
+  const underscored = "![图](render bin/_set_/图.png)";
+  const limited = processor.parse(underscored.repeat(maxLinks + 1)).children[0].children;
+  assert.equal(limited.filter(node => node.type === "image").length, maxLinks);
+  assert.deepEqual(limited.slice(maxLinks).map(node => node.type), ["text", "emphasis", "text"]);
+  const longPath = "![图](render bin/_set_/" + "x".repeat(CHAT_LINK_SCAN_LIMITS.maxFileCandidateCodeUnits) + ".png)";
+  assert.deepEqual(processor.parse(longPath), unified().use(remarkParse).parse(longPath));
 
   const unmatched = "[report](D:/A &amp; B/report.md)\n\n";
   const mixed = processor.parse(unmatched.trimEnd() + " " + image).children[0];
@@ -777,6 +806,42 @@ test("splitChatText resolves ./ files against the markdown base directory", () =
   assert.equal(files.length, 2);
   assert.deepEqual(files[0].target, { kind: "file", path: "docs/adr/0163.md" });
   assert.deepEqual(files[1].target, { kind: "file", path: "docs/spec/foo.md" });
+});
+
+test("auto-linked root images retain an explicit path marker in prose and inline code", () => {
+  for (const [raw, filename] of [
+    ["./photo.png", "photo.png"],
+    [".\\图_01_.PNG", "图_01_.PNG"],
+    ["@./photo.jpg", "photo.jpg"],
+    ["./out/../photo.webp", "photo.webp"],
+  ]) {
+    for (const source of [raw, "`" + raw + "`"]) {
+      const markup = renderSanitizedMarkdown(source, "X:/fiction");
+      const href = markup.match(/<a href="([^"]+)"/)?.[1];
+      assert.ok(href, markup);
+      assert.equal(decodeURIComponent(href), "./" + filename, source);
+      assertMarkdownLinkClick(markup, filename);
+    }
+  }
+});
+
+test("auto-linked image markers do not reapply the Markdown base or change unrelated files", () => {
+  for (const [raw, baseDir, expected] of [
+    ["photo.png", "", "photo.png"],
+    ["./out/photo.png", "", "out/photo.png"],
+    ["./photo.png", "docs", "docs/photo.png"],
+    [".\\photo.png", "docs", "docs/photo.png"],
+    ["../photo.png", "docs", "photo.png"],
+  ]) {
+    for (const type of ["text", "inlineCode"]) {
+      const tree = { type: "root", children: [{ type, value: raw }] };
+      linkifyMdastTree(tree, ROOT, baseDir);
+      const href = tree.children[0].url;
+      assert.equal(href, expected, raw);
+      assert.equal(markdownLinkFileTarget(href, ROOT, baseDir)?.path, expected, raw);
+    }
+  }
+  assertMarkdownLinkClick(renderSanitizedMarkdown("./guide.md"), "guide.md");
 });
 
 test("splitChatText turns composer @paths into leaf-name chips", () => {

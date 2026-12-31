@@ -2458,15 +2458,15 @@ future adoption conditions.
 
 ### Session job controls
 
-Agent and PTC decouple background Bash controls from subagent controls and expose
-no blocking `Wait` tool to the model:
+Agent and PTC decouple background Bash controls from subagent controls:
 
 - **Bash background domain:** `Bash`, `BashOutput` (0ms non-blocking snapshot),
   `BashList`, and `BashStop`. `BashWait` is never declared to the model.
 - **Subagent domain:** `Task`, `TaskSend`, `TaskList`, and `TaskStop` (require a
-  subagent catalog for spawning/messaging). `TaskWait` is removed from the model
-  surface; historical `TaskWait`/`BashWait` transcript rows remain read-only
-  renderable for compatibility.
+  subagent catalog for spawning/messaging). This edition also supports
+  `TaskWait` when enabled. Only full reports returned to the parent consume
+  their pending deliveries. Historical `TaskWait`/`BashWait` transcript rows
+  remain renderable for compatibility.
 
 Contract-level modes and stages retain tool declarations for conversation
 compatibility but reject execution. The shipped Goal `work` stage uses Agent
@@ -2588,7 +2588,12 @@ instruction, even if admission fails after approval. A new user instruction,
 including steering once consumed by the parent, permits a fresh question;
 it never grants consent. Stop alone does not reopen the question.
 
-Main freezes ordered membership on first attempt. Retry the same `TaskReport`
+Main defers new claims while a foreground turn is busy. A trusted `joined`
+notification retires a consumed report from recovery and unaccepted retry
+batches. Requeue only the unread members. A claim returning after the join
+cannot restore the consumed report. An in-progress dispatch must first be
+explicitly rejected; a join never replays an accepted or uncertain prompt.
+Otherwise Main freezes ordered membership on first attempt. Retry the same `TaskReport`
 identity separately from newer results. A claim is a lease, not acceptance.
 After acceptance retry only outstanding item ACKs, not the prompt or the task.
 An ambiguous prompt waits for evidence from its original turn and sidecar.

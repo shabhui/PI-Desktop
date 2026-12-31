@@ -64,6 +64,7 @@ export type AssistantTurnEntry = {
   id: string;
   anchorId?: string;
   parts: AssistantTurnPart[];
+  promptAttachments?: UiMessage["attachments"];
   continues?: true;
   earlierSegments?: readonly AssistantTurnEntry[];
   reports?: UiMessage[];
@@ -355,6 +356,9 @@ export function buildTranscriptEntries(
   // `Task` call, so they stay out of the turn stream and the minimap.
   const visible: UiMessage[] = [];
   const entries: TranscriptEntry[] = [];
+  const requests = new Map<string, AssistantTurnEntry[]>();
+  const prompts = new Map<AssistantTurnEntry[], NonNullable<UiMessage["attachments"]>>();
+  let unboundAttachments: UiMessage["attachments"];
   let turn: AssistantTurnEntry | undefined;
   let turnModelMessages: UiMessage[] = [];
   let turnHasHiddenModelMessage = false;
@@ -375,6 +379,14 @@ export function buildTranscriptEntries(
       id: message.id,
       parts: [],
     };
+    const group = typeof message.turnId === "string" ? requests.get(message.turnId.trim()) : undefined;
+    const attached = group && prompts.get(group);
+    if (attached) turn.promptAttachments = attached;
+    else if (unboundAttachments?.length && !group?.length && !continuationSource(message)) {
+      turn.promptAttachments = unboundAttachments;
+      if (group) prompts.set(group, unboundAttachments);
+      unboundAttachments = undefined;
+    }
     entries.push(turn);
     return turn;
   };
@@ -396,7 +408,6 @@ export function buildTranscriptEntries(
   };
 
   let previousRootTurnId: string | undefined;
-  const requests = new Map<string, AssistantTurnEntry[]>();
   const delivered = new Set<string>();
   for (const message of messages) {
     if (message.parentToolCallId || scripts.attached.has(message)) continue;
@@ -425,6 +436,10 @@ export function buildTranscriptEntries(
       segments ??= [];
       requests.set(rootTurnId, segments);
       previousRootTurnId = rootTurnId;
+    }
+    if (message.role === "user") {
+      unboundAttachments = segments ? undefined : message.attachments;
+      if (segments && message.attachments?.length) prompts.set(segments, message.attachments);
     }
     if (isHiddenMetrics) {
       ensureTurn(message);
@@ -592,6 +607,7 @@ function reuseTranscriptEntry(
     );
     if (
       previous.anchorId === next.anchorId &&
+      previous.promptAttachments === next.promptAttachments &&
       previous.continues === next.continues &&
       previous.earlierSegments === next.earlierSegments &&
       previous.reports === next.reports &&

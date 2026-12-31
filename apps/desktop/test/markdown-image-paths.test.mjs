@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
+import { remarkChatFileLinks } from "../src/lib/chat-links.ts";
 import { absoluteImagePath, markdownImageFileTarget, remarkLocalImagePaths } from "../src/lib/markdown-image-paths.ts";
 
 test("absolute image paths survive URL encoding without enabling URL protocols", () => {
@@ -29,6 +30,35 @@ test("the image transformer preserves ordinary links, relative and remote images
   const original = structuredClone(tree);
   remarkLocalImagePaths()(tree);
   assert.deepEqual(tree, original);
+});
+
+test("spaced workspace image destinations keep the directory and underscored filename through linkification", () => {
+  const processor = unified().use(remarkParse).use(remarkLocalImagePaths).use(remarkChatFileLinks("X:/fiction"));
+  const filename = "Toy_X_pose_202_sketch_00008_.png";
+  for (const [destination, expected] of [
+    ["render bin/sub/" + filename, "render bin/sub/" + filename],
+    ["render bin\\_set\\" + filename, "render bin/_set/" + filename],
+    ["render/图 片 (1).png", "render/图 片 (1).png"],
+    ["sample image.png", "sample image.png"],
+  ]) {
+    const source = "![" + filename + "](" + destination + ")";
+    const tree = processor.runSync(processor.parse(source), source);
+    const children = tree.children[0].children;
+    assert.equal(children.length, 1, source);
+    assert.equal(children[0].type, "image", source);
+    assert.equal(children[0].alt, filename);
+    assert.equal(markdownImageFileTarget(children[0].url, "X:/fiction", "docs"), expected);
+  }
+});
+
+test("a linked image keeps a spaced local preview and the wrapper's own destination", () => {
+  const processor = unified().use(remarkParse).use(remarkLocalImagePaths).use(remarkChatFileLinks());
+  const source = "[![Preview](render bin/sub/preview_00008_.png)](full/size_00008_.png)";
+  const tree = processor.runSync(processor.parse(source), source);
+  const link = tree.children[0].children[0];
+  assert.equal(link.url, "full/size_00008_.png");
+  assert.equal(link.children[0].type, "image");
+  assert.equal(link.children[0].url, "render bin/sub/preview_00008_.png");
 });
 
 test("local image lookup uses one decoded path and retains workspace containment", () => {

@@ -14,6 +14,9 @@ import {
   type TranscriptEntry,
 } from "../../../lib/assistant-turns";
 import { sessionAllows } from "../../../lib/remote-session-safety";
+import { createTurnImageLookup } from "../../../lib/turn-image-references";
+import { TurnImageReferences } from "../../../hooks/use-markdown-file-reference";
+import { useChatNativeFilesAllowed } from "../../../hooks/use-chat-session-capability";
 import { useHasMessageEntries, useSlotSessionId } from "../../../plugins/renderer-slots/use-slots";
 import { useAppStore } from "../../../stores/app-store";
 import { useExpertsStore } from "../../experts/experts-store";
@@ -72,6 +75,7 @@ function assistantTurnPropsEqual(
     previous.entry.earlierSegments !== next.entry.earlierSegments ||
     previous.entry.reports !== next.entry.reports ||
     previous.entry.anchorId !== next.entry.anchorId ||
+    previous.entry.promptAttachments !== next.entry.promptAttachments ||
     previous.entry.parts.length !== next.entry.parts.length ||
     !modelMessagesEqual(previous.entry.modelMessages, next.entry.modelMessages)
   ) {
@@ -312,6 +316,11 @@ export const AssistantTurn = memo(function AssistantTurn({
   const toolsRef = useRef(request.tools);
   const tools = reuseReferences(toolsRef.current, request.tools);
   toolsRef.current = tools;
+  const nativeImages = useChatNativeFilesAllowed();
+  const promptAttachments = entry.promptAttachments;
+  const images = useMemo(() => nativeImages
+    ? createTurnImageLookup(tools, promptAttachments, actionMessage?.attachments) : null,
+  [nativeImages, tools, promptAttachments, actionMessage?.attachments]);
   const confirmRegenerate = () => {
     setConfirmingRegenerate(false);
     if (actionMessage) void retryAssistantMessage(actionMessage.id);
@@ -328,12 +337,14 @@ export const AssistantTurn = memo(function AssistantTurn({
       aria-label={t("chat.assistantMessage")}
     >
       <div className="message-col">
-        <AssistantTurnBody
-          entry={entry}
-          isActive={isActive}
-          delegationsLive={delegationsLive}
-          runtimeActivity={runtimeActivity}
-        />
+        <TurnImageReferences.Provider value={images}>
+          <AssistantTurnBody
+            entry={entry}
+            isActive={isActive}
+            delegationsLive={delegationsLive}
+            runtimeActivity={runtimeActivity}
+          />
+        </TurnImageReferences.Provider>
         {/* Mounted with the reply slots, so a streaming turn never grows it;
             plugin entry extras stay beneath it. */}
         {complete && actionMessage ? <TurnChangesCard tools={tools} /> : null}

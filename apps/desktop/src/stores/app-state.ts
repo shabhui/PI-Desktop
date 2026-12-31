@@ -68,6 +68,7 @@ export type ToastItem = {
   sound: boolean;
   /** Optional conversation opened when the user activates the toast. */
   sessionId?: string;
+  action?: { label: string; run: () => void };
 };
 
 export type ToastOptions = {
@@ -78,6 +79,7 @@ export type ToastOptions = {
   sound?: boolean;
   /** Make the toast message an explicit conversation-navigation action. */
   sessionId?: string;
+  action?: ToastItem["action"];
 };
 
 export type AgentTurnResult = {

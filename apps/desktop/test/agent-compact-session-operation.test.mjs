@@ -6,6 +6,7 @@ import ts from "typescript";
 import * as hostRuntime from "@pi-desktop/host-runtime";
 import { ErrorCodes } from "../../../packages/shared/src/errors.ts";
 import { IPC } from "../../../packages/shared/src/protocol.ts";
+import { createRequestLifecycle } from "../electron/main/runtime/request-lifecycle.ts";
 
 function load(relative, imports) {
   const file = new URL(relative, import.meta.url);
@@ -46,9 +47,10 @@ function createSessionOperations() {
   };
 }
 
-function buildHarness({ hostCall, sidecarCall, subagentContinuations }) {
+function buildHarness({ hostCall, sidecarCall, subagentContinuations, requests }) {
   const handlers = new Map();
   const holds = new Set();
+  const cancellations = [];
   const queue = { holdForCompaction(sessionId) {
     assert.ok(!holds.has(sessionId));
     holds.add(sessionId);
@@ -106,10 +108,10 @@ function buildHarness({ hostCall, sidecarCall, subagentContinuations }) {
     registrar: { handle: (channel, handler) => handlers.set(channel, handler) },
     getHost: () => host,
     getSidecar: () => sidecar,
-    getAgentHostBridge: () => ({ queue, markAborting() {}, reserveTranscriptMessageId: () => () => {} }),
+    getAgentHostBridge: () => ({ queue, requests, markAborting() {}, reserveTranscriptMessageId: () => () => {} }),
     logger: { app() {} },
-    agentExtensions: { cancelPrompts() {} },
-    cancelSessionTools() {},
+    agentExtensions: { cancelPrompts: sessionId => cancellations.push(["prompts", sessionId]) },
+    cancelSessionTools: sessionId => cancellations.push(["tools", sessionId]),
     persistenceOutbox: { dropSession: async () => undefined },
     dataDir: "data-dir",
     activeTurns,
@@ -140,7 +142,29 @@ function buildHarness({ hostCall, sidecarCall, subagentContinuations }) {
     loadComposerTemplatesCached: async () => [],
     modeRuns: {},
   });
-  return { handlers, activeTurns, holds };
+  return { handlers, activeTurns, holds, cancellations, acquireSessionOperation };
+}
+
+function buildWaitingHarness(context, probe) {
+  const released = [];
+  const sidecarCalls = [];
+  const requests = createRequestLifecycle({
+    busy: sessionId => harness.activeTurns.has(sessionId),
+    released: (sessionId, turnId) => released.push([sessionId, turnId]),
+    log: error => assert.fail(error),
+  });
+  context.after(() => requests.dispose());
+  const harness = buildHarness({
+    requests,
+    hostCall: async () => ({ ok: true }),
+    sidecarCall: async (method, input) => {
+      sidecarCalls.push([method, input]);
+      return { ok: true };
+    },
+  });
+  requests.bind("s1", "finished");
+  requests.settle("s1", "finished", true, probe);
+  return { ...harness, requests, released, sidecarCalls };
 }
 
 const compact = (h, req) => h.handlers.get(IPC.invoke.agentCompact)(req);
@@ -163,6 +187,97 @@ test("agentGetStatus reports running until Main clears activeTurns after turn fi
   h.activeTurns.delete("s1");
   const afterRelease = await getStatus(h, "s1");
   assert.equal(afterRelease.status.isRunning, false);
+});
+
+test("a recovery query preserves Main's waiting request but never revives the previous physical turn", async () => {
+  let waiting = true;
+  const harness = buildHarness({
+    requests: { waiting: id => id === "s1" && waiting },
+    hostCall: assert.fail,
+    sidecarCall: async () => ({ status: { sessionId: "s1", currentTurnId: "finished", isRunning: false } }),
+  });
+  const { status, requestPending } = await getStatus(harness, "s1");
+  assert.equal(status.isRunning, false);
+  assert.equal(requestPending, true);
+  assert.equal(status.currentTurnId, undefined);
+  harness.activeTurns.set("s1", "next");
+  assert.equal((await getStatus(harness, "s1")).status.currentTurnId, "next");
+  harness.activeTurns.delete("s1");
+  waiting = false;
+  const drained = await getStatus(harness, "s1");
+  assert.equal(drained.status.isRunning, false);
+  assert.notEqual(drained.requestPending, true);
+});
+
+test("turn Stop after a reply rechecks pending work and releases a drained request without cancelling tools", async context => {
+  let pending = true;
+  const harness = buildWaitingHarness(context, async () => pending);
+  const result = await abort(harness, { sessionId: "s1", scope: "turn" });
+  assert.deepEqual(harness.cancellations, []);
+  assert.deepEqual(harness.sidecarCalls, []);
+  assert.deepEqual(result, { ok: true, requestPending: true, aborted: false });
+  assert.deepEqual(harness.released, []);
+
+  pending = false;
+  const drained = await abort(harness, { sessionId: "s1" });
+  assert.deepEqual(drained, { ok: true, requestPending: false, aborted: false });
+  assert.deepEqual(harness.released, [["s1", "finished"]]);
+  assert.deepEqual(harness.cancellations, []);
+  assert.deepEqual(harness.sidecarCalls, []);
+});
+
+test("turn Stop cannot abort a successor admitted while the previous request is waiting", async context => {
+  const harness = buildWaitingHarness(context, async () => false);
+  const release = await harness.acquireSessionOperation("s1");
+  const stopping = abort(harness, { sessionId: "s1" });
+  harness.activeTurns.set("s1", "successor");
+  harness.requests.bind("s1", "successor");
+  release();
+  const result = await stopping;
+  assert.deepEqual(harness.sidecarCalls, []);
+  assert.deepEqual(result, { ok: true, requestPending: true, aborted: false });
+  assert.deepEqual(harness.released, []);
+  assert.deepEqual(harness.cancellations, []);
+});
+
+test("turn Stop rechecks ownership when the foreground settles before the session lock is acquired", async context => {
+  const harness = buildWaitingHarness(context, async () => false);
+  harness.activeTurns.set("s1", "finished");
+  const release = await harness.acquireSessionOperation("s1");
+  const stopping = abort(harness, { sessionId: "s1" });
+  harness.activeTurns.delete("s1");
+  release();
+  assert.deepEqual(await stopping, { ok: true, requestPending: false, aborted: false });
+  assert.deepEqual(harness.released, [["s1", "finished"]]);
+  assert.deepEqual(harness.cancellations, []);
+  assert.deepEqual(harness.sidecarCalls, []);
+});
+
+test("turn Stop bounds a slow check and the original probe can still release the request", async context => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const probe = Promise.withResolvers();
+  const harness = buildWaitingHarness(context, () => probe.promise);
+  const stopping = abort(harness, { sessionId: "s1" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(harness.sidecarCalls, []);
+  context.mock.timers.tick(1_000);
+  assert.deepEqual(await stopping, { ok: true, requestPending: true, aborted: false });
+  assert.deepEqual(harness.released, []);
+  probe.resolve(false);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(harness.released, [["s1", "finished"]]);
+});
+
+test("a stale Stop is refused and a live continuation still accepts turn Stop", async context => {
+  const harness = buildWaitingHarness(context, async () => false);
+  const stale = await abort(harness, { sessionId: "s1", turnId: "finished" });
+  assert.deepEqual(stale, { ok: false, aborted: false });
+  harness.activeTurns.set("s1", "continuation");
+  harness.requests.bind("s1", "continuation");
+  const result = await abort(harness, { sessionId: "s1" });
+  assert.deepEqual(result, { ok: true, requestPending: true });
+  assert.deepEqual(harness.sidecarCalls, [["agent.abort", { sessionId: "s1", scope: "turn", turnId: "continuation" }]]);
+  assert.deepEqual(harness.released, []);
 });
 
 test("Stop All reports host cancellation failure rather than acknowledging success", async () => {

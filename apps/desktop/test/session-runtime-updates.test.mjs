@@ -24,12 +24,17 @@ function harness(messages, background = [], dependencies = {}) {
     retainedSessionIds: ["active", "background"],
     retainedTranscripts: { active: messages, background },
     runningSessions: { active: true, background: true },
+    requestTurnIds: {},
     agentStatuses: { active: { currentTurnId: "other-turn" }, background: { currentTurnId: "crashed-turn" } },
     pendingPermissions: {},
     pendingAsks: {},
     askDrafts: {},
     latestTurnResults: {},
+    sessionOutcomes: {},
     sessionHistory: {},
+    refreshQueuedPrompts: async () => {},
+    refreshSessions: async () => {},
+    showToast: () => {},
   };
   const access = {
     get: () => state,
@@ -288,6 +293,62 @@ test("root turn attribution survives live messages, tool rows and background cac
     assert.equal(rows.at(-1).turnId, "round-two");
   }
 }));
+
+test("a late idle status from the previous turn cannot block the new turn's completion", () => {
+  const store = harness([]);
+  const sessionId = "active";
+  const send = (turnId, event) => store.get().handleAgentEvent({ sessionId, turnId, ts: 1, event });
+  const status = { sessionId, currentTurnId: "first", isRunning: true, pendingToolConfirmations: 0 };
+  send("first", { type: "agent_start" });
+  send("first", { type: "status", status });
+  send("first", { type: "agent_end", messageIds: [] });
+  send("second", { type: "agent_start" });
+  send("first", { type: "status", status: { ...status, isRunning: false } });
+  assert.equal(store.get().isRunning, true);
+  send("second", { type: "agent_end", messageIds: [] });
+  assert.equal(store.get().isRunning, false);
+  assert.equal(store.get().runningSessions.active, false);
+  assert.equal(store.get().latestTurnResults.active?.turnId, "second");
+});
+
+test("a foreground idle snapshot with pending background work preserves the wait but not a stale turn", async () => {
+  const store = harness([], [], {
+    getAgentStatus: async sessionId => ({
+      status: { sessionId, isRunning: false, currentTurnId: "finished" }, requestPending: true,
+    }),
+  });
+  store.set({ isRunning: true, runningSessions: { active: true }, requestTurnIds: { active: ["parent"] } });
+  await store.get().reconcileAgentRuntime();
+  assert.equal(store.get().isRunning, true);
+  assert.equal(store.get().runningSessions.active, true);
+  assert.equal(store.get().agentStatuses.active?.currentTurnId, undefined);
+  assert.deepEqual(store.get().requestTurnIds.active, ["parent"]);
+});
+
+test("confirmed idle releases a pending request before manual compaction", async () => {
+  const store = harness([], [], {
+    getAgentStatus: async sessionId => ({ status: { sessionId, isRunning: sessionId === "background" } }),
+  });
+  const sessionId = "active";
+  store.set({ agentStatuses: {}, requestTurnIds: { background: ["worker"] } });
+  store.get().handleAgentEvent({
+    sessionId, turnId: "parent", ts: 1, requestPending: true, requestTurnIds: ["parent"],
+    event: { type: "agent_end", messageIds: [] },
+  });
+  store.get().handleAgentEvent({ sessionId, turnId: "parent", ts: 2,
+    event: { type: "status", status: { sessionId, currentTurnId: "parent", isRunning: false, pendingToolConfirmations: 0 } },
+  });
+  assert.equal(store.get().isRunning, true);
+  assert.deepEqual(store.get().requestTurnIds.active, ["parent"]);
+  await store.get().reconcileAgentRuntime();
+  assert.equal(store.get().isRunning, false);
+  store.get().handleAgentEvent({ sessionId, ts: 3, event: { type: "compaction_start", reason: "manual" } });
+  store.get().handleAgentEvent({ sessionId, ts: 4, event: { type: "compaction_end", reason: "manual", ok: true } });
+  assert.equal(store.get().isRunning, false);
+  assert.equal(store.get().runningSessions.active, false);
+  assert.equal(store.get().runningSessions.background, true);
+  assert.deepEqual(store.get().requestTurnIds, { background: ["worker"] });
+});
 
 test("reconnecting clears orphaned busy sessions only after the sidecar confirms idle", async () => {
   const h = harness([], [], {

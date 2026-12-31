@@ -921,7 +921,17 @@ while a Bash tool runs; it is not an AgentEvent.
 
 `turn_end` closes one model/tool turn but is not a terminal desktop run event:
 another provider request may follow immediately. Renderer busy state and
-durable turn completion therefore settle only on `agent_end` or `error`.
+durable turn completion therefore use `agent_end` or `error`. A terminal
+with `requestPending` closes the foreground turn but keeps the logical
+request busy until `request_idle` or a confirmed idle reconciliation.
+Main's `agent/getStatus` counts admitted turns and compaction in
+`status.isRunning`. A background-only wait keeps that flag false, clears
+`status.currentTurnId` and adds `requestPending: true` beside `status` so
+recovery preserves the wait. A normal `agent/abort` without a turn
+ID during a background-only wait rechecks it for up to one second and
+returns `{ ok: true, aborted: false, requestPending }` without cancelling
+workers or a newly admitted turn. A late idle status must not replace a
+different foreground turn.
 Compaction is always inline: `compaction_start` keeps the run busy, a manual
 operation settles on its matching `compaction_end`, and threshold/overflow
 compaction stays inside the active agent run. There is no pre-computed phase to

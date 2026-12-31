@@ -22,6 +22,27 @@ const { processContainsMessage } = await import("../src/lib/turn-process.ts");
 const { backgroundBatchCompletionMessage, subagentBatchCompletionMessage } = await import("../electron/main/runtime/background-continuations.ts");
 const { getAssistantTurnSummary, getRequestSummary } = await import("../src/lib/transcript-summary.ts");
 
+test("image names stay with their request across interleaved turns and continuation segments", () => {
+  const first = [{ kind: "image", name: "sample.png", ref: "first/sample.png" }];
+  const second = [{ kind: "image", name: "sample.png", ref: "second/sample.png" }];
+  for (const turnId of ["new", undefined]) {
+    const rows = [
+      message("first", "user", "question", { turnId: "old", attachments: first }),
+      message("reply", "assistant", "waiting", { turnId: "old" }),
+      message("second", "user", "unrelated", { turnId, attachments: second }),
+      message("late", "assistant", "late answer", { turnId: "old" }),
+      message("own", "assistant", "new answer", { turnId: "new" }),
+      backgroundBatchCompletionMessage(["job"], "resume", [{}], "old"),
+      message("done", "assistant", "done", { turnId: "resume" }),
+    ];
+    const turns = buildTranscriptEntries(rows).entries.filter(entry => entry.kind === "assistant-turn");
+    assert.deepEqual(turns.map(entry => entry.promptAttachments), [first, first, second, first]);
+  }
+  const reply = message("answer", "assistant", "photo", { turnId: "own" });
+  const build = attachments => buildTranscriptEntries([message("ask", "user", "", { turnId: "own", attachments }), reply]).entries;
+  assert.equal(reuseTranscriptEntries(build(first), build(second))[1].promptAttachments, second);
+});
+
 test("replay links CI failure and retry through their source turns across an independent question", async () => {
   const reply = (turnId, content, operationId) => message(content, "assistant", content, {
     turnId, responseDurationMs: 100, usage: { operationId, inputTokens: 10, outputTokens: 2, cacheReadTokens: 3, cacheWriteTokens: 4, totalTokens: 19 },

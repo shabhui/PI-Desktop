@@ -57,7 +57,7 @@ export type SubagentSchedulerHooks = {
     phase: "started" | "settled";
     summary: SubagentLiveSummary;
     delivery?: SubagentDeliveryItem;
-  }) => void;
+  } | { sessionId: string; phase: "joined"; ids: string[] }) => void;
   onStatusChanged?: (sessionId: string, subagents: SubagentLiveSummary[]) => void;
   onDeliveriesReady?: (sessionId: string) => void;
 };
@@ -381,24 +381,28 @@ export class SubagentScheduler<T extends ScheduledDelegation = ScheduledDelegati
    * Confirm that claimed deliveries were handed off to a continuation turn or
    * permanently discarded. Unacknowledged claims are requeued after the lease.
    */
-  ackDeliveries(sessionId: string, ids?: readonly string[]): string[] {
+  ackDeliveries(sessionId: string, ids?: readonly string[], source: "main" | "task-wait" = "main"): string[] {
+    if (source === "task-wait" && !ids?.length) return [];
     const entry = this.sessions.get(sessionId);
     const requested = ids && ids.length > 0 ? [...ids] : undefined;
     if (!entry) return requested ?? [];
     const targets = requested ?? [...entry.inFlight.keys()];
     const acknowledged: string[] = [];
+    const joined: string[] = [];
     for (const id of targets) {
       const hadInFlight = entry.inFlight.delete(id);
       const hadPending = entry.pendingDeliveries.delete(id);
       if (hadInFlight || hadPending) {
         const record = entry.delegations.get(id);
         if (record) record.reportDelivered = true;
+        if (source === "task-wait") joined.push(id);
       }
       // Idempotent: already acknowledged or lease-requeued IDs are consumed too.
       acknowledged.push(id);
     }
     this.scheduleLeaseTimer(sessionId, entry);
     if (entry.disposing) this.finalizeDisposedSession(sessionId, entry);
+    if (joined.length) this.hooks.onLifecycle?.({ sessionId, phase: "joined", ids: joined });
     return acknowledged;
   }
 

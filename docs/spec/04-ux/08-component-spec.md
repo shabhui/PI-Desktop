@@ -2298,6 +2298,12 @@ Single message render — either user (plaintext) or assistant (markdown streami
   Inline images with local `file:///` or `file://localhost/` URLs use that
   channel too. The renderer converts the URL to a path before sanitization
   and never loads the file URL directly.
+  Preserve relative paths containing spaces or underscores, including
+  explicit `./` and `.\` prefixes. A bare image name in an assistant reply
+  can resolve to a unique same-turn prompt or answer image attachment, or
+  a successful Read, Write or GenerateImages result. Use structured refs
+  only, not logs, another turn or a guess between conflicting paths. Do not
+  rewrite explicit directories. All previews still use normal file guards.
   Uncached local Markdown images request bytes only on first entering the
   viewport or its 240 px vertical margin. Without `IntersectionObserver`,
   reads start immediately. User attachment chips wait for hover or focus.
@@ -2333,7 +2339,14 @@ Single message render — either user (plaintext) or assistant (markdown streami
   download, or reveal, because the renderer CSP cannot fetch remote bytes
   and the main process does not fetch them either. A remote image is
   clickable only while the session may use local tools, as before. An
-  image that did not load keeps its file chip, which still opens the file.
+  image that did not load keeps its file chip. A wrapping link owns that
+  fallback click exclusively; a loaded image still opens the viewer.
+  An unresolved local image opened normally may offer **Choose original
+  image…**. Preview a user-selected same-named image in the built-in work
+  panel only after exact absolute-path resolution and fresh session, workspace
+  and capability checks. This is not available for restricted results, remote
+  workspaces, copy or reveal. Cancellation, navigation or a newer click must
+  not trigger a stale open or lookup error.
   Markdown outside a transcript message (file previews, plan history,
   delegate answers) keeps the direct open behavior.
   Unprefixed relative paths
@@ -3286,8 +3299,10 @@ as a conversation:
     running subagents for the current session without aborting the parent turn.
   - **Composer `Stop` vs `Stop all`**: `Stop` sends `agent.abort({ scope: "turn" })`
     (aborts only the main turn; running subagents, background Bash, and subagent
-    permission prompts stay alive). Secondary `Stop all` appears only when the
-    session has running subagents or background Bash tasks and sends
+    permission prompts stay alive). When only background results remain,
+    Stop rechecks the wait and explains how to cancel remaining work.
+    Secondary `Stop all` appears for running subagents, background Bash
+    tasks or a request awaiting results without a foreground turn. It sends
     `agent.abort({ scope: "all" })` (aborts the main turn, stops all running
     subagents and background Bash for the session, and suppresses all pending
     auto-deliveries).
@@ -4654,6 +4669,7 @@ State lives in the app store (`useAppStore`):
 showToast(message: string, options?: {
   variant?: "info" | "success" | "warning" | "error"; // default "info"
   duration?: number; // ms; default 4000 (error 8000); 0 = sticky
+  action?: { label: string; run: () => void };
 });
 dismissToast(id: number); // ToastHost internal / tests
 ```
@@ -4689,7 +4705,9 @@ dismissToast(id: number); // ToastHost internal / tests
 
 ### 17.7 MVP constraints
 
-- No action buttons inside toasts (post-MVP; use the inline error banner for actionable errors)
+- A renderer-owned toast may expose a single explicit recovery button for a
+  missing local image. Dismiss the toast on activation. Never persist the
+  callback or accept actions over IPC. Keep blocking decisions inline.
 - No progress/loading toasts — running state belongs to the working indicator
 - No toast history surface
 

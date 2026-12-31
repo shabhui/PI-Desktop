@@ -54,21 +54,31 @@ const answer = message("answer", "assistant", [
   "Here are the charts.",
   "![First chart](file:///fixture/out/first.png)",
   "![Remote cat](https://images.example/cat.png)",
-  "[![Second chart](/fixture/out/second.png)](https://destination.example/details)",
+  "[![Second chart](render bin/sub/second.png)](https://destination.example/details)",
   "![Missing chart](/fixture/out/missing.png)",
+  "[![Missing thumbnail](missing_preview_00008_.png)](/fixture/out/full_size_00008_.png)",
+  "[Open generated image](one.png)",
 ].join("\\n\\n"));
 const messages = [user, generated, answer];
 const turn = buildTranscriptEntries(messages).entries.find((entry) => entry.kind === "assistant-turn");
+const original = "frame07_f_pass_03_test_00017_.png";
+const read = message("read", "tool", "", {
+  toolName: "Read", toolCallId: "read", toolStatus: "success",
+  toolResult: { details: { path: "out\\\\new folder\\\\" + original, imageCount: 1 } },
+});
+const linked = message("linked", "assistant", "![Output crop](" + original + ")\\n\\n![Input crop](before.png)");
+const linkedTurn = buildTranscriptEntries([user, read, linked]).entries.find((entry) => entry.kind === "assistant-turn");
 const session = { id: sessionId, title: "Fixture", messages };
 const calls = [];
 window.piDesktop = { platform: "darwin", on() { return () => {}; }, invoke: async (channel, args) => {
   calls.push({ channel, args });
   if (channel === IPC.invoke.fsReadImageDataUrl) {
-    return args.ref.includes("missing")
+    return args.ref.includes("missing") || args.ref === original || args.ref === "before.png"
       ? { ok: false, error: { code: "FS_NOT_FOUND", message: "missing" } }
       : { ok: true, data: { kind: "image", dataUrl: args.ref.endsWith("/generated/two.png") ? secondGeneratedPng : PNG } };
   }
   if (channel === IPC.invoke.fsResolveRef) {
+    if ([original, "one.png", "before.png"].includes(args.ref)) return { ok: true, data: { match: null } };
     const absolutePath = args.ref.startsWith("/") ? args.ref : "/fixture/" + args.ref;
     return { ok: true, data: { match: {
       root: "external", relativePath: absolutePath.split("/").pop(), absolutePath, matchedBy: "exact",
@@ -88,6 +98,7 @@ window.fx = {
         <TranscriptDisclosureProvider sessionId={sessionId}>
           <MessageRow message={user} isRunning={false} />
           <AssistantTurn entry={turn} isActive={false} />
+          <AssistantTurn entry={linkedTurn} isActive={false} />
         </TranscriptDisclosureProvider>
       </SlotSessionProvider></I18nextProvider>,
     ));
@@ -167,7 +178,7 @@ app.whenReady().then(async () => {
   win.webContents.focus();
   await wait("Boolean(window.fx)");
   await evaluate("window.fx.mount()");
-  await wait("document.querySelectorAll('.chat-image-local').length === 2 && document.querySelector('.chat-image-chip') && document.querySelector('.generated-image-preview img')");
+  await wait("document.querySelectorAll('[data-message-id=answer] .chat-image-local').length === 2 && document.querySelector('.chat-image-chip') && document.querySelector('.generated-image-preview img')");
 
   const offset = await evaluate("window.fx.inlineImageOffset()");
   assert.ok(Math.abs(offset) <= 2, "Inline image offset from text: " + offset + "px");
@@ -244,6 +255,13 @@ app.whenReady().then(async () => {
   await wait("window.fx.tabs().includes('/fixture/out/missing.png')");
   assert.equal(await state(), null);
 
+  const lookupsBefore = await evaluate("window.fx.ipc('fsResolveRef').length");
+  await click("document.querySelector('.message-bubble a .chat-image-chip')");
+  await wait("window.fx.tabs().includes('/fixture/out/full_size_00008_.png')");
+  const lookups = await evaluate("window.fx.ipc('fsResolveRef').map(call => call.ref)");
+  assert.deepEqual(lookups.slice(lookupsBefore), ["/fixture/out/full_size_00008_.png"]);
+  assert.equal(await state(), null);
+
   // The right-click menu still offers the picture's copy before the file actions.
   await click(image("Second chart"), "right");
   await wait("[...document.querySelectorAll('[role=menuitem]')].some((item) => item.textContent.includes('Copy image'))");
@@ -312,6 +330,24 @@ app.whenReady().then(async () => {
   press("Escape");
   await wait("!window.fx.viewer()");
   assert.equal(await evaluate("document.activeElement.classList.contains('generated-image-preview')"), true);
+
+  await click("[...document.querySelectorAll('[data-message-id=answer] a')].find(node => node.textContent === 'Open generated image')");
+  await evaluate("window.fx.frames()");
+  assert.equal(await evaluate("window.fx.ipc('fsResolveRef').at(-1).ref"), "/fixture/generated/one.png");
+  await evaluate("document.querySelector('[data-message-id=linked]').scrollIntoView()");
+  await wait(image("Output crop") + " && " + image("Input crop"));
+  const reads = await evaluate("window.fx.ipc('fsReadImageDataUrl')");
+  assert.ok(reads.some(call => call.sessionId === "fixture" && call.ref === "out/new folder/frame07_f_pass_03_test_00017_.png"));
+  assert.ok(reads.some(call => call.ref === "attachments/" + "a".repeat(64) && call.mimeType === "image/png"));
+  await click(image("Output crop"));
+  await wait("window.fx.viewer()?.position === '1 of 2'");
+  await click(action("Preview in the side panel"));
+  await wait("window.fx.tabs().includes('/fixture/out/new folder/frame07_f_pass_03_test_00017_.png')");
+  await click(image("Input crop"));
+  await wait("window.fx.viewer()?.position === '2 of 2'");
+  assert.equal((await state()).download, "before.png");
+  press("Escape");
+  await wait("!window.fx.viewer()");
 
   // Without local tools a remote image stays inert, as before.
   const opened = (await evaluate("window.fx.ipc('browserOpenExternal')")).length;

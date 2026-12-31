@@ -63,9 +63,10 @@ test("user message image attachments render as chips with a hover card", () => {
 });
 
 test("local markdown images render inline with a chip fallback", () => {
-  assert.match(markdown, /useReferencedImageDataUrl\(isRemote \? null : localRef, undefined, \{\s*targetRef: imageRef,?\s*\}\)/);
+  assert.match(markdown, /const localRef = isRemote \? null : attachmentRef\?\.ref \?\? markdownImageFileTarget/);
+  assert.match(markdown, /useReferencedImageDataUrl\(localRef, attachmentRef\?\.mimeType, \{ targetRef: imageRef \}\)/);
   assert.match(markdown, /ref=\{setImageRef\}/);
   assert.match(markdown, /className="chat-image-local"/);
   assert.match(markdown, /className="chat-image-chip"/);
-  assert.match(markdown, /attachmentRef/);
+  assert.match(markdown, /useMarkdownFileReference\(isRemote \? null : source, baseDir\)/);
 });

@@ -1,5 +1,5 @@
 import type { Data, Processor } from "unified";
-import { CHAT_LINK_SCAN_LIMITS, createChatLinkScanBudget } from "./chat-link-scanner.ts";
+import { CHAT_LINK_SCAN_LIMITS, createChatLinkScanBudget, isTerminalFileToken } from "./chat-link-scanner.ts";
 import type { MarkdownSourcePosition } from "./markdown-windows-paths.ts";
 
 export const WINDOWS_DRIVE = /^[\\/]?[A-Za-z]:[\\/]/;
@@ -44,19 +44,55 @@ type MarkdownNode = {
   position?: MarkdownSourcePosition;
 };
 
-const SPACED_DESTINATION = /(?<![\\!])(!?)\[([^\[\]\r\n]*)\]\(((?:[\\/]?[a-z]:[\\/]|file:\/\/(?:localhost)?\/|\.{1,2}[\\/]|\/(?![\\/])|\\\\[^\\/\s])(?:[^()"<>\r\n]|\([^()"<>\r\n]*\))*)(?:"([^"\r\n]*)")?\)/gi;
+const SPACED_DESTINATION = /(?<![\\!])(!?)\[([^\[\]\r\n]*)\]\(((?:[^()"<>\r\n]|\([^()"<>\r\n]*\))+)(?:"([^"\r\n]*)")?\)/g;
+const ANCHORED_DESTINATION = /^(?:[\\/]?[a-z]:[\\/]|file:\/\/(?:localhost)?\/|\.{1,2}[\\/]|\/(?![\\/])|\\\\[^\\/\s])/i;
 const COMMONMARK_ESCAPE = /\\([!-/:-@\[-\x60{-~])/g;
+
+function isRelativeWindowsDestination(path: string): boolean {
+  if (path.length > CHAT_LINK_SCAN_LIMITS.maxFileCandidateCodeUnits || !/\\[_.-]/.test(path)) return false;
+  const segments = stripLineRef(path).split("\\");
+  const filename = segments[segments.length - 1];
+  return segments.length >= 3 && /^[\p{L}\p{N}]/u.test(filename) && isTerminalFileToken(filename) &&
+    segments.every(segment => segment !== ".." && /^[\p{L}\p{N}._ -]+$/u.test(segment));
+}
+
+function isSpacedLocalDestination(path: string): boolean {
+  if (!path.includes(" ")) return false;
+  const decoded = decodeMarkdownPath(path);
+  if (!decoded) return false;
+  if (ANCHORED_DESTINATION.test(path)) return true;
+  if (path.length > CHAT_LINK_SCAN_LIMITS.maxFileCandidateCodeUnits) return false;
+  const relative = stripLineRef(decoded);
+  if (/^[\s\\/~@]|[:*?"<>|]/u.test(relative)) return false;
+  const segments = relative.split(/[\\/]/);
+  return !segments.includes("..") && isTerminalFileToken(segments[segments.length - 1]);
+}
+
+function textAfterUnderscores(nodes: MarkdownNode[], index: number, offset: number) {
+  const emphasis = nodes[index + 1];
+  const tail = nodes[index + 2];
+  const start = tail?.position?.start?.offset;
+  const end = tail?.position?.end?.offset;
+  if ((emphasis?.type !== "emphasis" && emphasis?.type !== "strong") ||
+      emphasis.children?.length !== 1 || emphasis.children[0].type !== "text" ||
+      emphasis.position?.start?.offset !== offset || emphasis.position?.end?.offset !== start ||
+      tail?.type !== "text" || !tail.value || start === undefined || end === undefined) return;
+  return { start, end, value: tail.value };
+}
 
 function recoverSpacedDestinations(
   parent: MarkdownNode,
   source: string,
   budget = createChatLinkScanBudget(),
+  insideLink = false,
 ): void {
-  if (!parent.children || parent.type === "link" || parent.type === "linkReference") return;
-  const { maxScanWorkCodeUnits, maxFileCandidates, maxLinks } = CHAT_LINK_SCAN_LIMITS;
+  if (!parent.children) return;
+  const imagesOnly = insideLink || parent.type === "link" || parent.type === "linkReference";
+  const { maxScanWorkCodeUnits, maxFileCandidates, maxFileCandidateCodeUnits, maxLinks } = CHAT_LINK_SCAN_LIMITS;
   const hasCapacity = () => budget.fileCandidates < maxFileCandidates && budget.links < maxLinks;
   const children: MarkdownNode[] = [];
-  for (const node of parent.children) {
+  for (let childIndex = 0; childIndex < parent.children.length; childIndex++) {
+    const node = parent.children[childIndex];
     const remaining = maxScanWorkCodeUnits - budget.workCodeUnits;
     if (remaining <= 0 || !hasCapacity()) {
       children.push(node);
@@ -65,11 +101,15 @@ function recoverSpacedDestinations(
     const start = node.position?.start?.offset;
     const end = node.position?.end?.offset;
     if (node.type !== "text" || !node.value || start === undefined || end === undefined) {
-      recoverSpacedDestinations(node, source, budget);
+      recoverSpacedDestinations(node, source, budget, imagesOnly);
       children.push(node);
       continue;
     }
-    const raw = source.slice(start, Math.min(end, start + remaining));
+    let raw = source.slice(start, Math.min(end, start + remaining));
+    const tail = source[end] === "_" && raw.includes("](")
+      ? textAfterUnderscores(parent.children, childIndex, end)
+      : undefined;
+    if (tail) raw += source.slice(end, Math.min(tail.end, end + maxFileCandidateCodeUnits, start + remaining));
     budget.workCodeUnits += raw.length;
     let searchRemaining = Math.min(remaining, raw.length * 2);
     let consumed = 0;
@@ -83,12 +123,13 @@ function recoverSpacedDestinations(
       });
     };
     for (const match of raw.matchAll(SPACED_DESTINATION)) {
-      if (!hasCapacity()) break;
+      if (!hasCapacity() || start + match.index >= end) break;
       budget.fileCandidates += 1;
       const [token, image, label, destination, title] = match;
+      if (imagesOnly && !image) continue;
       const path = destination.trimEnd();
-      if (!path.includes(" ") || !decodeMarkdownPath(path)) continue;
-      const parsed = token.replace(COMMONMARK_ESCAPE, "$1");
+      if (!isSpacedLocalDestination(path)) continue;
+      const parsed = token.slice(0, end - start - match.index).replace(COMMONMARK_ESCAPE, "$1");
       const searchEnd = match.index + token.length;
       const searchLength = searchEnd - consumed;
       if (searchLength > searchRemaining) break;
@@ -96,6 +137,22 @@ function recoverSpacedDestinations(
       const offset = node.value.slice(consumed, searchEnd).indexOf(parsed);
       if (offset < 0) continue;
       const index = consumed + offset;
+      if (start + searchEnd > end) {
+        const pathStart = start + match.index + image.length + label.length + 3;
+        if (!tail || path.length > maxFileCandidateCodeUnits || pathStart > end ||
+            pathStart + path.length < tail.start || index + parsed.length !== node.value.length) continue;
+        const suffix = source.slice(tail.start, start + searchEnd).replace(COMMONMARK_ESCAPE, "$1");
+        if (!tail.value.startsWith(suffix)) continue;
+        childIndex += 2;
+        if (suffix.length < tail.value.length) {
+          parent.children[childIndex] = {
+            type: "text",
+            value: tail.value.slice(suffix.length),
+            position: { start: { offset: start + searchEnd }, end: { offset: tail.end } },
+          };
+          childIndex -= 1;
+        }
+      }
       appendText(index, match.index);
       const prefix = path.startsWith("\\\\") ? 2 : 0;
       const url = path.slice(0, prefix) + path.slice(prefix).replaceAll("\\\\", "\\");
@@ -129,7 +186,7 @@ export function remarkLocalDestinations(this: Processor) {
   let windowsPath = false;
   const enterDestination: MarkdownHandler = function (token) {
     const raw = this.sliceSerialize(token);
-    windowsPath = WINDOWS_DRIVE.test(raw) ||
+    windowsPath = WINDOWS_DRIVE.test(raw) || isRelativeWindowsDestination(raw) ||
       (this.stack[this.stack.length - 1].type !== "image" && /^\\\\[^\\]/.test(raw));
     this.buffer();
   };

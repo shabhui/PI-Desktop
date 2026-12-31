@@ -6434,7 +6434,7 @@ Do not invent objections or turn speculative risks into blockers. Stop when the 
               };
             },
             acknowledge: returned => {
-              this.subagentScheduler.ackDeliveries(this.sessionId, returned.map(record => record.delegationId));
+              this.subagentScheduler.ackDeliveries(this.sessionId, returned.map(record => record.delegationId), "task-wait");
               for (const record of returned) {
                 record.reportDelivered = true;
                 this.tryPublishDelegationSettlement(record);
